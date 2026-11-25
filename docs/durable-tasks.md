@@ -164,7 +164,18 @@ Codex CLI 0.166.0 的 App Server 在会话创建、续接及回合启动时接�
 
 审核回合关闭本机通用执行环境，通过两个专用项目工具工作。普通命令在当前任务的项目沙箱内运行。额外写入由官方 Reviewer 审核 MCP 调用，Bridge 核对同一原生回合中的工具调用、完整参数、审核 ID 和 agent 来源。获批后，它重新检查本机授权，只为这一条命令在另一个 Codex 命名沙箱中开放指定目录，保留网络限制和其余文件规则。普通命令和原始宿主 shell 都不能消费这条授权。
 
-登记 Git 工作树时，仅支持主检出目录内的 `git worktree add --detach --no-checkout NAME HEAD`。NAME 必须是新的项目直接子目录，目标范围须同时包含新目录和登记目录。该模式保留 Git hooks 和 refs 等元数据的写保护。其他获准的普通项目目录可以通过同一审核机制执行指定 argv。每次命令最长 115 秒，工具返回的输出最多 16,000 字节。续接会话的命令、授权和结果按任务隔离。
+在主检出目录中，使用绝对的 `write_path=<cwd>/.git/worktrees` 提交以下形式的命令。目标可以是项目内新的绝对路径或嵌套相对路径。任务和本机授权须覆盖目标、登记目录，以及新分支涉及的引用。起点支持 `HEAD` 和完整的提交 SHA。
+
+```bash
+git worktree add --detach --no-checkout artifacts/worktrees/inspection HEAD
+git worktree add -b codex/development artifacts/worktrees/development 2047e52db758c39142f9d64854a3e64911cb2f7c
+```
+
+`--detach` 与 `-b 新分支名` 二选一。默认检出文件。Bridge 在审核前校验参数和路径，在取得对应命令的一次性回执后重新校验。存在的目标、受保护的路径、符号链接、强制覆盖分支及越界路径均会被拒绝。
+
+获批后，Bridge 先以固定的 Git 命令、禁用 hooks 的方式登记工作树（`worktree add --no-checkout`）。指定 `-b` 时，只有这一阶段可写入新分支及其 reflog 的父目录，以支持 Git 的锁文件和原子重命名。正常检出时，第二阶段用 `git read-tree --reset -u HEAD` 填充新目录及其索引。共享引用、其他工作树的登记和主工作区在这一阶段均为只读。两阶段共用 115 秒期限。检出失败时事件会标明阶段；已登记的工作树和分支可能仍在，重试前先检查实际状态。
+
+`failure_stage` 的取值为 `preflight`（命令参数、路径或权限校验）、`review`（官方审核拒绝、超时或中断）、`execution`（Git 或运行环境错误）。Git 返回非零时还记录子命令阶段、退出码和经过脱敏的错误。
 
 在 `codex_task_events` 中用 review_id 对照 `review_started`、`review_completed` 和 `project_command`。前两项带有动作摘要哈希，可用来核对两次事件是否针对相同参数。最后一项记录命令执行结果。来源 `agent` 表示 Codex 的正式裁决，来源 `bridge` 表示本地截止、取消、故障或服务恢复时补记的未完成审核。拒绝、超时、回执不匹配都不会授予额外权限，服务重启也不会重放命令。中断期间的工作区副作用需要本机核对后再释放任务锁。
 

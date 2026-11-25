@@ -165,6 +165,7 @@ async def test_reviewer_nonapproval(site, outcome):
             "item/autoApprovalReview/completed",
             {**msg, "decisionSource": "agent", "review": {"status": outcome}},
         )
+    assert events[-1][1]["failure_stage"] == "review"
     assert events[-1][1]["status"] == (outcome if outcome != "unknown" else "failed")
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(turn.claim(review_mcp.REVIEW, args), 0.03)

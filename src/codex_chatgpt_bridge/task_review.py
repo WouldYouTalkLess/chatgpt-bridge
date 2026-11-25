@@ -13,8 +13,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import review_exec_guard, review_mcp
-from .security import is_sensitive_path
 from .task_store import TaskError, canonical
+from .task_worktree import CommandFailure, WorktreeAdd
 
 OUTCOMES = {"approved", "denied", "timedOut", "aborted"}
 SAFE_ID = re.compile(r"[a-zA-Z0-9_:.\-]{1,180}")
@@ -58,6 +58,31 @@ class ReviewedTurn:
             if method == "item/started":
                 if key in self.calls:
                     raise TaskError("Duplicate project tool call")
+                args = item["arguments"]
+                root = Path(self.scope["cwd"])
+                if (
+                    item["tool"] == review_mcp.REVIEW
+                    and isinstance(args, dict)
+                    and args.get("write_path") == str(root / ".git/worktrees")
+                ):
+                    try:
+                        self._validate_argv(args.get("argv"))
+                        policy = self.sink.reviewed_filesystem(args["write_path"])
+                        WorktreeAdd.parse(root, args["argv"], policy)
+                    except (TaskError, OSError, ValueError) as exc:
+                        reason = self.sink.redact(str(exc))[:1200]
+                        self.sink.output(
+                            "project_command",
+                            {
+                                "review_id": None,
+                                "reviewed": False,
+                                "succeeded": False,
+                                "operation": "git_worktree",
+                                "failure_stage": "preflight",
+                                "error": reason,
+                            },
+                        )
+                        raise CommandFailure("preflight", reason) from exc
                 self.calls[key] = {
                     "name": item["tool"],
                     "args": canonical(item["arguments"]),
@@ -67,7 +92,10 @@ class ReviewedTurn:
             elif method == "item/completed":
                 call = self.calls.pop(key, None)
                 if call and call["name"] == review_mcp.REVIEW and not call["used"]:
-                    self.error = "Reviewed command did not receive a matching execution receipt"
+                    self.error = (
+                        self.error
+                        or "Reviewed command did not receive a matching execution receipt"
+                    )
             self.changed.set()
         if method not in {"item/autoApprovalReview/started", "item/autoApprovalReview/completed"}:
             return
@@ -113,9 +141,15 @@ class ReviewedTurn:
                 data["status"] = "failed"
             elif p.get("decisionSource") == "agent":
                 data["decision_source"] = "agent"
+            if not valid or status != "approved":
+                data["failure_stage"] = "review"
+                rationale = p["review"].get("rationale")
+                if valid and isinstance(rationale, str) and rationale:
+                    data["reason"] = self.sink.redact(rationale)[:900]
             self.sink.output("review_completed", data)
             if not valid or status != "approved":
-                raise TaskError("Official Auto-review: " + data["status"])
+                reason = ": " + data["reason"] if "reason" in data else ""
+                raise CommandFailure("review", "Official Auto-review: " + data["status"] + reason)
             record["approved"] = True
             record["review_id"] = rid
         self.changed.set()
@@ -145,6 +179,7 @@ class ReviewedTurn:
         matched = False
         failure = None
         rid = None
+        details = {}
         output = "Project command interrupted"
         try:
             async with asyncio.timeout(4):
@@ -156,7 +191,9 @@ class ReviewedTurn:
             matched = True
             success, output = await self.execute(name, args)
             if name == review_mcp.REVIEW and not success:
-                failure = self.error = "Reviewed command returned a failure"
+                failure = "Reviewed command returned a failure"
+                details = {"failure_stage": "execution"}
+                self.error = self.error or failure
         except (TaskError, OSError, ValueError, KeyError, TimeoutError) as exc:
             output = (
                 str(exc)
@@ -164,7 +201,17 @@ class ReviewedTurn:
                 else "Project command unavailable: " + type(exc).__name__
             )
             if matched and name == review_mcp.REVIEW:
-                failure = self.error = output
+                details = (
+                    exc.details
+                    if isinstance(exc, CommandFailure)
+                    else {
+                        "failure_stage": "preflight"
+                        if isinstance(exc, (TaskError, ValueError, KeyError))
+                        else "execution"
+                    }
+                )
+                failure = self.sink.redact(output)[:1200]
+                self.error = self.error or failure
         finally:
             try:
                 if matched:
@@ -175,6 +222,7 @@ class ReviewedTurn:
                             "reviewed": name == review_mcp.REVIEW,
                             "succeeded": success,
                             **({"error": failure} if failure else {}),
+                            **details,
                         },
                     )
                 if not job.cancelling():
@@ -189,8 +237,8 @@ class ReviewedTurn:
                 writer.close()
                 self.handlers.discard(job)
 
-    async def execute(self, name, args):
-        argv = args.get("argv")
+    @staticmethod
+    def _validate_argv(argv):
         if (
             not isinstance(argv, list)
             or not 1 <= len(argv) <= 128
@@ -198,6 +246,10 @@ class ReviewedTurn:
             or not argv[0]
         ):
             raise TaskError("Invalid project command arguments")
+
+    async def execute(self, name, args):
+        argv = args.get("argv")
+        self._validate_argv(argv)
         root = Path(self.scope["cwd"])
         if name == review_mcp.REVIEW:
             if (
@@ -210,45 +262,45 @@ class ReviewedTurn:
             path = args["write_path"]
             policy = self.sink.reviewed_filesystem(path)
             if path == str(root / ".git/worktrees"):
-                if (
-                    len(argv) != 7
-                    or argv[:5] != ["git", "worktree", "add", "--detach", "--no-checkout"]
-                    or argv[6] != "HEAD"
-                    or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,90}", argv[5])
-                    or is_sensitive_path(root / argv[5])
-                    or policy.get(str(root / argv[5]), "write") != "write"
-                    or os.path.lexists(root / argv[5])
-                    or os.path.lexists(Path(path) / argv[5])
-                    or (root / ".git/commondir").exists()
-                    or policy.get(str(root)) != "write"
-                ):
-                    raise TaskError(
-                        "Worktree review requires a new child, detached HEAD and no checkout"
-                    )
-                # Git needs the registration directory even in a fresh checkout. Create only
-                # this literal child of the verified main gitdir after consuming the receipt.
-                parent = os.open(root / ".git", os.O_DIRECTORY | os.O_NOFOLLOW)
+                operation = WorktreeAdd.parse(root, argv, policy)
                 try:
-                    if os.readlink(f"/proc/self/fd/{parent}") != str(root / ".git"):
-                        raise TaskError("Git directory changed during review")
-                    with suppress(FileExistsError):
-                        os.mkdir("worktrees", mode=0o700, dir_fd=parent)
-                    if Path(path).resolve() != Path(path) or not Path(path).is_dir():
-                        raise TaskError("Invalid Git worktree registration directory")
-                finally:
-                    os.close(parent)
-                argv = [
-                    "/usr/bin/git",
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "core.fsmonitor=false",
-                    *argv[1:],
-                ]
+                    async with asyncio.timeout(115):
+                        return await operation.execute(
+                            root,
+                            policy,
+                            self._git_phase,
+                            lambda: self.sink.reviewed_filesystem(path),
+                        )
+                except TimeoutError as exc:
+                    raise CommandFailure(
+                        "execution", "Reviewed worktree command exceeded 115 seconds"
+                    ) from exc
+                except OSError as exc:
+                    raise CommandFailure(
+                        "execution", f"Worktree filesystem error: {exc.strerror} ({exc.filename})"
+                    ) from exc
         else:
             if set(args) != {"argv"}:
                 raise TaskError("Unexpected project command arguments")
             policy = self.sink.filesystem()
+        code, output = await self._run(policy, argv)
+        return code == 0, output
+
+    async def _git_phase(self, policy, argv, phase):
+        code, output = await self._run(policy, argv)
+        if code:
+            lines = output.splitlines()
+            reason = next((s for s in lines if s.startswith(("fatal:", "error:"))), output.strip())
+            raise CommandFailure(
+                "execution",
+                f"Git {phase} exited {code}: {reason[:900]}",
+                exit_code=code,
+                phase=phase,
+            )
+        return output
+
+    async def _run(self, policy, argv):
+        root = Path(self.scope["cwd"])
         policy[self.executable] = "read"
         profile = "bridge_command_" + uuid4().hex
         conf = (
@@ -298,7 +350,7 @@ class ReviewedTurn:
             with suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
             await proc.wait()
-        return proc.returncode == 0, self.sink.redact(
+        return proc.returncode, self.sink.redact(
             data.decode(errors="replace")
         ) or f"exit {proc.returncode}"
 

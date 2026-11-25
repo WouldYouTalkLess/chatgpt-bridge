@@ -265,7 +265,8 @@ class AppWorker:
                     "Use bridge_project.project_exec for ordinary project commands, including "
                     "reads. For additional write access, use bridge_project.reviewed_project_exec "
                     "with exact argv, absolute write_path and justification. For Git worktrees "
-                    "use git worktree add --detach --no-checkout NAME HEAD with write_path "
+                    "use git worktree add (--detach | -b NEW_BRANCH) [--no-checkout] DEST "
+                    "(HEAD | FULL_COMMIT_SHA), with in-project paths and write_path "
                     "cwd/.git/worktrees. Report the tool outcome. Project read-only paths: "
                 )
                 + json.dumps(local),

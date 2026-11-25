@@ -18,7 +18,8 @@ def definitions():
             REVIEW,
             "Request official one-time approval to execute exactly argv with additional write "
             "access to one locally authorized directory. Include absolute write_path and "
-            "justification. Git metadata: git worktree add --detach --no-checkout DEST HEAD.",
+            "justification. Git metadata permits git worktree add (--detach | -b NEW_BRANCH) "
+            "[--no-checkout] DEST (HEAD | FULL_COMMIT_SHA). DEST is a new path in the project.",
         ),
     ):
         fields = {"argv": ARGV}

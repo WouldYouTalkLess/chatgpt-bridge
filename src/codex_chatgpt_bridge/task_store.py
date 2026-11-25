@@ -399,6 +399,7 @@ class TaskStore:
                         "review_id": rid,
                         "status": status,
                         "decision_source": "bridge",
+                        "failure_stage": "review",
                         "task_status": state,
                     },
                 )
