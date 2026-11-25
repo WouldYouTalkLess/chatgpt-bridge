@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import signal
 from contextlib import suppress
 from pathlib import Path
 from uuid import UUID
 
+from .task_mounts import PRIVATE_MOUNT_NAMES, MountTargets
 from .task_store import TaskError
 
 # Only these typed tool names are published. Arguments, output, and reasoning stay private.
@@ -45,8 +47,28 @@ def native_uuid(value):
     return result
 
 
+def rpc_rejection(method, error):
+    reason = "Codex rejected " + method
+    if not isinstance(error, dict):
+        return TaskError(reason)
+    if type(error.get("code")) is int:
+        reason += f" (RPC {error['code']})"
+    # Report only recognized mount names, never arbitrary stderr or server text.
+    message = error.get("message")
+    if isinstance(message, str):
+        match = re.search(r"bwrap: Can't create file at [^\n]*/([^/\n]+): Is a directory", message)
+        if match and match[1] in PRIVATE_MOUNT_NAMES:
+            reason += f": sandbox mount type conflict at {match[1]}"
+        elif re.search(
+            r"bwrap: Can't mkdir parents for [^\n]*/\.config/gh: Not a directory", message
+        ):
+            reason += ": invalid sandbox mount parent for .config/gh"
+    return TaskError(reason)
+
+
 class AppWorker:
     def __init__(self, executable="codex"):
+        self.mount_targets = MountTargets()
         self.executable = executable
         self.proc = None
         self.sequence = 0
@@ -85,7 +107,7 @@ class AppWorker:
             obj = await self.frame(sink)
             if obj.get("id") == seq and "method" not in obj:
                 if "error" in obj:
-                    raise TaskError("Codex rejected " + method)
+                    raise rpc_rejection(method, obj["error"])
                 if not isinstance(obj.get("result"), dict):
                     raise Uncertain("Invalid Codex response to " + method)
                 return obj["result"]
@@ -152,6 +174,7 @@ class AppWorker:
             "-c",
             "features.multi_agent=false",
         ]
+        self.mount_targets.prepare(filesystem)
         self.proc = await asyncio.create_subprocess_exec(
             *args,
             cwd=scope["cwd"],
@@ -265,9 +288,15 @@ class AppWorker:
         """Reap this worker's group before reporting cancellation or releasing a write lock."""
         proc = self.proc
         if proc is None:
+            self.mount_targets.close()
             return
         if proc.stdin:
             proc.stdin.close()
+        # Finished turns and startup failures can exit on EOF, releasing any
+        # temporary mounts first. In-flight turns still get immediate cancellation.
+        if not self.sent_turn or self.outcome is not None:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(proc.wait(), 2)
         with suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGTERM)
         with suppress(TimeoutError):
@@ -275,3 +304,4 @@ class AppWorker:
         with suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
         await asyncio.wait_for(proc.wait(), 3)
+        self.mount_targets.close()

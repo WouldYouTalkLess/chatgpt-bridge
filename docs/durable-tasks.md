@@ -122,7 +122,11 @@ gpt-bridge restart
 gpt-bridge status
 ```
 
-在 ChatGPT 应用设置中刷新 gpt bridge 的工具列表，再于新对话选中它。可先查询会话列表，再用上面的只读示例验收。诊断期间可在本机用 `journalctl --user -u codex-chatgpt-bridge.service --since today` 按任务 ID、尝试 ID 或请求 ID 查时间线。只有 ASGI 服务实际观察到的断连才会记入日志，上游自己的等待期限需查对应客户端日志。
+在 ChatGPT 网页的「设置 → 插件（或应用）→ gpt bridge」详情页点击「刷新」，确认已启用 codex_task_status、codex_task_events 和 codex_task_result。新开对话并用 @ 选择 gpt bridge，再用已有任务号查询。已发布的工作区应用由有管理权限的管理员刷新并启用新增操作。[OpenAI 自定义 MCP 使用说明](https://developers.openai.com/api/docs/guides/custom-mcp-server)
+
+Linux 上的可写任务会在获准的写入根目录内为缺失的受保护挂载点临时准备空文件或目录。例如，缺少的 .agents 需要是目录，.config/gh 需要目录类型的父级。Worker 继续使用原有精确权限规则。正常结束或取消后，它只清理自己创建且仍可安全移除的占位；本机进程替换的路径、写入内容的文件和非空目录会保留。主机断电或 Worker 宿主被强制杀死时，空占位可能留在磁盘。
+
+可先查询会话列表，再用上面的只读示例验收。诊断期间可在本机用 `journalctl --user -u codex-chatgpt-bridge.service --since today` 按任务 ID、尝试 ID 或请求 ID 查时间线。只有 ASGI 服务实际观察到的断连才会记入日志，上游自己的等待期限需查对应客户端日志。
 
 本机核对了 Codex CLI 0.166.0 的 `exec --json`、`exec resume` 和 App Server 的结构化协议。实现采用有类型的 `thread/start`、`thread/resume`、`turn/start`、`item/completed` 和 `turn/completed`。worker 确认返回的命名权限配置和工作目录后才提交轮次。该权限配置用到实验性接口，其他 Codex 版本需要验证兼容性。[OpenAI App Server 协议](https://learn.chatgpt.com/docs/app-server) · [Codex 权限配置](https://learn.chatgpt.com/docs/permissions)
 
