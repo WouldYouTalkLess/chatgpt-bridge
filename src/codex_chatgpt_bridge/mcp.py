@@ -8,10 +8,13 @@ from typing import Any
 
 from fastapi import FastAPI, Header
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
+from . import __version__
 from .config import ToolProfile
 from .gateway import BridgeError, LocalGateway
+from .history_rpc import HistoryError
+from .history_tools import HISTORY_TOOLS, history_tool_definitions
 
 JsonObject = dict[str, Any]
 
@@ -28,7 +31,7 @@ class JsonRpcRequest(BaseModel):
 def create_app(gateway: LocalGateway) -> FastAPI:
     """Create the FastAPI app."""
 
-    app = FastAPI(title="Codex ChatGPT Bridge", version="0.1.0")
+    app = FastAPI(title="Codex ChatGPT Bridge", version=__version__)
 
     @app.get("/healthz")
     async def healthz() -> JsonObject:
@@ -60,7 +63,9 @@ async def call_tool(gateway: LocalGateway, params: JsonObject) -> JsonObject:
     """Dispatch a tool call."""
 
     name = str(params.get("name", ""))
-    arguments = params.get("arguments") or {}
+    arguments = params.get("arguments")
+    if arguments is None:
+        arguments = {}
     if not isinstance(arguments, dict):
         raise ValueError("tools/call params.arguments must be an object")
     handlers: dict[str, Callable[..., Awaitable[JsonObject]]] = {
@@ -80,9 +85,16 @@ async def call_tool(gateway: LocalGateway, params: JsonObject) -> JsonObject:
         handlers["codex_session_continue"] = gateway.codex_session_continue
         handlers["codex_session_list"] = gateway.codex_session_list
         handlers["codex_session_status"] = gateway.codex_session_status
+    if gateway.history.projects:
+        handlers.update({
+            "codex_history_list": gateway.history.list_sessions,
+            "codex_history_read": gateway.history.read_session,
+            "codex_history_search": gateway.history.search,
+        })
     visible_names = visible_tool_names(
         gateway.config.enable_codex_tasks,
         tool_profile=gateway.config.tool_profile,
+        history_enabled=bool(gateway.history.projects),
     )
     handlers = {
         tool_name: handler for tool_name, handler in handlers.items() if tool_name in visible_names
@@ -90,6 +102,11 @@ async def call_tool(gateway: LocalGateway, params: JsonObject) -> JsonObject:
     handler = handlers.get(name)
     if handler is None:
         raise ValueError(f"unknown tool: {name}")
+    if name in HISTORY_TOOLS:
+        try:
+            arguments = HISTORY_TOOLS[name][0].model_validate(arguments).model_dump()
+        except ValidationError:
+            raise ValueError(f"Invalid arguments for {name}; see its input schema") from None
     structured = await handler(**arguments)
     return {
         "structuredContent": structured,
@@ -110,6 +127,7 @@ async def _handle_mcp_request(
                     gateway.config.enable_codex_tasks,
                     auth_mode=auth_mode,
                     tool_profile=gateway.config.tool_profile,
+                    history_enabled=bool(gateway.history.projects),
                 )
             }
         elif request.method == "tools/call":
@@ -118,13 +136,13 @@ async def _handle_mcp_request(
             result = {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "codex-chatgpt-bridge", "version": "0.1.0"},
+                "serverInfo": {"name": "codex-chatgpt-bridge", "version": __version__},
             }
         elif request.method == "notifications/initialized" or request.method == "ping":
             result = {}
         else:
             return _jsonrpc_error(request.id, -32601, f"unknown method: {request.method}")
-    except BridgeError as exc:
+    except (BridgeError, HistoryError) as exc:
         return _jsonrpc_error(request.id, -32000, str(exc))
     except ValueError as exc:
         return _jsonrpc_error(request.id, -32602, str(exc))
@@ -136,6 +154,7 @@ def tool_definitions(
     *,
     auth_mode: str = "bearer",
     tool_profile: ToolProfile = "full",
+    history_enabled: bool = False,
 ) -> list[JsonObject]:
     """Return tool schemas visible to ChatGPT."""
 
@@ -267,7 +286,11 @@ def tool_definitions(
     ]
     if enable_codex_tasks:
         tools.extend(_codex_tool_definitions())
-    names = visible_tool_names(enable_codex_tasks, tool_profile=tool_profile)
+    if history_enabled:
+        tools.extend(history_tool_definitions())
+    names = visible_tool_names(
+        enable_codex_tasks, tool_profile=tool_profile, history_enabled=history_enabled,
+    )
     tools = [tool for tool in tools if tool["name"] in names]
     for tool in tools:
         security_schemes = (
@@ -285,14 +308,16 @@ def tool_definitions(
     return tools
 
 
-def visible_tool_names(enable_codex_tasks: bool, *, tool_profile: ToolProfile = "full") -> set[str]:
+def visible_tool_names(
+    enable_codex_tasks: bool, *, tool_profile: ToolProfile = "full", history_enabled: bool = False,
+) -> set[str]:
     """Return the tool names visible to ChatGPT for the selected profile."""
 
     if tool_profile == "delegate":
         names = {"bridge_status"}
         if enable_codex_tasks:
             names.update({"codex_delegate", "codex_session_list", "codex_session_status"})
-        return names
+        return names | (set(HISTORY_TOOLS) if history_enabled else set())
     names = {
         "bridge_status",
         "set_bridge_mode",
@@ -314,7 +339,7 @@ def visible_tool_names(enable_codex_tasks: bool, *, tool_profile: ToolProfile = 
                 "codex_session_status",
             }
         )
-    return names
+    return names | (set(HISTORY_TOOLS) if history_enabled else set())
 
 
 def _codex_tool_definitions() -> list[JsonObject]:

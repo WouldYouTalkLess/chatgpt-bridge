@@ -43,6 +43,8 @@ def main() -> None:
         _cmd_set_mode(args)
     elif args.command == "set-tool-profile":
         _cmd_set_tool_profile(args)
+    elif args.command == "set-history-projects":
+        _cmd_set_history_projects(args)
     elif args.command == "enable-codex-tasks":
         _cmd_set_codex_tasks(args, enabled=True)
     elif args.command == "disable-codex-tasks":
@@ -89,6 +91,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Set full or delegate tool profile for ChatGPT",
     )
     profile.add_argument("profile", choices=["full", "delegate"])
+
+    history = subparsers.add_parser(
+        "set-history-projects", help="Replace the exact project directories approved for history",
+    )
+    history.add_argument("paths", type=Path, nargs="*", help="Omit all paths to disable history")
 
     subparsers.add_parser(
         "enable-codex-tasks",
@@ -200,6 +207,16 @@ def _cmd_set_tool_profile(args: argparse.Namespace) -> None:
     print(f"Set ChatGPT tool profile: {profile}")
     if profile == "delegate":
         print("delegate exposes one primary Codex delegation tool plus read-only status tools.")
+
+
+def _cmd_set_history_projects(args: argparse.Namespace) -> None:
+    projects = list(dict.fromkeys(p.expanduser().resolve() for p in args.paths))
+    for project in projects:
+        if not project.is_dir() or any(ord(c) < 32 for c in str(project)):
+            raise SystemExit("Select an existing project directory with a printable path")
+    config = load_config(args.config)
+    save_config(config.model_copy(update={"history_projects": projects}), args.config)
+    print(f"Approved {len(projects)} history project(s). Restart the bridge to apply.")
 
 
 def _cmd_set_codex_tasks(args: argparse.Namespace, *, enabled: bool) -> None:

@@ -24,6 +24,8 @@ from .config import (
     default_config_path,
     save_config,
 )
+from .history import CodexHistory
+from .history_tools import HISTORY_TOOLS
 from .security import is_relative_to, is_sensitive_path, resolve_user_path
 
 SandboxMode = Literal["read_only", "workspace_write"]
@@ -76,6 +78,9 @@ class LocalGateway:
     ) -> None:
         self._config = config
         self._config_path = config_path or default_config_path()
+        self.history = CodexHistory(
+            config.history_projects, (config.auth_token, config.connector_secret),
+        )
         self._session_store = CodexSessionStore(
             session_store_path or default_session_store_path(self._config_path)
         )
@@ -98,7 +103,9 @@ class LocalGateway:
             "grant_count": len(self._config.grants),
             "auth_required": True,
             "codex_tasks_enabled": self._config.enable_codex_tasks,
-            "tools": self._visible_tool_names(),
+            "history_projects": self.history.projects,
+            "tools": self._visible_tool_names()
+            + (list(HISTORY_TOOLS) if self.history.projects else []),
         }
 
     def _visible_tool_names(self) -> list[str]:

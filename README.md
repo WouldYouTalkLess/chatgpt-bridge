@@ -209,6 +209,8 @@ codex-chatgpt-bridge disable-codex-tasks
 - `codex_session_list`: list recorded local Codex sessions.
 - `codex_session_status`: inspect one recorded local Codex session.
 
+You can also enable three read-only tools for prior local Codex conversations, including archived sessions. [Project history setup and tool reference](docs/project-chat-history.md)
+
 The default tool profile is `full`, which exposes low-level file, grant, and Codex session tools. For ChatGPT web as the planning brain and local Codex as the device agent, use the `delegate` profile. It exposes one main action tool, `codex_delegate`, plus read-only status tools.
 
 ## ChatGPT Host Limits
@@ -460,6 +462,8 @@ codex-chatgpt-bridge disable-codex-tasks
 - `codex_session_continue`：继续一个已记录的本地 Codex session。
 - `codex_session_list`：列出已记录的本地 Codex session。
 - `codex_session_status`：查看某个本地 Codex session 状态。
+
+在本机指定项目后，ChatGPT 还可以列出该项目的 Codex 会话、搜索消息正文，并读取命中的讨论轮次。普通会话和归档会话均可查询。[项目历史接口的实施步骤与用法](docs/project-chat-history.md)
 
 默认 tool profile 是 `full`，会暴露底层文件、授权和 Codex session 工具。如果想让 ChatGPT 网页端做总控大脑、本地 Codex 做设备 agent，使用 `delegate` profile。它主要暴露 `codex_delegate`，再加少量只读状态工具。
 

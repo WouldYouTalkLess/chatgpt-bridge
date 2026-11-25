@@ -39,6 +39,7 @@ class BridgeConfig(BaseModel):
     trust_mode: TrustMode = "restricted"
     tool_profile: ToolProfile = "full"
     enable_codex_tasks: bool = False
+    history_projects: list[Path] = Field(default_factory=list)
     max_file_chars: int = 200_000
     max_write_chars: int = 400_000
     grants: list[BridgeGrant] = Field(default_factory=list)
@@ -109,6 +110,7 @@ def _to_toml(config: BridgeConfig) -> str:
         f"trust_mode = {_quote(config.trust_mode)}",
         f"tool_profile = {_quote(config.tool_profile)}",
         f"enable_codex_tasks = {str(config.enable_codex_tasks).lower()}",
+        "history_projects = [" + ", ".join(_quote(str(p)) for p in config.history_projects) + "]",
         f"max_file_chars = {config.max_file_chars}",
         f"max_write_chars = {config.max_write_chars}",
         "",
