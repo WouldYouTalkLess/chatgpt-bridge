@@ -9,7 +9,15 @@ LEVELS = {"read_only": 0, "local_file_write": 1, "repo_edit": 2, "shell_command"
 SANDBOXES = {"read_only", "workspace_write"}
 
 
-def scope_for(parent, *, cwd=None, permission_level=None, sandbox_mode=None, target_paths=None):
+def scope_for(
+    parent,
+    *,
+    cwd=None,
+    permission_level=None,
+    sandbox_mode=None,
+    target_paths=None,
+    approval_mode=None,
+):
     previous = parent or {}
     root = resolve_user_path(cwd or previous.get("cwd") or str(Path.home()))
     level = (
@@ -53,7 +61,17 @@ def scope_for(parent, *, cwd=None, permission_level=None, sandbox_mode=None, tar
         parents = [Path(p) for p in parent["target_paths"] or [parent["cwd"]]]
         if any(not any(Path(p).is_relative_to(base) for base in parents) for p in paths or [root]):
             raise TaskError("Continuation exceeds the session's target paths")
+    reviewer = approval_mode or previous.get("approval_mode", "never")
+    if (
+        reviewer not in {"auto_review", "never"}
+        or parent
+        and reviewer != parent.get("approval_mode", "never")
+    ):
+        raise TaskError("Approval mode is fixed when opening a session")
+    if reviewer == "auto_review" and (level != "repo_edit" or mode != "workspace_write"):
+        raise TaskError("Auto-review requires repo_edit and workspace_write")
     return {
+        **({"approval_mode": reviewer} if reviewer != "never" else {}),
         "cwd": str(root),
         "permission_level": level,
         "sandbox_mode": mode,
@@ -61,7 +79,7 @@ def scope_for(parent, *, cwd=None, permission_level=None, sandbox_mode=None, tar
     }
 
 
-def authorize(cfg, scope, *, inspect=False):
+def authorize(cfg, scope, *, inspect=False, review_path=None):
     if not cfg.enable_codex_tasks:
         raise TaskError("Local Codex tasks are disabled")
     root = Path(scope["cwd"])
@@ -119,4 +137,64 @@ def authorize(cfg, scope, *, inspect=False):
     git_meta = root / ".git"
     if writable and any(git_meta.is_relative_to(Path(base)) for base in paths):
         filesystem[str(git_meta)] = "read"
+    if review_path is not None and scope.get("approval_mode") != "auto_review":
+        raise TaskError("This task does not accept reviewed permissions")
+    if scope.get("approval_mode") == "auto_review" and not inspect:
+        grant = next((g for g in cfg.grants if g.resolved_path == root), None)
+        if (
+            cfg.trust_mode != "restricted"
+            or not grant
+            or not (grant.read and grant.write and grant.execute and grant.review_write_paths)
+        ):
+            raise TaskError("Project grant does not authorize Auto-review")
+        allowed = []
+        for raw in grant.review_write_paths:
+            rel = Path(raw)
+            p = root / rel
+            if (
+                rel.is_absolute()
+                or not rel.parts
+                or ".." in rel.parts
+                or p.resolve() != p
+                or any(
+                    is_sensitive_path(q) or q.name in {".agents", ".codex"}
+                    for q in [p, *p.parents]
+                    if q.is_relative_to(root)
+                )
+                or ".git" in rel.parts
+                and rel.parts != (".git", "worktrees")
+            ):
+                raise TaskError("Invalid reviewed-write path in local grant")
+            if not any(p.is_relative_to(Path(t)) for t in paths):
+                continue
+            if any(
+                (p.is_relative_to(g.resolved_path) or g.resolved_path.is_relative_to(p))
+                and not (g.read and g.write and g.execute)
+                for g in cfg.grants
+            ):
+                raise TaskError("A restricted grant overlaps a reviewed-write path")
+            if any(c in str(p) for c in "*?[]{}") or any(
+                any(c in t for c in "*?[]{}") for t in paths
+            ):
+                raise TaskError("Reviewed projects require literal target paths")
+            if any(Path(t) != p and Path(t).is_relative_to(p) for t in paths):
+                raise TaskError("Task target cannot subdivide a reviewed-write directory")
+            git_worktrees = rel.parts == (".git", "worktrees")
+            if git_worktrees and (
+                not (root / ".git/HEAD").is_file() or (root / ".git/commondir").exists()
+            ):
+                raise TaskError("Worktree creation requires the primary Git checkout")
+            if not p.is_dir() and not (git_worktrees and not p.exists()):
+                raise TaskError("Reviewed-write directory must already exist")
+            if not git_worktrees:
+                filesystem[str(p)] = "read"
+            allowed.append(str(p))
+        if review_path is not None:
+            if review_path not in allowed:
+                raise TaskError(
+                    "Requested write path is outside the local review grant or task targets"
+                )
+            filesystem[review_path] = "write"
+        if not allowed:
+            raise TaskError("No reviewed-write directory is inside the task target paths")
     return filesystem

@@ -371,6 +371,37 @@ class TaskStore:
     def finish(self, db, t, state, *, reason=None, result=None):
         if t["state"] in TERMINAL and t["state"] != "interrupted":
             return
+        if json.loads(t["scope"]).get("approval_mode") == "auto_review":
+            pending = {}
+            for event in db.execute(
+                "SELECT kind,data FROM events WHERE task=? AND kind IN "
+                "('review_started','review_completed') ORDER BY seq",
+                (t["id"],),
+            ):
+                data = json.loads(event["data"])
+                if event["kind"] == "review_started":
+                    pending[data["review_id"]] = data
+                else:
+                    pending.pop(data["review_id"], None)
+            for rid in pending:
+                status = (
+                    "timedOut"
+                    if reason == "Task execution deadline exceeded"
+                    else "aborted"
+                    if state in {"cancelled", "interrupted"}
+                    else "failed"
+                )
+                self.event(
+                    db,
+                    t,
+                    "review_completed",
+                    {
+                        "review_id": rid,
+                        "status": status,
+                        "decision_source": "bridge",
+                        "task_status": state,
+                    },
+                )
         when = now()
         db.execute(
             "UPDATE tasks SET state=?,updated=?,reason=?,result=? WHERE id=?",

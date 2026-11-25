@@ -102,6 +102,11 @@ def _build_parser() -> argparse.ArgumentParser:
     grant.add_argument("--no-read", action="store_true")
     grant.add_argument("--write", action="store_true")
     grant.add_argument("--execute", action="store_true")
+    grant.add_argument(
+        "--review-write-path",
+        action="append",
+        help="Project-relative directory eligible for an individually reviewed write; repeatable",
+    )
 
     run = subparsers.add_parser("run", help="Run the local MCP server")
     run.add_argument("--host", default=None)
@@ -183,6 +188,7 @@ def _cmd_grant(args: argparse.Namespace) -> None:
         read=not args.no_read,
         write=bool(args.write),
         execute=bool(args.execute),
+        review_write_paths=args.review_write_path,
     )
     path = save_config(updated, args.config)
     print(f"Updated config: {path}")

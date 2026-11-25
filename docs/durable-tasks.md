@@ -135,3 +135,37 @@ Linux 上的可写任务会在获准的写入根目录内为缺失的受保护�
 - 自动化测试使用临时配置与模拟 App Server 子进程。真实回环 HTTP 超时测试在事务提交后丢弃回执，随后并发重发八次，核对了一个实际进程、一条任务记录、可见的会话、增量事件、多页完整结果及第二轮原生续接。
 - 故障注入覆盖了领取后尚未取得 PID、运行中重启、写锁保留、精确轮次核对、取消、排队与运行中撤权、跨任务游标、旧 registry 迁移、两个调度器争用以及日志与公开输出脱敏。
 - 真实 Codex 0.166.0 在临时只读项目读出合成文件内容，第二项任务仅凭同一原生会话的上下文复述了该值。另以原生沙箱检查了两个临时目录，授权目录可写，相邻目录的读写均被拒绝。
+
+## 可选的 Codex Auto-review
+
+Linux 上，项目所有者可以在本机 Bridge 配置的对应 `[[grants]]` 段加入以下一行。该项目需要已有 read、write、execute 授权，并使用 restricted 模式。
+
+```toml
+review_write_paths = [".git/worktrees"]
+```
+
+也可在重新设置完整授权时使用 `codex-chatgpt-bridge grant /home/zhouhao/sionna_sim --write --execute --review-write-path .git/worktrees`。路径相对项目根目录，参数可以重复。普通目录需要预先存在。Git 登记目录可在第一次正式获批时创建。空列表关闭该项目的功能。
+
+在新会话的 `codex_delegate` 或 `codex_session_start` 请求中一起传入：
+
+```json
+{
+  "cwd": "/home/zhouhao/sionna_sim",
+  "permission_level": "repo_edit",
+  "sandbox_mode": "workspace_write",
+  "approval_mode": "auto_review",
+  "target_paths": ["/home/zhouhao/sionna_sim"]
+}
+```
+
+另加任务描述和稳定的幂等键。同一会话续接会沿用审批模式。已有普通会话、导入的会话以及只读任务不能升级。ChatGPT 应用刷新工具定义后才能传入新字段。
+
+Codex CLI 0.166.0 的 App Server 在会话创建、续接及回合启动时接收 `approvalPolicy: "on-request"`、`approvalsReviewer: "auto_review"`。Bridge 在发送模型输入前核对原生回执。项目沙箱使用原有命名权限配置，Codex 的 `permissions` 和旧式 `sandbox` 不能在同一请求中同时传入。
+
+审核回合关闭本机通用执行环境，通过两个专用项目工具工作。普通命令在当前任务的项目沙箱内运行。额外写入由官方 Reviewer 审核 MCP 调用，Bridge 核对同一原生回合中的工具调用、完整参数、审核 ID 和 agent 来源。获批后，它重新检查本机授权，只为这一条命令在另一个 Codex 命名沙箱中开放指定目录，保留网络限制和其余文件规则。普通命令和原始宿主 shell 都不能消费这条授权。
+
+登记 Git 工作树时，仅支持主检出目录内的 `git worktree add --detach --no-checkout NAME HEAD`。NAME 必须是新的项目直接子目录，目标范围须同时包含新目录和登记目录。该模式保留 Git hooks 和 refs 等元数据的写保护。其他获准的普通项目目录可以通过同一审核机制执行指定 argv。每次命令最长 115 秒，工具返回的输出最多 16,000 字节。续接会话的命令、授权和结果按任务隔离。
+
+在 `codex_task_events` 中用 review_id 对照 `review_started`、`review_completed` 和 `project_command`。前两项带有动作摘要哈希，可用来核对两次事件是否针对相同参数。最后一项记录命令执行结果。来源 `agent` 表示 Codex 的正式裁决，来源 `bridge` 表示本地截止、取消、故障或服务恢复时补记的未完成审核。拒绝、超时、回执不匹配都不会授予额外权限，服务重启也不会重放命令。中断期间的工作区副作用需要本机核对后再释放任务锁。
+
+[OpenAI 关于 Auto-review 的说明](https://learn.chatgpt.com/docs/sandboxing/auto-review) · [Codex MCP 工具审批设置](https://learn.chatgpt.com/docs/extend/mcp)

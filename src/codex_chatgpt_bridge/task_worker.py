@@ -12,7 +12,9 @@ from contextlib import suppress
 from pathlib import Path
 from uuid import UUID
 
+from . import review_mcp
 from .task_mounts import PRIVATE_MOUNT_NAMES, MountTargets
+from .task_review import ReviewedTurn
 from .task_store import TaskError
 
 # Only these typed tool names are published. Arguments, output, and reasoning stay private.
@@ -79,6 +81,7 @@ class AppWorker:
         self.outcome = None
         self.sent_turn = False
         self.profile = None
+        self.review = None
 
     async def send(self, frame):
         self.proc.stdin.write(json.dumps(frame).encode() + b"\n")
@@ -124,6 +127,8 @@ class AppWorker:
             sink.running(turn_id)
         if self.turn != turn_id:
             return
+        if self.review:
+            self.review.notice(method, params)
         if method in {"item/started", "item/completed"}:
             item = params.get("item", {})
             kind = item.get("type")
@@ -174,6 +179,21 @@ class AppWorker:
             "-c",
             "features.multi_agent=false",
         ]
+        auto = scope.get("approval_mode") == "auto_review"
+        approval = "on-request" if auto else "never"
+        if auto:
+            self.review = ReviewedTurn(scope, sink, executable)
+            for feature in (
+                "hooks",
+                "plugin_hooks",
+                "plugins",
+                "shell_tool",
+                "unified_exec",
+                "js_repl",
+                "code_mode",
+                "request_permissions_tool",
+            ):
+                args.extend(["-c", "features." + feature + "=false"])
         self.mount_targets.prepare(filesystem)
         self.proc = await asyncio.create_subprocess_exec(
             *args,
@@ -204,6 +224,8 @@ class AppWorker:
             for name in servers
         ):
             raise TaskError("Could not isolate a configured MCP server name")
+        if self.review and review_mcp.SERVER in servers:
+            raise TaskError("Reserved project review server name already configured")
         overrides = {f"mcp_servers.{name}.enabled": False for name in servers}
         for feature in (
             "apps",
@@ -221,11 +243,33 @@ class AppWorker:
         opts = {
             "cwd": scope["cwd"],
             "permissions": self.profile,
-            "approvalPolicy": "never",
+            "approvalPolicy": approval,
             "runtimeWorkspaceRoots": [scope["cwd"]],
             "config": overrides,
             "selectedCapabilityRoots": [],
         }
+        review_turn = {}
+        if self.review:
+            # The reviewer has no local execution environment. Every project command
+            # uses the broker's independent named permission profile.
+            review_turn = {"approvalsReviewer": "auto_review", "environments": []}
+            overrides["mcp_servers." + review_mcp.SERVER] = await self.review.start()
+            local = [
+                k
+                for k, v in filesystem.items()
+                if v == "read" and k.startswith(scope["cwd"] + "/") and not k.endswith("/.git")
+            ]
+            opts.update(
+                approvalsReviewer="auto_review",
+                developerInstructions=(
+                    "Use bridge_project.project_exec for ordinary project commands, including "
+                    "reads. For additional write access, use bridge_project.reviewed_project_exec "
+                    "with exact argv, absolute write_path and justification. For Git worktrees "
+                    "use git worktree add --detach --no-checkout NAME HEAD with write_path "
+                    "cwd/.git/worktrees. Report the tool outcome. Project read-only paths: "
+                )
+                + json.dumps(local),
+            )
         existing = task["native"]
         if existing:
             saved = (
@@ -236,7 +280,7 @@ class AppWorker:
             opts.pop("selectedCapabilityRoots", None)
             opts.update(threadId=existing, excludeTurns=True)
         else:
-            opts.update(ephemeral=False, threadSource="exec")
+            opts.update(ephemeral=False, threadSource="exec", **review_turn)
         reply = await self.rpc("thread/resume" if existing else "thread/start", opts, sink)
         meta = reply.get("thread") or {}
         self.thread = native_uuid(meta.get("id"))
@@ -245,7 +289,9 @@ class AppWorker:
             reply.get("cwd") != scope["cwd"]
             or meta.get("cwd") != scope["cwd"]
             or active.get("id") != self.profile
-            or reply.get("approvalPolicy") != "never"
+            or reply.get("approvalPolicy") != approval
+            or auto
+            and reply.get("approvalsReviewer") != "auto_review"
             or existing is not None
             and self.thread != existing
         ):
@@ -265,7 +311,8 @@ class AppWorker:
                 "cwd": scope["cwd"],
                 "permissions": self.profile,
                 "runtimeWorkspaceRoots": [scope["cwd"]],
-                "approvalPolicy": "never",
+                "approvalPolicy": approval,
+                **review_turn,
                 "input": [{"type": "text", "text": prompt, "text_elements": []}],
             },
             sink,
@@ -278,6 +325,8 @@ class AppWorker:
             raise Uncertain("Codex reported conflicting turn IDs")
         while self.outcome is None:
             await self.frame(sink)
+        if self.review and (self.review.error or self.review.reviews):
+            raise TaskError(self.review.error or "Official review did not finish")
         if self.outcome == "completed":
             return self.final or self.last_message
         if self.outcome in {"failed", "interrupted"}:
@@ -286,6 +335,8 @@ class AppWorker:
 
     async def stop(self):
         """Reap this worker's group before reporting cancellation or releasing a write lock."""
+        if self.review:
+            await self.review.close()
         proc = self.proc
         if proc is None:
             self.mount_targets.close()

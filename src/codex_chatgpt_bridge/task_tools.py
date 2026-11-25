@@ -17,6 +17,10 @@ class Inputs(BaseModel):
 
 
 class Scope(Inputs):
+    approval_mode: Literal["never", "auto_review"] | None = Field(
+        None,
+        description="Opt in for a locally authorized repo_edit session. Default: never.",
+    )
     permission_level: Level | None = None
     sandbox_mode: Sandbox | None = None
     target_paths: list[PathArg] | None = Field(None, max_length=32)

@@ -21,6 +21,7 @@ class BridgeGrant(BaseModel):
     read: bool = True
     write: bool = False
     execute: bool = False
+    review_write_paths: list[str] = Field(default_factory=list)
 
     @property
     def resolved_path(self) -> Path:
@@ -123,5 +124,11 @@ def _to_toml(config: BridgeConfig) -> str:
         lines.append(f"read = {str(grant.read).lower()}")
         lines.append(f"write = {str(grant.write).lower()}")
         lines.append(f"execute = {str(grant.execute).lower()}")
+        if grant.review_write_paths:
+            lines.append(
+                "review_write_paths = ["
+                + ", ".join(_quote(p) for p in grant.review_write_paths)
+                + "]"
+            )
         lines.append("")
     return "\n".join(lines)

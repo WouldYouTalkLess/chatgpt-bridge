@@ -39,8 +39,8 @@ class TaskService:
             self.history.text.redact,
         )
 
-    def check_scope(self, scope, *, inspect=False):
-        policy = authorize(self.task_config(), scope, inspect=inspect)
+    def check_scope(self, scope, *, inspect=False, review_path=None):
+        policy = authorize(self.task_config(), scope, inspect=inspect, review_path=review_path)
         state = self.task_store.path
         private = [
             self._config_path,
@@ -63,11 +63,11 @@ class TaskService:
         if cwd not in {str(p.resolve()) for p in self.task_config().history_projects}:
             raise TaskError("Project history access is not authorized")
 
-    def check_execution(self, task):
+    def check_execution(self, task, *, review_path=None):
         scope = json.loads(task["scope"])
         if task["legacy"] == 2:
             self.check_history_grant(scope["cwd"])
-        return self.check_scope(scope)
+        return self.check_scope(scope, review_path=review_path)
 
     async def _submit(
         self,
@@ -78,6 +78,7 @@ class TaskService:
         idempotency_key=None,
         cwd=None,
         permission_level=None,
+        approval_mode=None,
         sandbox_mode=None,
         target_paths=None,
         expected_result=None,
@@ -111,6 +112,10 @@ class TaskService:
             "expected_result": expected_result,
             "execution_timeout_s": execution_timeout_s,
         }
+        if approval_mode is not None:
+            intent["approval_mode"] = approval_mode
+        if native and approval_mode == "auto_review":
+            raise TaskError("Start a new reviewed session instead of importing a native thread")
         prompt = raw_prompt
         if expected_result and prompt:
             prompt += "\n\nExpected result:\n" + expected_result
@@ -120,6 +125,7 @@ class TaskService:
                 parent,
                 cwd=cwd,
                 permission_level=permission_level,
+                approval_mode=approval_mode,
                 sandbox_mode=sandbox_mode,
                 target_paths=target_paths,
             )
@@ -302,6 +308,11 @@ class TaskService:
             status = store.view(db, task)
             if task["state"] != "interrupted":
                 return status
+            if status.get("approval_mode") == "auto_review":
+                return {
+                    **status,
+                    "recovery_note": "Inspect command receipts before releasing the task",
+                }
             attempt = db.execute("SELECT * FROM attempts WHERE id=?", (task["attempt"],)).fetchone()
             if (
                 not attempt

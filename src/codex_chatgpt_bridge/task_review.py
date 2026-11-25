@@ -1,0 +1,315 @@
+"""Per-turn official approval receipts and bounded local execution for reviewed sessions."""
+
+import asyncio
+import json
+import os
+import re
+import signal
+import sys
+import tempfile
+from contextlib import suppress
+from hashlib import sha256
+from pathlib import Path
+from uuid import uuid4
+
+from . import review_exec_guard, review_mcp
+from .security import is_sensitive_path
+from .task_store import TaskError, canonical
+
+OUTCOMES = {"approved", "denied", "timedOut", "aborted"}
+SAFE_ID = re.compile(r"[a-zA-Z0-9_:.\-]{1,180}")
+
+
+class ReviewedTurn:
+    def __init__(self, scope, sink, executable):
+        self.scope = scope
+        self.sink = sink
+        self.executable = str(Path(executable).resolve())
+        self.calls = {}
+        self.reviews = {}
+        self.changed = asyncio.Event()
+        self.handlers = set()
+        self.temp = None
+        self.server = None
+        self.error = None
+
+    async def start(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="bridge-review-", dir="/tmp")
+        address = str(Path(self.temp.name) / "rpc")
+        self.server = await asyncio.start_unix_server(self.handle, address, limit=65000)
+        return {
+            "command": sys.executable,
+            "args": ["-I", str(Path(review_mcp.__file__).resolve()), address],
+            "required": True,
+            "enabled": True,
+            "enabled_tools": [review_mcp.BASE, review_mcp.REVIEW],
+            "default_tools_approval_mode": "prompt",
+            "tool_timeout_sec": 135,
+            "tools": {
+                review_mcp.BASE: {"approval_mode": "approve"},
+                review_mcp.REVIEW: {"approval_mode": "prompt"},
+            },
+        }
+
+    def notice(self, method, p):
+        item = p.get("item", {})
+        if item.get("type") == "mcpToolCall" and item.get("server") == review_mcp.SERVER:
+            key = item["id"]
+            if method == "item/started":
+                if key in self.calls:
+                    raise TaskError("Duplicate project tool call")
+                self.calls[key] = {
+                    "name": item["tool"],
+                    "args": canonical(item["arguments"]),
+                    "used": False,
+                    "approved": False,
+                }
+            elif method == "item/completed":
+                call = self.calls.pop(key, None)
+                if call and call["name"] == review_mcp.REVIEW and not call["used"]:
+                    self.error = "Reviewed command did not receive a matching execution receipt"
+            self.changed.set()
+        if method not in {"item/autoApprovalReview/started", "item/autoApprovalReview/completed"}:
+            return
+        rid, target = p.get("reviewId"), p.get("targetItemId")
+        if not isinstance(rid, str) or not SAFE_ID.fullmatch(rid):
+            raise TaskError("Invalid official review ID")
+        action = p.get("action") or {}
+        record = self.calls.get(target)
+        matches = (
+            record is not None
+            and record["name"] == review_mcp.REVIEW
+            and action.get("type") == "mcpToolCall"
+            and action.get("server") == review_mcp.SERVER
+            and action.get("toolName") == review_mcp.REVIEW
+        )
+        status = p["review"].get("status")
+        data = {
+            "review_id": rid,
+            "status": status if status in OUTCOMES | {"inProgress"} else "failed",
+        }
+        for field, allowed in (
+            ("riskLevel", {"low", "medium", "high", "critical"}),
+            ("userAuthorization", {"low", "medium", "high", "unknown"}),
+        ):
+            v = p["review"].get(field)
+            if isinstance(v, str) and v in allowed:
+                data[field] = v
+        if matches:
+            data["action_sha256"] = sha256(record["args"].encode()).hexdigest()
+            args = json.loads(record["args"])
+            if args.get("write_path") == str(Path(self.scope["cwd"]) / ".git/worktrees"):
+                data["operation"] = "git_worktree"
+        if method.endswith("/started"):
+            if not matches or rid in self.reviews or status != "inProgress":
+                raise TaskError("Unexpected official review request")
+            self.reviews[rid] = target
+            self.sink.output("review_started", data)
+        else:
+            valid = matches and self.reviews.pop(rid, None) == target and status in OUTCOMES
+            if status == "approved":
+                valid = valid and p.get("decisionSource") == "agent"
+            if not valid:
+                data["status"] = "failed"
+            elif p.get("decisionSource") == "agent":
+                data["decision_source"] = "agent"
+            self.sink.output("review_completed", data)
+            if not valid or status != "approved":
+                raise TaskError("Official Auto-review: " + data["status"])
+            record["approved"] = True
+            record["review_id"] = rid
+        self.changed.set()
+
+    async def claim(self, name, args):
+        # Native stdio notifications and MCP requests use independent channels.
+        # Match one pending item in this thread/turn, once, including the arguments.
+        signature = canonical(args)
+        async with asyncio.timeout(8):
+            while True:
+                self.changed.clear()
+                for call in self.calls.values():
+                    if (
+                        not call["used"]
+                        and call["name"] == name
+                        and call["args"] == signature
+                        and (name == review_mcp.BASE or call["approved"])
+                    ):
+                        call["used"] = True
+                        return call.get("review_id")
+                await self.changed.wait()
+
+    async def handle(self, reader, writer):
+        job = asyncio.current_task()
+        self.handlers.add(job)
+        success = False
+        matched = False
+        failure = None
+        rid = None
+        output = "Project command interrupted"
+        try:
+            async with asyncio.timeout(4):
+                payload = json.loads(await reader.readline())
+            name, args = payload["name"], payload["arguments"]
+            if name not in {review_mcp.BASE, review_mcp.REVIEW} or not isinstance(args, dict):
+                raise TaskError("Unknown project operation")
+            rid = await self.claim(name, args)
+            matched = True
+            success, output = await self.execute(name, args)
+            if name == review_mcp.REVIEW and not success:
+                failure = self.error = "Reviewed command returned a failure"
+        except (TaskError, OSError, ValueError, KeyError, TimeoutError) as exc:
+            output = (
+                str(exc)
+                if isinstance(exc, TaskError)
+                else "Project command unavailable: " + type(exc).__name__
+            )
+            if matched and name == review_mcp.REVIEW:
+                failure = self.error = output
+        finally:
+            try:
+                if matched:
+                    self.sink.output(
+                        "project_command",
+                        {
+                            "review_id": rid,
+                            "reviewed": name == review_mcp.REVIEW,
+                            "succeeded": success,
+                            **({"error": failure} if failure else {}),
+                        },
+                    )
+                if not job.cancelling():
+                    writer.write(
+                        json.dumps(
+                            {"content": [{"type": "text", "text": output}], "isError": not success}
+                        ).encode()
+                        + b"\n"
+                    )
+                    await writer.drain()
+            finally:
+                writer.close()
+                self.handlers.discard(job)
+
+    async def execute(self, name, args):
+        argv = args.get("argv")
+        if (
+            not isinstance(argv, list)
+            or not 1 <= len(argv) <= 128
+            or any(not isinstance(a, str) or "\x00" in a for a in argv)
+            or not argv[0]
+        ):
+            raise TaskError("Invalid project command arguments")
+        root = Path(self.scope["cwd"])
+        if name == review_mcp.REVIEW:
+            if (
+                set(args) != {"argv", "justification", "write_path"}
+                or not isinstance(args["justification"], str)
+                or not args["justification"].strip()
+                or not isinstance(args["write_path"], str)
+            ):
+                raise TaskError("A reviewed command requires a write path and justification")
+            path = args["write_path"]
+            policy = self.sink.reviewed_filesystem(path)
+            if path == str(root / ".git/worktrees"):
+                if (
+                    len(argv) != 7
+                    or argv[:5] != ["git", "worktree", "add", "--detach", "--no-checkout"]
+                    or argv[6] != "HEAD"
+                    or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,90}", argv[5])
+                    or is_sensitive_path(root / argv[5])
+                    or policy.get(str(root / argv[5]), "write") != "write"
+                    or os.path.lexists(root / argv[5])
+                    or os.path.lexists(Path(path) / argv[5])
+                    or (root / ".git/commondir").exists()
+                    or policy.get(str(root)) != "write"
+                ):
+                    raise TaskError(
+                        "Worktree review requires a new child, detached HEAD and no checkout"
+                    )
+                # Git needs the registration directory even in a fresh checkout. Create only
+                # this literal child of the verified main gitdir after consuming the receipt.
+                parent = os.open(root / ".git", os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    if os.readlink(f"/proc/self/fd/{parent}") != str(root / ".git"):
+                        raise TaskError("Git directory changed during review")
+                    with suppress(FileExistsError):
+                        os.mkdir("worktrees", mode=0o700, dir_fd=parent)
+                    if Path(path).resolve() != Path(path) or not Path(path).is_dir():
+                        raise TaskError("Invalid Git worktree registration directory")
+                finally:
+                    os.close(parent)
+                argv = [
+                    "/usr/bin/git",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.fsmonitor=false",
+                    *argv[1:],
+                ]
+        else:
+            if set(args) != {"argv"}:
+                raise TaskError("Unexpected project command arguments")
+            policy = self.sink.filesystem()
+        policy[self.executable] = "read"
+        profile = "bridge_command_" + uuid4().hex
+        conf = (
+            "permissions."
+            + profile
+            + ".filesystem={"
+            + ", ".join(json.dumps(k) + "=" + json.dumps(v) for k, v in policy.items())
+            + "}"
+        )
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-I",
+            str(Path(review_exec_guard.__file__).resolve()),
+            self.executable,
+            "sandbox",
+            "-C",
+            str(root),
+            "-P",
+            profile,
+            "-c",
+            conf,
+            "-c",
+            "permissions." + profile + ".network.enabled=false",
+            "--",
+            *argv,
+            cwd=root,
+            env={
+                "HOME": str(Path.home()),
+                "PATH": "/usr/bin:/bin",
+                "LANG": "C.UTF-8",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_TERMINAL_PROMPT": "0",
+            },
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
+        )
+        data = bytearray()
+        try:
+            async with asyncio.timeout(115):
+                while block := await proc.stdout.read(8192):
+                    data.extend(block[: max(0, 16000 - len(data))])
+                await proc.wait()
+        finally:
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            await proc.wait()
+        return proc.returncode == 0, self.sink.redact(
+            data.decode(errors="replace")
+        ) or f"exit {proc.returncode}"
+
+    async def close(self):
+        if self.server:
+            self.server.close()
+            await self.server.wait_closed()
+        jobs = list(self.handlers)
+        for job in jobs:
+            job.cancel()
+        if jobs:
+            await asyncio.gather(*jobs, return_exceptions=True)
+        if self.temp:
+            self.temp.cleanup()

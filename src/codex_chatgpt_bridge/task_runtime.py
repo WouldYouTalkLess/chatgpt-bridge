@@ -31,6 +31,10 @@ class AttemptSink:
         self.profile_snapshot = dict(policy)
         return policy
 
+    def reviewed_filesystem(self, path):
+        self.filesystem()
+        return self.runtime.authorize(self.task, review_path=path)
+
     def process_started(self, pid):
         with self.store.transaction() as db:
             db.execute(
