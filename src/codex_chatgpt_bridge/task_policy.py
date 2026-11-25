@@ -2,7 +2,13 @@
 
 from pathlib import Path
 
-from .security import SENSITIVE_NAMES, SENSITIVE_SEGMENTS, is_sensitive_path, resolve_user_path
+from .security import (
+    SENSITIVE_NAMES,
+    SENSITIVE_SEGMENTS,
+    conda_runtime_paths,
+    is_sensitive_path,
+    resolve_user_path,
+)
 from .task_store import TaskError
 
 LEVELS = {"read_only": 0, "local_file_write": 1, "repo_edit": 2, "shell_command": 3}
@@ -135,12 +141,21 @@ def authorize(cfg, scope, *, inspect=False, review_path=None):
     check(root, execute=not inspect)
     paths = scope["target_paths"] or [str(root)]
     filesystem = {":minimal": "read"}
+    dependencies = (
+        conda_runtime_paths(cfg.conda_read_prefixes) if cfg.trust_mode == "restricted" else []
+    )
+    for dep in dependencies:
+        # A local denial wins. Never install a read rule beneath an unreadable grant.
+        if not any(dep.is_relative_to(g.resolved_path) and not g.read for g in cfg.grants):
+            filesystem[str(dep)] = "read"
     for path in paths:
         check(path, write=writable, execute=not inspect)
         filesystem[path] = "write" if writable else "read"
     if cfg.trust_mode != "full_delegate":
         for g in cfg.grants:
             p = g.resolved_path
+            if not g.read and any(p.is_relative_to(dep) for dep in dependencies):
+                filesystem[str(p)] = "deny"
             if any(p.is_relative_to(Path(base)) for base in paths):
                 if not g.read or not g.execute:
                     filesystem[str(p)] = "deny"

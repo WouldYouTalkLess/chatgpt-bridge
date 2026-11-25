@@ -87,3 +87,25 @@ def is_sensitive_path(path: Path) -> bool:
     if any(segment in lowered_parts or segment in joined for segment in SENSITIVE_SEGMENTS):
         return True
     return any(keyword in name for keyword in SENSITIVE_KEYWORDS)
+
+
+def conda_runtime_paths(prefixes):
+    """Expose only installed runtime trees. Prefix roots may hold account or environment state."""
+    paths = []
+    for prefix in prefixes:
+        if (
+            not prefix.is_absolute()
+            or prefix != prefix.resolve()
+            or prefix == Path("/")
+            or any(c in str(prefix) for c in "*?[]{}")
+            or is_sensitive_path(prefix)
+        ):
+            raise ValueError("Conda read prefixes must be canonical absolute environment paths")
+        marker = prefix / "conda-meta/history"
+        if marker != marker.resolve() or not marker.is_file():
+            continue  # A removed environment must not prevent unrelated project tasks.
+        for name in ("bin", "lib", "include", "share", "libexec", "compiler_compat"):
+            path = prefix / name
+            if path == path.resolve() and path.is_dir():
+                paths.append(path)
+    return paths

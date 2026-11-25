@@ -180,3 +180,8 @@ git worktree add -b codex/development artifacts/worktrees/development 2047e52db7
 在 `codex_task_events` 中用 review_id 对照 `review_started`、`review_completed` 和 `project_command`。前两项带有动作摘要哈希，可用来核对两次事件是否针对相同参数。最后一项记录命令执行结果。来源 `agent` 表示 Codex 的正式裁决，来源 `bridge` 表示本地截止、取消、故障或服务恢复时补记的未完成审核。拒绝、超时、回执不匹配都不会授予额外权限，服务重启也不会重放命令。中断期间的工作区副作用需要本机核对后再释放任务锁。
 
 [OpenAI 关于 Auto-review 的说明](https://learn.chatgpt.com/docs/sandboxing/auto-review) · [Codex MCP 工具审批设置](https://learn.chatgpt.com/docs/extend/mcp)
+
+
+## 读取项目外的 Conda 环境
+
+本机配置的顶层 `conda_read_prefixes` 可以列出已安装 Conda 环境的绝对路径。Bridge 向 MCP 的读取、显式指定目录的搜索、以及已授权项目启动的任务开放这些环境的 `bin`、`lib`、`include`、`share`、`libexec` 和 `compiler_compat` 目录。任务可以使用环境中 Python 的绝对路径。该设置不授予写入环境、改变任务工作目录或启动新项目的权限。搜索省略目录时仍只搜索项目授权。Conda 的账号配置、环境变量状态和包缓存位于运行目录之外。新安装的默认列表为空。

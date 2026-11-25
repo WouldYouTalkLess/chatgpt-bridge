@@ -255,7 +255,7 @@ def tool_definitions(
         {
             "name": "search_files",
             "title": "Search approved local files",
-            "description": "Search text in user-approved readable directories with ripgrep.",
+            "description": "Search a project or Conda runtime path. Defaults to project grants.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -271,7 +271,7 @@ def tool_definitions(
         {
             "name": "read_file",
             "title": "Read approved local file",
-            "description": "Read a UTF-8 text file inside a user-approved readable directory.",
+            "description": "Read a text file in an approved project or Conda runtime directory.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

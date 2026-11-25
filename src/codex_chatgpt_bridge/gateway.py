@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
+import stat
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +22,7 @@ from .config import (
 )
 from .history import CodexHistory
 from .history_tools import HISTORY_TOOLS
-from .security import is_relative_to, is_sensitive_path, resolve_user_path
+from .security import conda_runtime_paths, is_relative_to, is_sensitive_path, resolve_user_path
 from .task_service import TaskService
 from .task_store import TaskError
 from .task_tools import task_names
@@ -71,6 +74,7 @@ class LocalGateway(TaskService):
             "trust_mode": self._config.trust_mode,
             "tool_profile": self._config.tool_profile,
             "grant_count": len(self._config.grants),
+            "conda_read_prefixes": [str(p) for p in self._config.conda_read_prefixes],
             "auth_required": True,
             "codex_tasks_enabled": self._config.enable_codex_tasks,
             "history_projects": self.history.projects,
@@ -102,6 +106,7 @@ class LocalGateway(TaskService):
         return {
             "trust_mode": self._config.trust_mode,
             "full_delegate": self._config.trust_mode == "full_delegate",
+            "conda_read_prefixes": [str(p) for p in self._config.conda_read_prefixes],
             "grants": [
                 {
                     "name": grant.name,
@@ -178,7 +183,19 @@ class LocalGateway(TaskService):
             raise BridgeError(f"max_chars must be between 1 and {self._config.max_file_chars}")
         if not resolved.exists() or not resolved.is_file():
             raise BridgeError(f"file does not exist: {resolved}")
-        text = await asyncio.to_thread(resolved.read_text, encoding="utf-8", errors="replace")
+
+        def read_limited():
+            fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, encoding="utf-8", errors="replace") as stream:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise BridgeError("read_file requires a regular file")
+                if Path("/proc/self/fd").is_dir():
+                    actual = Path(os.readlink(f"/proc/self/fd/{fd}"))
+                    if actual != resolved:
+                        raise BridgeError("File path changed during read")
+                return stream.read(limit + 1)
+
+        text = await asyncio.to_thread(read_limited)
         truncated = len(text) > limit
         return {
             "path": str(resolved),
@@ -221,7 +238,13 @@ class LocalGateway(TaskService):
             raise BridgeError("max_results must be between 1 and 200")
         if shutil.which("rg") is None:
             raise BridgeError("ripgrep is required for search_files")
-        roots = [self._authorize(root, read=True)] if root else self._readable_roots()
+        if root and resolve_user_path(root) in self._config.conda_read_prefixes:
+            roots = [
+                self._authorize(str(p), read=True)
+                for p in conda_runtime_paths([resolve_user_path(root)])
+            ]
+        else:
+            roots = [self._authorize(root, read=True)] if root else self._readable_roots()
         matches: list[JsonObject] = []
         for search_root in roots:
             if not search_root.exists():
@@ -255,6 +278,15 @@ class LocalGateway(TaskService):
             raise BridgeError(f"refusing sensitive-looking path: {resolved}")
         grant = self._matching_grant(resolved)
         if grant is None:
+            if (
+                read
+                and not (write or execute)
+                and any(
+                    resolved.is_relative_to(p)
+                    for p in conda_runtime_paths(self._config.conda_read_prefixes)
+                )
+            ):
+                return resolved
             raise BridgeError(f"path is not inside an approved grant: {resolved}")
         if read and not grant.read:
             raise BridgeError(f"read is not allowed for grant: {grant.resolved_path}")
@@ -278,45 +310,57 @@ class LocalGateway(TaskService):
     async def _run_rg(self, *, query: str, root: Path, remaining: int) -> list[JsonObject]:
         command = [
             "rg",
+            "--no-config",
+            "--no-follow",
+            "--with-filename",
+            "--null",
             "--line-number",
             "--column",
             "--no-heading",
             "--color",
             "never",
-            "--glob",
-            "!.git/**",
-            "--glob",
-            "!.venv/**",
-            "--glob",
-            "!node_modules/**",
-            query,
-            str(root),
+            "--max-columns",
+            "600",
+            "--max-columns-preview",
         ]
+        for name in (".git", ".venv", "node_modules"):
+            command.extend(["--glob", f"!{name}/**"])
+        command.extend(["-e", query, "--", str(root)])
         process = await asyncio.create_subprocess_exec(
             *command,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
         )
-        stdout_bytes, stderr_bytes = await process.communicate()
-        if process.returncode not in {0, 1}:
-            raise BridgeError(stderr_bytes.decode("utf-8", errors="replace")[-2000:])
-        matches: list[JsonObject] = []
-        for line in stdout_bytes.decode("utf-8", errors="replace").splitlines():
-            if len(matches) >= remaining:
-                break
-            parts = line.split(":", 3)
-            if len(parts) != 4:
-                continue
-            path, line_no, column, text = parts
-            candidate = Path(path).resolve(strict=False)
-            if is_sensitive_path(candidate):
-                continue
-            matches.append(
-                {
-                    "path": str(candidate),
-                    "line": int(line_no),
-                    "column": int(column),
-                    "text": text[:500],
-                }
-            )
-        return matches
+        matches = []
+        try:
+            while len(matches) < remaining:
+                try:
+                    filename = await process.stdout.readuntil(b"\0")
+                except asyncio.IncompleteReadError:
+                    break
+                line = await process.stdout.readline()
+                parts = line.rstrip(b"\n").split(b":", 2)
+                if len(parts) != 3 or not parts[0].isdigit() or not parts[1].isdigit():
+                    continue
+                try:
+                    path = self._authorize(os.fsdecode(filename[:-1]), read=True)
+                except (BridgeError, OSError):
+                    continue
+                if is_sensitive_path(path):
+                    continue
+                matches.append(
+                    {
+                        "path": str(path),
+                        "line": int(parts[0]),
+                        "column": int(parts[1]),
+                        "text": parts[2].decode(errors="replace")[:500],
+                    }
+                )
+            if len(matches) < remaining and await process.wait() not in {0, 1} and not matches:
+                raise BridgeError("ripgrep could not complete the search")
+            return matches
+        finally:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                await process.communicate()

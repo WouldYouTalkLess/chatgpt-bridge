@@ -42,6 +42,7 @@ class BridgeConfig(BaseModel):
     trust_mode: TrustMode = "restricted"
     tool_profile: ToolProfile = "full"
     enable_codex_tasks: bool = False
+    conda_read_prefixes: list[Path] = Field(default_factory=list)
     history_projects: list[Path] = Field(default_factory=list)
     max_file_chars: int = 200_000
     max_write_chars: int = 400_000
@@ -128,6 +129,12 @@ def _to_toml(config: BridgeConfig) -> str:
         f"max_write_chars = {config.max_write_chars}",
         "",
     ]
+    if config.conda_read_prefixes:
+        lines.append(
+            "conda_read_prefixes = ["
+            + ", ".join(_quote(str(p)) for p in config.conda_read_prefixes)
+            + "]"
+        )
     for grant in config.grants:
         lines.append("[[grants]]")
         lines.append(f"path = {_quote(str(grant.resolved_path))}")
