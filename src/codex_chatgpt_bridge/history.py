@@ -249,6 +249,67 @@ class CodexHistory:
             seen.add(parent)
         return True
 
+    async def approve_import(self, project: str, session: str) -> None:
+        root = self._project(project)
+        async with self._client() as rpc:
+            if await self._metadata(rpc, root, session) is None:
+                raise HistoryError("Session unavailable in the selected project")
+
+    async def recover_turn(self, project: str, session: str, turn_id: str):
+        """Read only the exact native turn previously bound to an authorized bridge attempt."""
+        async with self._client() as rpc:
+            if await self._metadata(rpc, project, session) is None:
+                return None
+            cursor = None
+            for _ in range(4):
+                data = await rpc.request(
+                    "thread/turns/list",
+                    {
+                        "threadId": session,
+                        "sortDirection": "desc",
+                        "itemsView": "notLoaded",
+                        "limit": 20,
+                        "cursor": cursor,
+                    },
+                )
+                turns, cursor = _page(data, cursor)
+                target = next((t for t in turns if t.get("id") == turn_id), None)
+                if target:
+                    break
+                if cursor is None:
+                    return None
+            if not target:
+                return None
+            if target.get("status") == "failed":
+                return "failed", None
+            if target.get("status") != "completed":
+                return None
+            cursor = None
+            for _ in range(4):
+                data = await rpc.request(
+                    "thread/items/list",
+                    {
+                        "threadId": session,
+                        "turnId": turn_id,
+                        "sortDirection": "desc",
+                        "limit": 20,
+                        "cursor": cursor,
+                    },
+                )
+                entries, cursor = _page(data, cursor)
+                for entry in entries:
+                    item = entry.get("item", {})
+                    if (
+                        entry.get("turnId") == turn_id
+                        and item.get("type") == "agentMessage"
+                        and item.get("phase") == "final_answer"
+                        and isinstance(item.get("text"), str)
+                    ):
+                        return "succeeded", self.text.redact(item["text"])
+                if cursor is None:
+                    break
+            return None
+
     async def list_sessions(
         self,
         *,

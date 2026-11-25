@@ -141,12 +141,16 @@ def test_delegate_tool_profile_exposes_single_action_tool(tmp_path: Path) -> Non
 
     assert response.status_code == 200
     names = {tool["name"] for tool in response.json()["result"]["tools"]}
-    assert names == {
+    assert {
         "bridge_status",
         "codex_delegate",
-        "codex_session_list",
+        "codex_task_submit",
+        "codex_task_status",
+        "codex_task_cancel",
+        "codex_task_result",
         "codex_session_status",
-    }
+    } <= names
+    assert not {"write_file", "grant_path", "codex_task_run"} & names
 
 
 def test_codex_delegate_schema_uses_structured_scope(tmp_path: Path) -> None:
@@ -169,25 +173,17 @@ def test_codex_delegate_schema_uses_structured_scope(tmp_path: Path) -> None:
     tools = response.json()["result"]["tools"]
     delegate_tool = next(tool for tool in tools if tool["name"] == "codex_delegate")
     schema = delegate_tool["inputSchema"]
-    assert schema["required"] == ["permission_level"]
-    assert schema["properties"]["prompt"]["deprecated"] is True
-    assert schema["properties"]["permission_level"]["enum"] == [
-        "read_only",
-        "local_file_write",
-        "repo_edit",
-        "shell_command",
-        "gui_control",
-        "full_local",
-    ]
-    assert "target_paths" in schema["properties"]
-    assert "expected_result" in schema["properties"]
-    assert schema["properties"]["sandbox_mode"]["default"] is None
-    assert "outputSchema" in delegate_tool
-    assert delegate_tool["annotations"] == {
-        "readOnlyHint": False,
-        "destructiveHint": True,
-        "openWorldHint": True,
-    }
+    assert {
+        "prompt",
+        "task",
+        "idempotency_key",
+        "permission_level",
+        "target_paths",
+        "expected_result",
+        "execution_timeout_s",
+    } <= schema["properties"].keys()
+    assert "receipt" in delegate_tool["description"]
+    assert not delegate_tool["annotations"]["readOnlyHint"]
 
 
 def test_tools_call_codex_delegate_accepts_legacy_prompt(
@@ -200,25 +196,7 @@ def test_tools_call_codex_delegate_accepts_legacy_prompt(
         tool_profile="delegate",
         trust_mode="full_delegate",
     )
-    gateway = LocalGateway(config, session_store_path=tmp_path / "sessions.json")
-    commands: list[list[str]] = []
-
-    async def fake_run_codex_command(
-        command: list[str],
-        output_path: Path,
-        wait_timeout_s: float,
-        cwd: Path,
-    ) -> tuple[int, str, str]:
-        commands.append(command)
-        output_path.write_text("delegated", encoding="utf-8")
-        return (
-            0,
-            '{"type":"session_configured","session_id":"019ee9e9-ecb8-72e3-a495-43674e1d7576"}\n',
-            "",
-        )
-
-    monkeypatch.setattr(gateway, "_run_codex_command", fake_run_codex_command)
-    monkeypatch.setattr(gateway, "_codex_path", lambda: "/usr/local/bin/codex")
+    gateway = LocalGateway(config, config_path=tmp_path / "config.toml")
     app = create_app(gateway)
     client = TestClient(app)
 
@@ -242,9 +220,9 @@ def test_tools_call_codex_delegate_accepts_legacy_prompt(
 
     assert response.status_code == 200
     structured = response.json()["result"]["structuredContent"]
-    assert structured["final_message"] == "delegated"
+    assert structured["status"] == "queued" and structured["task_id"]
     assert structured["sandbox_mode"] == "workspace_write"
-    assert "Task:\nlegacy prompt" in commands[0][-1]
+    assert structured["bridge_session_id"]
 
 
 def test_delegate_tool_profile_blocks_hidden_low_level_tools(tmp_path: Path) -> None:

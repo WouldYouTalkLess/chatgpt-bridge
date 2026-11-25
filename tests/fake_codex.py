@@ -1,0 +1,92 @@
+"""Stdio Codex App Server fixture. Includes a controllable real child process."""
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from uuid import uuid4
+
+trace = Path(os.environ["BRIDGE_TEST_TRACE"])
+cwd = str(Path.cwd())
+
+
+def write(kind, **data):
+    with (trace / "calls").open("a") as f:
+        print(json.dumps({"kind": kind, "pid": os.getpid(), **data}), file=f, flush=True)
+
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+
+def note(method, **params):
+    emit({"method": method, "params": params})
+
+
+def response(req, **result):
+    emit({"id": req["id"], "result": result})
+
+
+write("process")
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req.get("method")
+    p = req.get("params", {})
+    if m == "initialize":
+        response(req)
+    elif m == "config/read":
+        response(req, config={"mcp_servers": {"fixture": {}}})
+    elif m == "thread/read":
+        response(req, thread={"id": p["threadId"], "cwd": cwd})
+    elif m in {"thread/start", "thread/resume"}:
+        assert p["config"]["mcp_servers.fixture.enabled"] is False
+        if (trace / "delay-binding").exists():
+            while not (trace / "allow-binding").exists():
+                time.sleep(0.015)
+        profile = p["permissions"]
+        native = p.get("threadId", str(uuid4()))
+        write(m, native=native, profile=profile, cwd=cwd)
+        response(
+            req,
+            cwd=cwd,
+            thread={"id": native, "cwd": cwd},
+            activePermissionProfile={"id": profile},
+            approvalPolicy="never",
+        )
+    elif m == "turn/start":
+        assert (
+            p["threadId"] == native
+            and p["permissions"] == profile
+            and p["approvalPolicy"] == "never"
+        )
+        prompt = p["input"][0]["text"]
+        turn = str(uuid4())
+        common = {"threadId": native, "turnId": turn}
+        write("turn", native=native, prompt=prompt)
+        note("turn/started", threadId=native, turn={"id": turn})
+        response(req, turn={"id": turn})
+        note("item/completed", **common, item={"type": "reasoning", "text": "HIDDEN_FIXTURE"})
+        note(
+            "item/started", **common, item={"type": "commandExecution", "command": "HIDDEN_FIXTURE"}
+        )
+        note(
+            "item/completed",
+            **common,
+            item={"type": "agentMessage", "phase": "commentary", "text": "public progress"},
+        )
+        if "stall" in prompt:
+            while not (trace / "release").exists():
+                time.sleep(0.015)
+        if "crash" in prompt:
+            sys.exit(7)
+        text = "abc123" * 5200 if "large" in prompt else "done"
+        if "secrets" in prompt:
+            text = "public " + "sk-proj-" + "x" * 50 + " fixture-connector"
+        note(
+            "item/completed",
+            **common,
+            item={"type": "agentMessage", "phase": "final_answer", "text": text},
+        )
+        status = "failed" if "fail-turn" in prompt else "completed"
+        note("turn/completed", threadId=native, turn={"id": turn, "status": status})

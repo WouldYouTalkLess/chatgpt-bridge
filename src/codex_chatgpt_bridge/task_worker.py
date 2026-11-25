@@ -1,0 +1,277 @@
+"""A single local Codex App Server and one model turn per claimed attempt."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import signal
+from contextlib import suppress
+from pathlib import Path
+from uuid import UUID
+
+from .task_store import TaskError
+
+# Only these typed tool names are published. Arguments, output, and reasoning stay private.
+TOOL_KINDS = {
+    "commandExecution",
+    "fileChange",
+    "webSearch",
+    "mcpToolCall",
+    "dynamicToolCall",
+    "imageView",
+}
+FRAME_LIMIT = 32 * 1024 * 1024
+
+
+class Uncertain(TaskError):
+    pass
+
+
+def process_identity(pid):
+    try:
+        tail = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip() + ":" + tail[19]
+    except (OSError, IndexError):
+        return None
+
+
+def native_uuid(value):
+    try:
+        result = str(UUID(value))
+    except (ValueError, TypeError, AttributeError):
+        raise TaskError("Codex returned an invalid thread ID") from None
+    return result
+
+
+class AppWorker:
+    def __init__(self, executable="codex"):
+        self.executable = executable
+        self.proc = None
+        self.sequence = 0
+        self.thread = None
+        self.turn = None
+        self.final = ""
+        self.last_message = ""
+        self.outcome = None
+        self.sent_turn = False
+        self.profile = None
+
+    async def send(self, frame):
+        self.proc.stdin.write(json.dumps(frame).encode() + b"\n")
+        await self.proc.stdin.drain()
+
+    async def frame(self, sink):
+        line = await self.proc.stdout.readline()
+        if not line:
+            raise Uncertain("Codex connection closed before a terminal turn event")
+        obj = json.loads(line)
+        if not isinstance(obj, dict):
+            raise Uncertain("Invalid Codex protocol frame")
+        if "method" in obj and "id" in obj:
+            await self.send(
+                {"id": obj["id"], "error": {"code": -32601, "message": "Client action unavailable"}}
+            )
+        elif "method" in obj:
+            await self.notification(obj["method"], obj.get("params") or {}, sink)
+        return obj
+
+    async def rpc(self, method, params, sink):
+        self.sequence += 1
+        seq = self.sequence
+        await self.send({"id": seq, "method": method, "params": params})
+        while True:
+            obj = await self.frame(sink)
+            if obj.get("id") == seq and "method" not in obj:
+                if "error" in obj:
+                    raise TaskError("Codex rejected " + method)
+                if not isinstance(obj.get("result"), dict):
+                    raise Uncertain("Invalid Codex response to " + method)
+                return obj["result"]
+
+    async def notification(self, method, params, sink):
+        if not self.thread or params.get("threadId") != self.thread or not self.sent_turn:
+            return
+        turn = params.get("turn", {})
+        turn_id = params.get("turnId") or turn.get("id")
+        if not isinstance(turn_id, str) or self.turn is not None and turn_id != self.turn:
+            return
+        if self.turn is None and method == "turn/started":
+            self.turn = turn_id
+            sink.running(turn_id)
+        if self.turn != turn_id:
+            return
+        if method in {"item/started", "item/completed"}:
+            item = params.get("item", {})
+            kind = item.get("type")
+            if kind in TOOL_KINDS:
+                sink.output("tool", {"type": kind, "phase": method.split("/")[1]})
+            if kind == "agentMessage" and method == "item/completed":
+                txt = item.get("text")
+                phase = item.get("phase")
+                if phase in (None, "commentary", "final_answer") and isinstance(txt, str) and txt:
+                    safe = await asyncio.to_thread(sink.public_message, txt, phase)
+                    if phase is None:
+                        self.last_message = safe
+                    if phase == "final_answer":
+                        self.final = safe
+        elif method == "turn/completed":
+            self.outcome = turn.get("status") or "unknown"
+
+    async def run(self, task, sink):
+        scope = json.loads(task["scope"])
+        self.profile = "bridge_" + task["attempt"].replace("-", "")
+        filesystem = sink.filesystem()
+        executable = shutil.which(self.executable)
+        if not executable:
+            raise TaskError("Codex executable not found")
+        # Standalone Codex re-execs this binary inside its command sandbox.
+        filesystem[str(Path(executable).resolve())] = "read"
+        # Use one profile for thread creation, resume and every turn.
+        conf = (
+            "permissions."
+            + self.profile
+            + ".filesystem={"
+            + ", ".join(json.dumps(k) + " = " + json.dumps(v) for k, v in filesystem.items())
+            + "}"
+        )
+        args = [
+            self.executable,
+            "app-server",
+            "--listen",
+            "stdio://",
+            "-c",
+            conf,
+            "-c",
+            "permissions." + self.profile + ".network.enabled=false",
+            "-c",
+            "default_permissions=" + json.dumps(self.profile),
+            "-c",
+            "features.apps=false",
+            "-c",
+            "features.multi_agent=false",
+        ]
+        self.proc = await asyncio.create_subprocess_exec(
+            *args,
+            cwd=scope["cwd"],
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+            limit=FRAME_LIMIT,
+        )
+        sink.process_started(self.proc.pid)
+        await self.rpc(
+            "initialize",
+            {
+                "clientInfo": {"name": "codex_bridge_worker", "version": "1"},
+                "capabilities": {"experimentalApi": True},
+            },
+            sink,
+        )
+        await self.send({"method": "initialized", "params": {}})
+        # Disable inherited MCP servers in project workers.
+        effective = await self.rpc(
+            "config/read", {"includeLayers": False, "cwd": scope["cwd"]}, sink
+        )
+        servers = effective["config"].get("mcp_servers") or {}
+        if any(
+            not name.replace("-", "_").isascii() or not name.replace("-", "_").isidentifier()
+            for name in servers
+        ):
+            raise TaskError("Could not isolate a configured MCP server name")
+        overrides = {f"mcp_servers.{name}.enabled": False for name in servers}
+        for feature in (
+            "apps",
+            "plugins",
+            "computer_use",
+            "browser_use",
+            "browser_use_external",
+            "multi_agent",
+            "multi_agent_v2",
+            "skill_mcp_dependency_install",
+        ):
+            overrides["features." + feature] = False
+        overrides["shell_environment_policy.inherit"] = "core"
+        overrides["web_search"] = "disabled"
+        opts = {
+            "cwd": scope["cwd"],
+            "permissions": self.profile,
+            "approvalPolicy": "never",
+            "runtimeWorkspaceRoots": [scope["cwd"]],
+            "config": overrides,
+            "selectedCapabilityRoots": [],
+        }
+        existing = task["native"]
+        if existing:
+            saved = (
+                await self.rpc("thread/read", {"threadId": existing, "includeTurns": False}, sink)
+            ).get("thread", {})
+            if saved.get("id") != existing or saved.get("cwd") != scope["cwd"]:
+                raise TaskError("Native session is no longer in the authorized project")
+            opts.pop("selectedCapabilityRoots", None)
+            opts.update(threadId=existing, excludeTurns=True)
+        else:
+            opts.update(ephemeral=False, threadSource="exec")
+        reply = await self.rpc("thread/resume" if existing else "thread/start", opts, sink)
+        meta = reply.get("thread") or {}
+        self.thread = native_uuid(meta.get("id"))
+        active = reply.get("activePermissionProfile") or {}
+        if (
+            reply.get("cwd") != scope["cwd"]
+            or meta.get("cwd") != scope["cwd"]
+            or active.get("id") != self.profile
+            or reply.get("approvalPolicy") != "never"
+            or existing is not None
+            and self.thread != existing
+        ):
+            raise TaskError("Codex did not confirm the authorized thread and permission profile")
+        sink.bind(self.thread)
+        sink.before_turn()
+        self.sent_turn = True
+        prompt = task["prompt"]
+        if scope["target_paths"]:
+            prompt += "\n\nApproved target paths for this task: " + json.dumps(
+                scope["target_paths"], ensure_ascii=False
+            )
+        resp = await self.rpc(
+            "turn/start",
+            {
+                "threadId": self.thread,
+                "cwd": scope["cwd"],
+                "permissions": self.profile,
+                "runtimeWorkspaceRoots": [scope["cwd"]],
+                "approvalPolicy": "never",
+                "input": [{"type": "text", "text": prompt, "text_elements": []}],
+            },
+            sink,
+        )
+        tid = resp["turn"]["id"]
+        if self.turn is None:
+            self.turn = tid
+            sink.running(tid)
+        elif self.turn != tid:
+            raise Uncertain("Codex reported conflicting turn IDs")
+        while self.outcome is None:
+            await self.frame(sink)
+        if self.outcome == "completed":
+            return self.final or self.last_message
+        if self.outcome in {"failed", "interrupted"}:
+            raise TaskError("Codex turn " + self.outcome)
+        raise Uncertain("Unrecognized terminal Codex status")
+
+    async def stop(self):
+        """Reap this worker's group before reporting cancellation or releasing a write lock."""
+        proc = self.proc
+        if proc is None:
+            return
+        if proc.stdin:
+            proc.stdin.close()
+        with suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        with suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), 2)
+        with suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        await asyncio.wait_for(proc.wait(), 3)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import platform
 import plistlib
 import shutil
@@ -43,6 +44,22 @@ def main() -> None:
         _cmd_set_mode(args)
     elif args.command == "set-tool-profile":
         _cmd_set_tool_profile(args)
+    elif args.command == "resolve-interrupted":
+        from .task_service import resolve_interrupted
+        from .task_store import TaskError, TaskStore
+
+        try:
+            resolve_interrupted(
+                TaskStore(
+                    args.config.parent / "codex_sessions.sqlite3",
+                    args.config.parent / "codex_sessions.json",
+                ),
+                args.task_id,
+                args.confirm_stopped,
+            )
+        except TaskError as exc:
+            raise SystemExit(str(exc)) from None
+        print("Interrupted attempt reviewed and lock released.")
     elif args.command == "set-history-projects":
         _cmd_set_history_projects(args)
     elif args.command == "enable-codex-tasks":
@@ -66,6 +83,16 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--config", type=Path, default=default_config_path())
     subparsers = parser.add_subparsers(dest="command")
+
+    recovery = subparsers.add_parser(
+        "resolve-interrupted", help="Release a reviewed attempt without retrying it"
+    )
+    recovery.add_argument("task_id")
+    recovery.add_argument(
+        "--confirm-stopped",
+        action="store_true",
+        help="I verified the old worker is stopped and checked its effects",
+    )
 
     subparsers.add_parser("init", help="Create a secure empty config file")
 
@@ -93,15 +120,18 @@ def _build_parser() -> argparse.ArgumentParser:
     profile.add_argument("profile", choices=["full", "delegate"])
 
     history = subparsers.add_parser(
-        "set-history-projects", help="Replace the exact project directories approved for history",
+        "set-history-projects",
+        help="Replace the exact project directories approved for history",
     )
     history.add_argument("paths", type=Path, nargs="*", help="Omit all paths to disable history")
 
     subparsers.add_parser(
         "enable-codex-tasks",
-        help="Expose codex_task_run after the user understands the local execution risk",
+        help="Enable project-scoped Codex session and task tools",
     )
-    subparsers.add_parser("disable-codex-tasks", help="Hide and disable codex_task_run")
+    subparsers.add_parser(
+        "disable-codex-tasks", help="Hide and disable Codex session and task tools"
+    )
 
     launch = subparsers.add_parser("install-launch-agent", help="Install a macOS launchd service")
     launch.add_argument("--label", default="com.codex-chatgpt-bridge")
@@ -167,7 +197,12 @@ def _cmd_run(args: argparse.Namespace) -> None:
         config.port = args.port
     gateway = LocalGateway(config, config_path=args.config)
     app = create_app(gateway)
-    uvicorn.run(app, host=config.host, port=config.port, log_level=args.log_level)
+    logger = logging.getLogger("codex_bridge.tasks")
+    if not logger.handlers:
+        logger.addHandler(logging.StreamHandler())
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    uvicorn.run(app, host=config.host, port=config.port, log_level=args.log_level, access_log=False)
 
 
 def _cmd_doctor(args: argparse.Namespace) -> None:
@@ -206,7 +241,7 @@ def _cmd_set_tool_profile(args: argparse.Namespace) -> None:
     save_config(config.model_copy(update={"tool_profile": profile}), args.config)
     print(f"Set ChatGPT tool profile: {profile}")
     if profile == "delegate":
-        print("delegate exposes one primary Codex delegation tool plus read-only status tools.")
+        print("delegate exposes managed session, task and recovery tools.")
 
 
 def _cmd_set_history_projects(args: argparse.Namespace) -> None:

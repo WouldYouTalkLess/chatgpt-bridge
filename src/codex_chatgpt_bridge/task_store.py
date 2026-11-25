@@ -1,0 +1,412 @@
+"""Transactional local task ledger. A claimed attempt is never replayed automatically."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import UUID, uuid4
+
+from .codex_sessions import CodexSessionStore
+from .history_text import HistoryText
+
+TERMINAL = ("succeeded", "failed", "cancelled", "interrupted", "abandoned")
+DEFAULT_OWNER = "local-bridge"
+LOG = logging.getLogger("codex_bridge.tasks")
+
+
+class TaskError(RuntimeError):
+    """Safe text for an authenticated caller."""
+
+
+def now():
+    return datetime.now(UTC).isoformat()
+
+
+def canonical(data):
+    return json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def digest(data):
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def audit(kind, **fields):
+    LOG.info(canonical({"event": kind, "time": now(), **fields}))
+
+
+DDL = """
+CREATE TABLE IF NOT EXISTS sessions (
+ id TEXT PRIMARY KEY, owner TEXT NOT NULL, native TEXT UNIQUE, scope TEXT NOT NULL,
+ created TEXT NOT NULL, updated TEXT NOT NULL, last_task TEXT, legacy INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS tasks (
+ seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, session TEXT NOT NULL REFERENCES sessions(id),
+ scope TEXT NOT NULL, prompt TEXT NOT NULL, state TEXT NOT NULL, created TEXT NOT NULL,
+ updated TEXT NOT NULL, attempt TEXT, result TEXT, reason TEXT, deadline REAL NOT NULL,
+ request TEXT NOT NULL, key_hash TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS queued_tasks ON tasks(state, seq);
+CREATE INDEX IF NOT EXISTS session_queue ON tasks(session, state, seq);
+CREATE TABLE IF NOT EXISTS intents (
+ owner TEXT NOT NULL, key_hash TEXT NOT NULL, signature TEXT NOT NULL,
+ session TEXT NOT NULL REFERENCES sessions(id), task TEXT REFERENCES tasks(id),
+ PRIMARY KEY(owner,key_hash)
+);
+CREATE TABLE IF NOT EXISTS attempts (
+ id TEXT PRIMARY KEY, task TEXT UNIQUE NOT NULL REFERENCES tasks(id), started TEXT NOT NULL,
+ pid INTEGER, identity TEXT, native_turn TEXT, first_output TEXT, finished TEXT, outcome TEXT
+);
+CREATE TABLE IF NOT EXISTS events (
+ seq INTEGER PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), at TEXT NOT NULL,
+ kind TEXT NOT NULL, data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS task_events ON events(task,seq);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY);
+"""
+
+
+class TaskStore:
+    def __init__(self, path: Path, legacy: Path | None = None, redact=None):
+        self.path = path
+        self.legacy = legacy
+        self.redact = redact or HistoryText(()).redact
+        self.ready = False
+
+    def setup(self):
+        if self.ready:
+            return
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        with self.transaction() as db:
+            db.executescript(DDL)
+        with self.transaction() as db:
+            if not db.execute("SELECT 1 FROM meta WHERE key='legacy-v1'").fetchone():
+                if self.legacy and self.legacy.exists():
+                    for r in CodexSessionStore(self.legacy).list():
+                        scope = {
+                            "cwd": r.cwd,
+                            "permission_level": "read_only",
+                            "sandbox_mode": "read_only",
+                            "target_paths": [],
+                        }
+                        try:
+                            native = str(UUID(r.codex_session_id)) if r.codex_session_id else None
+                        except ValueError:
+                            native = None
+                        if (
+                            native
+                            and db.execute(
+                                "SELECT 1 FROM sessions WHERE native=?", (native,)
+                            ).fetchone()
+                        ):
+                            native = None
+                        db.execute(
+                            "INSERT INTO sessions(id,owner,native,scope,created,updated,legacy) "
+                            "VALUES(?,?,?,?,?,?,1)",
+                            (
+                                r.bridge_session_id,
+                                DEFAULT_OWNER,
+                                native,
+                                canonical(scope),
+                                r.created_at,
+                                r.updated_at,
+                            ),
+                        )
+                        tid = str(uuid4())
+                        outcome = "succeeded" if r.last_returncode == 0 else "failed"
+                        db.execute(
+                            """INSERT INTO tasks(id,session,scope,prompt,state,
+                                      created,updated,deadline,request,key_hash,result,reason)
+                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            (
+                                tid,
+                                r.bridge_session_id,
+                                canonical(scope),
+                                r.last_prompt,
+                                outcome,
+                                r.created_at,
+                                r.updated_at,
+                                0,
+                                "legacy",
+                                "legacy",
+                                self.redact(r.last_final_message),
+                                None if outcome == "succeeded" else "Imported legacy return code",
+                            ),
+                        )
+                        db.execute(
+                            "UPDATE sessions SET last_task=? WHERE id=?", (tid, r.bridge_session_id)
+                        )
+                        self.event(db, self.task(db, tid), "legacy_imported")
+                db.execute("INSERT INTO meta VALUES('legacy-v1')")
+        self.ready = True
+
+    @contextmanager
+    def transaction(self, write=True):
+        db = sqlite3.connect(self.path, isolation_level=None, timeout=3)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield db
+            db.commit()
+        finally:
+            db.close()
+
+    def session(self, db, identifier, owner):
+        if identifier == "latest":
+            row = db.execute(
+                "SELECT * FROM sessions WHERE owner=? ORDER BY updated DESC,rowid DESC LIMIT 1",
+                (owner,),
+            ).fetchone()
+        else:
+            row = db.execute(
+                "SELECT * FROM sessions WHERE owner=? AND (id=? OR native=?)",
+                (owner, identifier, identifier),
+            ).fetchone()
+        if not row:
+            raise TaskError("Session unavailable")
+        return dict(row)
+
+    def task(self, db, identifier, owner=DEFAULT_OWNER):
+        row = db.execute(
+            """SELECT t.id,t.seq,t.session,t.scope,t.state,t.created,t.updated,t.deadline,
+                      t.attempt,t.reason,t.request,t.key_hash,s.native,s.owner,s.legacy
+                 FROM tasks t JOIN sessions s ON t.session=s.id
+                           WHERE t.id=? AND s.owner=?""",
+            (identifier, owner),
+        ).fetchone()
+        if not row:
+            raise TaskError("Task unavailable")
+        return dict(row)
+
+    def session_view(self, db, s):
+        scope = json.loads(s["scope"])
+        return {
+            "bridge_session_id": s["id"],
+            "codex_session_id": s["native"],
+            **scope,
+            "created_at": s["created"],
+            "updated_at": s["updated"],
+            "last_task_id": s["last_task"],
+            "status": "open",
+            "imported_legacy": s["legacy"] == 1,
+            "imported_history": s["legacy"] == 2,
+        }
+
+    def view(self, db, t):
+        a = db.execute("SELECT * FROM attempts WHERE id=?", (t["attempt"],)).fetchone()
+        return {
+            "task_id": t["id"],
+            "bridge_session_id": t["session"],
+            "codex_session_id": t["native"],
+            "attempt_id": t["attempt"],
+            "status": t["state"],
+            "created_at": t["created"],
+            "updated_at": t["updated"],
+            "started_at": a["started"] if a else None,
+            "first_output_at": a["first_output"] if a else None,
+            "finished_at": a["finished"] if a else t["updated"] if t["state"] in TERMINAL else None,
+            "codex_turn_id": a["native_turn"] if a else None,
+            "error": t["reason"],
+            **json.loads(t["scope"]),
+        }
+
+    def event(self, db, t, kind, data=None):
+        when = now()
+        db.execute(
+            "INSERT INTO events(task,at,kind,data) VALUES(?,?,?,?)",
+            (t["id"], when, kind, canonical(data or {})),
+        )
+        if kind in {"message", "tool", "worker_output"}:
+            db.execute(
+                "UPDATE attempts SET first_output=coalesce(first_output,?) WHERE id=?",
+                (when, t["attempt"]),
+            )
+        # Log correlation and event class only. Output, prompt and credentials stay out of logs.
+        audit(
+            kind,
+            task_id=t["id"],
+            bridge_session_id=t["session"],
+            attempt_id=t["attempt"],
+            request_id=t["request"],
+            key_hash=t["key_hash"],
+            codex_session_id=t.get("native"),
+        )
+
+    def register(
+        self,
+        *,
+        owner,
+        key,
+        request_id,
+        raw,
+        existing,
+        scope_for,
+        check,
+        prompt,
+        deadline,
+        native=None,
+    ):
+        self.setup()
+        sig = digest(canonical(raw))
+        # Keyless legacy requests alias one durable intent. A fresh explicit key can repeat it.
+        kh = digest("key:" + key) if key else digest("legacy-intent:" + sig)
+        with self.transaction() as db:
+            old = db.execute(
+                "SELECT * FROM intents WHERE owner=? AND key_hash=?", (owner, kh)
+            ).fetchone()
+            if old:
+                if old["signature"] != sig:
+                    raise TaskError("Idempotency key conflicts with different parameters")
+                s = self.session(db, old["session"], owner)
+                check(json.loads(s["scope"]))
+                if old["task"]:
+                    t = self.task(db, old["task"], owner)
+                    check(json.loads(t["scope"]))
+                    result = self.view(db, t)
+                else:
+                    result = self.session_view(db, s)
+                audit(
+                    "submission_reused",
+                    request_id=request_id,
+                    key_hash=kh,
+                    task_id=old["task"],
+                    bridge_session_id=s["id"],
+                )
+                return result
+            s = self.session(db, existing, owner) if existing else None
+            scope = scope_for(json.loads(s["scope"]) if s else None)
+            check(scope)
+            when = now()
+            sid = s["id"] if s else str(uuid4())
+            if not s:
+                if native:
+                    found = db.execute(
+                        "SELECT id FROM sessions WHERE native=?", (native,)
+                    ).fetchone()
+                    if found:
+                        raise TaskError(
+                            "Native session already registered; query session status by native ID"
+                        )
+                db.execute(
+                    """INSERT INTO sessions(id,owner,native,scope,created,updated,legacy)
+                       VALUES(?,?,?,?,?,?,?)""",
+                    (sid, owner, native, canonical(scope), when, when, 2 if native else 0),
+                )
+            tid = None
+            if prompt is not None:
+                tid = str(uuid4())
+                db.execute(
+                    """INSERT INTO tasks(id,session,scope,prompt,state,
+                              created,updated,deadline,request,key_hash)
+                              VALUES(?,?,?,?,'queued',?,?,?,?,?)""",
+                    (tid, sid, canonical(scope), prompt, when, when, deadline, request_id, kh),
+                )
+                db.execute("UPDATE sessions SET last_task=?,updated=? WHERE id=?", (tid, when, sid))
+                t = self.task(db, tid, owner)
+                self.event(db, t, "accepted")
+                self.event(db, t, "queued")
+            db.execute("INSERT INTO intents VALUES(?,?,?,?,?)", (owner, kh, sig, sid, tid))
+            return self.view(db, t) if tid else self.session_view(db, self.session(db, sid, owner))
+
+    def claim(self, cap=2):
+        with self.transaction() as db:
+            active = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT id,session,scope,state FROM tasks WHERE state IN "
+                    "('starting','running','cancelling','interrupted')"
+                )
+            ]
+            if sum(a["state"] != "interrupted" for a in active) >= cap:
+                return None
+            waiting = []
+            for candidate in db.execute(
+                """SELECT q.id,q.session,q.scope,q.state FROM tasks q WHERE q.state='queued'
+                   AND NOT EXISTS (SELECT 1 FROM tasks earlier WHERE earlier.session=q.session
+                   AND earlier.state='queued' AND earlier.seq<q.seq) ORDER BY q.seq"""
+            ):
+                row = dict(candidate)
+                if any(conflicts(row, other) for other in [*active, *waiting]):
+                    waiting.append(row)
+                    continue
+                aid = str(uuid4())
+                when = now()
+                db.execute(
+                    "UPDATE tasks SET state='starting',attempt=?,updated=? WHERE id=?",
+                    (aid, when, row["id"]),
+                )
+                db.execute(
+                    "INSERT INTO attempts(id,task,started) VALUES(?,?,?)", (aid, row["id"], when)
+                )
+                t = self.task(db, row["id"])
+                t["prompt"] = db.execute(
+                    "SELECT prompt FROM tasks WHERE id=?", (t["id"],)
+                ).fetchone()[0]
+                t["missing_context"] = (
+                    not t["native"]
+                    and db.execute(
+                        "SELECT 1 FROM tasks WHERE session=? AND seq<? AND attempt IS NOT "
+                        "NULL LIMIT 1",
+                        (t["session"], t["seq"]),
+                    ).fetchone()
+                    is not None
+                )
+                if t["legacy"] == 1 and not t["native"]:
+                    t["missing_context"] = True
+                self.event(db, t, "starting")
+                return t
+        return None
+
+    def finish(self, db, t, state, *, reason=None, result=None):
+        if t["state"] in TERMINAL and t["state"] != "interrupted":
+            return
+        when = now()
+        db.execute(
+            "UPDATE tasks SET state=?,updated=?,reason=?,result=? WHERE id=?",
+            (state, when, reason, result, t["id"]),
+        )
+        db.execute(
+            "UPDATE attempts SET finished=?,outcome=? WHERE id=?", (when, state, t["attempt"])
+        )
+        db.execute("UPDATE sessions SET updated=? WHERE id=?", (when, t["session"]))
+        self.event(db, t, state, {"reason": reason} if reason else {})
+
+    def recover(self):
+        with self.transaction() as db:
+            ids = [
+                r[0]
+                for r in db.execute(
+                    "SELECT id FROM tasks WHERE state IN ('starting','running','cancelling')"
+                )
+            ]
+            for tid in ids:
+                t = self.task(db, tid)
+                self.finish(
+                    db,
+                    t,
+                    "interrupted",
+                    reason="Previous worker stopped without a durable outcome; review "
+                    "attempt before releasing its lock",
+                )
+            return len(ids)
+
+
+def conflicts(left, right):
+    if left["session"] == right["session"]:
+        return True
+    a, b = (json.loads(t["scope"]) for t in (left, right))
+    if a["permission_level"] == b["permission_level"] == "read_only":
+        return False
+    x, y = Path(a["cwd"]), Path(b["cwd"])
+    return x.is_relative_to(y) or y.is_relative_to(x)

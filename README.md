@@ -12,7 +12,7 @@ This is an unofficial local-first bridge. It is not an OpenAI API wrapper, and i
 
 - Let ChatGPT web read and search approved local project folders through MCP tools.
 - Let ChatGPT web write files only inside explicitly writable grants.
-- Let ChatGPT web ask local Codex to run bounded repo, shell, or GUI tasks.
+- Let ChatGPT web ask local Codex to run project-scoped edits, shell commands, and tests.
 - Let users choose between a safer restricted mode and a powerful full delegate mode.
 - Help installers detect broken tunnels, stale ChatGPT app URLs, and unstable quick tunnels without printing secrets.
 
@@ -142,13 +142,7 @@ Task: update the CLI help text, add tests, and run the test suite.
 Expected result: tests pass and the diff contains only the requested change.
 ```
 
-Ask ChatGPT web to drive a local GUI task, if you explicitly enabled that level:
-
-```text
-@Codex ChatGPT Bridge call codex_delegate with permission_level=gui_control.
-Task: open TextEdit and type 你好.
-Expected result: TextEdit is open and contains the requested text.
-```
+For long jobs, save the task and session IDs returned by the submission. Poll task status and read paginated events or results. [Task lifecycle and examples](docs/durable-tasks.md)
 
 ## Modes
 
@@ -180,7 +174,7 @@ codex-chatgpt-bridge enable-codex-tasks
 codex-chatgpt-bridge set-tool-profile delegate
 ```
 
-In `full_delegate`, the bridge no longer requires path grants and no longer blocks sensitive-looking paths. The connector can ask the bridge to read, write, and execute anywhere the local bridge process can access. Codex session tools default to full local execution.
+The existing file tools in `full_delegate` can access paths available to the bridge account. Managed Codex tasks still run inside the requested project permission profile and default to read-only.
 
 Use this only when the connector URL is private and you trust the ChatGPT session that will call it.
 
@@ -203,15 +197,17 @@ codex-chatgpt-bridge disable-codex-tasks
 - `read_file`: read a UTF-8 text file inside a readable grant.
 - `write_file`: write text inside a writable grant.
 - `codex_task_run`: ask local Codex to work in an executable grant. Hidden and disabled by default.
-- `codex_delegate`: hand one structured local computer, file, shell, repo, GUI, or project task to local Codex in a single MCP call.
+- `codex_delegate`: submit a project task and return its durable receipt.
 - `codex_session_start`: start a persistent local Codex session for project work.
 - `codex_session_continue`: continue a recorded local Codex session.
 - `codex_session_list`: list recorded local Codex sessions.
 - `codex_session_status`: inspect one recorded local Codex session.
 
+Use `codex_task_submit/status/events/result/cancel/reconcile` for durable work and `codex_session_import` to link an authorized historical session. [Task API](docs/durable-tasks.md)
+
 You can also enable three read-only tools for prior local Codex conversations, including archived sessions. [Project history setup and tool reference](docs/project-chat-history.md)
 
-The default tool profile is `full`, which exposes low-level file, grant, and Codex session tools. For ChatGPT web as the planning brain and local Codex as the device agent, use the `delegate` profile. It exposes one main action tool, `codex_delegate`, plus read-only status tools.
+The default tool profile is `full`, which exposes low-level file, grant, and Codex session tools. For ChatGPT web as the planning brain and local Codex as the device agent, use the `delegate` profile. It exposes the session, task and recovery operations.
 
 ## ChatGPT Host Limits
 
@@ -256,7 +252,7 @@ pytest
 
 **Codex ChatGPT Bridge** 是一个本地 MCP 桥，用来让 ChatGPT 网页端连接到你的真实本机，读取用户授权的本地文件，并把本地任务交给 Codex 执行。
 
-它适合这样的工作方式：ChatGPT 网页端负责研究、规划、讨论、审查和验收；Codex 负责面对真实项目文件，执行本地修改、命令、测试或 GUI 操作。
+它适合这样的工作方式：ChatGPT 网页端负责研究、规划、讨论、审查和验收；Codex 负责面对真实项目文件，执行本地修改、项目命令和测试。
 
 这是一个非官方的 local-first 桥。它不是 OpenAI API 包装器，也不会把你的项目搬到远程沙盒里。
 
@@ -266,7 +262,7 @@ pytest
 
 - 让 ChatGPT 网页端通过 MCP 工具读取和搜索你授权的本地项目目录。
 - 只在你明确给了写权限的目录里写文件。
-- 让 ChatGPT 网页端把 repo、shell、GUI 或项目任务交给本地 Codex。
+- 让 ChatGPT 网页端把项目修改、命令或测试任务交给本地 Codex。
 - 让用户在安全的 restricted 模式和强力的 full delegate 模式之间选择。
 - 帮安装者诊断坏掉的 tunnel、ChatGPT app 旧 URL、以及不稳定 quick tunnel，同时不打印 secret。
 
@@ -396,13 +392,7 @@ codex-chatgpt-bridge tunnel-doctor --url <connector-url> --log <tunnel-log>
 预期结果：测试通过，diff 只包含这个请求相关的改动。
 ```
 
-让 ChatGPT 网页端驱动本地 GUI，如果你明确开启了对应权限：
-
-```text
-@Codex ChatGPT Bridge 调用 codex_delegate，permission_level=gui_control。
-任务：打开 TextEdit 并输入“你好”。
-预期结果：TextEdit 已打开，并包含指定文本。
-```
+长任务提交后，保存会话和任务 ID。之后可以按任务 ID 查状态、进度和最终结果，在原会话中继续提交下一项工作。[持久任务和完整调用示例](docs/durable-tasks.md)
 
 ## 两种模式
 
@@ -434,7 +424,7 @@ codex-chatgpt-bridge enable-codex-tasks
 codex-chatgpt-bridge set-tool-profile delegate
 ```
 
-在 `full_delegate` 下，bridge 不再要求路径 grant，也不再拦截看起来像密钥的路径。connector 可以要求 bridge 读取、写入和执行本地 bridge 进程能访问的任何路径。Codex session 工具默认使用完整本地执行。
+在 `full_delegate` 下，原有文件工具可以访问本机 bridge 账户可访问的路径。托管 Codex 任务仍使用项目权限配置，默认只读。
 
 只有在 connector URL 保密，并且你信任会调用它的 ChatGPT session 时才使用这个模式。
 
@@ -457,15 +447,17 @@ codex-chatgpt-bridge disable-codex-tasks
 - `read_file`：读取可读授权目录内的 UTF-8 文本文件。
 - `write_file`：写入可写授权目录内的文本文件。
 - `codex_task_run`：让本地 Codex 在可执行授权目录中完成任务。默认隐藏且禁用。
-- `codex_delegate`：用一次 MCP 调用，把结构化的本地电脑、文件、shell、repo、GUI 或项目任务交给本地 Codex。
+- `codex_delegate`：提交项目工作并返回可查询的持久回执。
 - `codex_session_start`：启动一个可持续的本地 Codex session。
 - `codex_session_continue`：继续一个已记录的本地 Codex session。
 - `codex_session_list`：列出已记录的本地 Codex session。
 - `codex_session_status`：查看某个本地 Codex session 状态。
 
+长任务可按 ID 提交、查询、读取进度与结果、取消及核对中断状态。[任务工具表](docs/durable-tasks.md)
+
 在本机指定项目后，ChatGPT 还可以列出该项目的 Codex 会话、搜索消息正文，并读取命中的讨论轮次。普通会话和归档会话均可查询。[项目历史接口的实施步骤与用法](docs/project-chat-history.md)
 
-默认 tool profile 是 `full`，会暴露底层文件、授权和 Codex session 工具。如果想让 ChatGPT 网页端做总控大脑、本地 Codex 做设备 agent，使用 `delegate` profile。它主要暴露 `codex_delegate`，再加少量只读状态工具。
+默认 tool profile 是 `full`，会暴露底层文件、授权和 Codex session 工具。如果想让 ChatGPT 网页端做总控大脑、本地 Codex 做设备 agent，使用 `delegate` profile。它提供会话、任务与恢复接口。
 
 ## ChatGPT 宿主限制
 

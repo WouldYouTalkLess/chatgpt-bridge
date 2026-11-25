@@ -1,0 +1,133 @@
+# GPT Bridge 持久任务与会话
+
+## 旧版故障证据
+
+基线为本地提交 `f3b145e`。2026 年 11 月 25 日上海时间 15:49:09 至 15:56:21，Codex 本机索引记录了 8 个工作目录为 `/home/zhouhao/sionna_sim`、带旧委托前缀的会话。8 次声明的权限都是只读。按完整初始正文分组，有两组各 4 次。通过原生 `thread/items/list` 检查，8 个会话均含助手消息与命令事件，均未见 `fileChange` 事件。工作区是否被其他程序更改，不能仅凭此事件判断。
+
+| 旧调用链（行号来自基线） | 可验证的行为 |
+| --- | --- |
+| `mcp.py:call_tool` → `gateway.py:329 codex_delegate` → `codex_session_start` 或 `codex_session_continue` | 请求协程直接等待子进程。新请求没有先查验的幂等标识。一次调用内部的启动路径只创建一次子进程。 |
+| `gateway.py:618 _finish_codex_session_run` → `:672 _run_codex_command` | 从 `codex exec --json` 或 `exec resume` 收集整个 stdout，进程结束后读临时最终消息文件。到达 bridge 执行期限会 kill 直接子进程并抛错。 |
+| `gateway.py:509 codex_task_run` | 另一条直接等待路径，结束后返回输出，整个过程不登记持久会话或任务。 |
+| `gateway.py:640` 附近 → `codex_sessions.py:extract_codex_session_id`、`CodexSessionStore.upsert` | 从完整输出中搜索 UUID，然后生成 bridge ID，最后读改写整个 JSON 文件。提前超时或取消会跳过登记。并发覆盖及误选输出中的其他 UUID 也是代码允许的故障。 |
+| `codex_session_list/status` 与 `history.py:CodexHistory` | 前两者只看 bridge JSON，历史工具直接查询 Codex App Server 的索引。本次现场没有旧 registry 文件。 |
+| 旧超时设置 | `task_run` 默认 120 秒，工具 schema 上限 600 秒。持久委托默认 600 秒，schema 上限 1,200 秒。Uvicorn 的 5 秒 keep-alive 用于空闲连接。本机隧道的 30 秒启动等待用于服务就绪。旧任务没有持久请求 ID，旧 bridge 与隧道当日日志中无对应超时、断连或重放编号。 |
+
+隔离复现通过真实旧 gateway 调用模拟 CLI。两次相同委托各设 0.25 秒执行期限，得到 2 次超时、2 个进程、0 条会话记录。代码证实了超时漏登记和重复提交会重复执行。8 个原生 ID 证实现场确实多次启动。现有证据不足以把现场的首次超时或后续重发归因给某个上游组件。对于已经送达的请求，旧 handler 没有监测 HTTP 断连，也没有捕获协程取消后清理进程组。客户端离开后进程可能继续执行，缺少关联记录时无法从 bridge 判断其结果。
+
+## 架构图
+
+**旧版**
+
+```mermaid
+flowchart LR
+  C[ChatGPT] --> T[隧道 / HTTP MCP]
+  T --> G[LocalGateway 请求协程]
+  G --> P[codex exec 或 resume]
+  P --> H[原生 Codex 历史]
+  P -->|等到退出| G
+  G -->|成功走到登记步骤| J[JSON 会话表]
+  G -->|整份结果| C
+```
+
+**新版**
+
+```mermaid
+flowchart LR
+  C[ChatGPT] --> M[MCP 认证 / 项目授权]
+  M -->|单一事务查重并登记| D[(SQLite 会话、任务、尝试、事件、结果)]
+  D -->|事务提交后返回标识| C
+  D -->|按会话和项目领取| W[独立于请求的调度器]
+  W --> P[每次尝试一个本机 Codex App Server]
+  P -->|原生 thread ID、turn ID、公开事件| D
+  P --> H[Codex 原生历史]
+  C -->|查询、取消或核对| M
+  M -->|分页| D
+```
+
+服务使用同一个 bridge 进程中的后台调度器。每个数据库只有一个持有本机文件锁的调度器，HTTP 可以由多个进程受理。后台任务不依赖提交请求的协程。SQLite 的 `BEGIN IMMEDIATE`、唯一约束和提交事务分别保护幂等绑定、会话映射和执行权。数据库位于配置旁的 `codex_sessions.sqlite3`，模式为 `0600`。旧 JSON 保留，首次启动会事务性迁入其会话和还能恢复的最后结果。旧数据没有权限记录，迁入会话的权限上限为只读。
+
+## 生命周期与并发
+
+- **Bridge Session** 在提交之前或与首个任务一起建立，拥有不可隐式提升的项目权限上限。任务结束后仍可续接。
+- **Codex Session** 首次使用时通过 `thread/start` 返回原生 UUID。续接前先读取已登记 UUID 的原始 cwd，再用 `thread/resume` 连接。取到 ID 后立即持久化，随后才提交模型轮次。
+- **Task** 表示一次用户意图。`accepted` 和 `queued` 两个事件在一个事务内登记。领取后进入 `starting`，收到原生轮次 ID 后标为 `running`。成功、确定失败和显式取消分别为 `succeeded`、`failed`、`cancelled`。
+- **Execution Attempt** 在启动子进程前产生独立 ID，保存 PID、可得的进程身份、首次输出时间、原生轮次及结束状态。每个 Task 至多自动领取一次。相同会话串行，父子目录或同一目录内只要有写任务也会串行。纯只读任务最多同时运行两个。
+- **Event** 有顺序游标，仅发布状态、工具类型与公开的助手输出。原始工具参数、命令输出及推理内容不进入事件流。最终文字按字符分页。运行日志只写关联编号、时间与事件类别，幂等键和客户端 JSON-RPC ID 在日志中以摘要表示。
+- **权限** 在登记、启动、原生轮次提交前再次检查，执行中也定期复核。每个 worker 有独立的 Codex 文件系统权限配置，按项目和 `target_paths` 提供读或写权限。可执行程序与必要系统运行时获得只读权限。续接只允许沿用或收窄范围。两个认证入口代表同一套配置的同一个本机账户。多人相互隔离需要各自的配置、认证和数据库。
+
+## MCP 接口与兼容
+
+| 接口 | 用法 |
+| --- | --- |
+| `codex_session_start(cwd, permission_level, target_paths?, prompt?, idempotency_key?)` | 可先建空会话，也可同时排队首个任务。 |
+| `codex_task_submit(bridge_session_id, prompt, idempotency_key)` | 指定会话并提交工作。保存回执中的 `task_id`。 |
+| `codex_task_status(task_id)` | 返回状态、尝试 ID、原生会话及轮次 ID、开始/首次输出/结束时间。 |
+| `codex_task_events(task_id, cursor?, limit?)` | 按事件增量读取。保留最后的 `next_cursor`，即使当前没有更多事件也可用它轮询。每次最多 50 个事件。 |
+| `codex_task_result(task_id, cursor?, limit?)` | 未完成时立即返回状态。成功后每次最多取 16,000 字符，直到 `next_cursor=null`。 |
+| `codex_task_cancel(task_id)` | 排队任务可直接取消。执行中先返回 `cancelling`，待 worker 进程组终止才报告取消。若任务抢先完成，以实际终态为准。 |
+| `codex_session_continue(bridge_session_id, prompt, idempotency_key)` | 向原生上下文排队一个新任务。兼容 `latest`，新客户端应保存并使用明确 ID。 |
+| `codex_session_list`、`codex_session_status` | 返回获准会话、最近任务 ID 和状态。可按已登记的原生 ID 找回 bridge 会话。 |
+| `codex_session_import(cwd, codex_session_id, idempotency_key)` | 显式导入。必须同时有项目执行授权与原生历史项目授权，验证 cwd 和分支来源。不会扫描并自动接管历史会话。 |
+| `codex_task_reconcile(task_id)` | 对中断任务检查旧 worker、原生会话及精确轮次。只有能证明终态时才写入结果并释放锁。 |
+| `codex_delegate`、`codex_task_run` | 旧入口仍可使用。`task` 与旧的 `prompt` 别名均可用于委托。执行接口返回回执，需通过 result 取最终文字。 |
+
+同一身份、同一显式键、同一请求返回原标识。更改内容、项目、权限或执行期限后复用键会返回冲突。临时的 HTTP 等待参数不影响幂等判断。未传键的旧提交使用该组完整参数的持久兼容记录，有意重新执行须提供新键。重新连接后优先重发**原参数和原键**，或查询保存的任务号。不要用改写后的提示词反复创建会话。
+
+托管任务支持 `read_only`、`local_file_write`、`repo_edit`、`shell_command`。后者可运行项目命令和测试。原版无沙箱及全机 GUI 参数无法约束目标路径，托管接口会拒绝此类参数。旧 `wait_timeout_s` 仍可传，提交立即返回。独立的 `execution_timeout_s` 默认 7,200 秒，最多 86,400 秒。文件工具和只读历史接口继续使用原先的授权和认证方式。
+
+## 一次完整的 ChatGPT 委托
+
+以下是各次 MCP 调用的工具名与参数。在网页版先选择 gpt bridge。示例中的 `S`、`T1`、`T2` 替换为上一步返回的真实 ID。
+
+```text
+codex_session_start({"cwd":"/home/zhouhao/sionna_sim","permission_level":"read_only","idempotency_key":"channel-review-session-01"})
+→ 保存 bridge_session_id 为 S
+
+codex_task_submit({"bridge_session_id":"S","prompt":"阅读现有信道模型，说明假设与测试覆盖。","idempotency_key":"channel-review-01"})
+→ 保存 task_id 为 T1
+
+codex_task_status({"task_id":"T1"})
+codex_task_events({"task_id":"T1","limit":10})
+→ 用返回的 next_cursor 继续查询进度
+
+codex_task_result({"task_id":"T1","limit":8000})
+→ 成功后，若有 next_cursor，将它作为 cursor 继续读取
+
+codex_session_continue({"bridge_session_id":"S","prompt":"基于刚才的结论，列出三个可验证的实验。","idempotency_key":"channel-review-02"})
+→ 保存新 task_id 为 T2，继续使用 status、events 和 result
+```
+
+如果最初的回执丢失，原样重发 `channel-review-01` 可找回 T1。想刻意再做一次相同实验时，另取新键。ChatGPT 网页没有持续轮询的保证，之后的消息可以带上任务号继续查询。
+
+## 崩溃、恢复与运行边界
+
+| 中断点 | 重新启动后 |
+| --- | --- |
+| 已登记、尚未领取 | 继续从待执行队列领取。 |
+| 已领取、尚未取得 PID 或原生 ID | 保留尝试并标记 `interrupted`，禁止自动重派。 |
+| 已运行、连接或服务丢失 | 保留已有 ID、事件及项目锁。使用 `codex_task_reconcile` 检查指定原生轮次。 |
+| 原生任务已结束、SQLite 尚未保存终态 | 只有精确轮次提供可核对的终态与最终消息时才恢复成功；证据不足继续保留锁。 |
+| 结果已提交、HTTP 回执丢失 | 通过相同键或任务号直接读已保存的分页结果。 |
+
+人工释放时，先检查 `codex_task_status`、事件、原生会话以及工作区改动，并确认旧进程已停止。在**本机**运行 `codex-chatgpt-bridge resolve-interrupted TASK_ID --confirm-stopped`。这将任务标记为 `abandoned`，保留未知结果并释放阻塞。不会重放该任务。PID 缺失时需要操作者核查；能够识别旧 worker 仍在运行时命令会拒绝。取消和中断不能撤销已经完成的文件修改。锁只协调使用同一数据库的 bridge worker，不能协调手动运行的 Codex、其他应用、其他安装或从其他路径访问的同一挂载。数据库应放在本机文件系统。任务与事件目前随数据库保留，由安装所有者管理其备份和生命周期。
+
+## 部署与验证
+
+本机使用现有 Python 3.13 虚拟环境、原有 bridge 和隧道两个用户服务。本次扩展不需要额外守护进程。部署前可在 bridge 源码目录运行开发环境下的 `pytest` 和 `ruff check src tests`。当前机器可用以下命令安装本地检出版本：
+
+```bash
+/home/zhouhao/.local/share/codex-chatgpt-bridge/venv/bin/python -m pip install --no-deps --force-reinstall /home/zhouhao/codex-chatgpt-bridge
+gpt-bridge restart
+gpt-bridge status
+```
+
+在 ChatGPT 应用设置中刷新 gpt bridge 的工具列表，再于新对话选中它。可先查询会话列表，再用上面的只读示例验收。诊断期间可在本机用 `journalctl --user -u codex-chatgpt-bridge.service --since today` 按任务 ID、尝试 ID 或请求 ID 查时间线。只有 ASGI 服务实际观察到的断连才会记入日志，上游自己的等待期限需查对应客户端日志。
+
+本机核对了 Codex CLI 0.166.0 的 `exec --json`、`exec resume` 和 App Server 的结构化协议。实现采用有类型的 `thread/start`、`thread/resume`、`turn/start`、`item/completed` 和 `turn/completed`。worker 确认返回的命名权限配置和工作目录后才提交轮次。该权限配置用到实验性接口，其他 Codex 版本需要验证兼容性。[OpenAI App Server 协议](https://learn.chatgpt.com/docs/app-server) · [Codex 权限配置](https://learn.chatgpt.com/docs/permissions)
+
+### 本机验收记录
+
+- 自动化测试使用临时配置与模拟 App Server 子进程。真实回环 HTTP 超时测试在事务提交后丢弃回执，随后并发重发八次，核对了一个实际进程、一条任务记录、可见的会话、增量事件、多页完整结果及第二轮原生续接。
+- 故障注入覆盖了领取后尚未取得 PID、运行中重启、写锁保留、精确轮次核对、取消、排队与运行中撤权、跨任务游标、旧 registry 迁移、两个调度器争用以及日志与公开输出脱敏。
+- 真实 Codex 0.166.0 在临时只读项目读出合成文件内容，第二项任务仅凭同一原生会话的上下文复述了该值。另以原生沙箱检查了两个临时目录，授权目录可写，相邻目录的读写均被拒绝。

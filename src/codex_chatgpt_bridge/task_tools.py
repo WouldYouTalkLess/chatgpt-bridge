@@ -1,0 +1,225 @@
+"""Short MCP task operations, their validation models and advertised capabilities."""
+
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+Key = Annotated[str, Field(min_length=1, max_length=160)]
+ID = Annotated[str, Field(min_length=1, max_length=96)]
+PathArg = Annotated[str, Field(min_length=1, max_length=4096)]
+Prompt = Annotated[str, Field(min_length=1, max_length=20000)]
+Level = Literal["read_only", "local_file_write", "repo_edit", "shell_command"]
+Sandbox = Literal["read_only", "workspace_write"]
+
+
+class Inputs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class Scope(Inputs):
+    permission_level: Level | None = None
+    sandbox_mode: Sandbox | None = None
+    target_paths: list[PathArg] | None = Field(None, max_length=32)
+
+
+class SubmitOptions(Scope):
+    idempotency_key: Key | None = Field(
+        None,
+        description="Reuse this key on every retry of the same intent. Use a fresh key for "
+        "intentional repeats.",
+    )
+    execution_timeout_s: float = Field(
+        7200, gt=0, le=86400, description="Worker execution deadline, independent of HTTP."
+    )
+    wait_timeout_s: float | None = Field(
+        None, gt=0, description="Legacy input. Submission returns a receipt immediately."
+    )
+
+
+class Start(SubmitOptions):
+    cwd: PathArg
+    prompt: Prompt | None = None
+
+
+class Continue(SubmitOptions):
+    bridge_session_id: ID = "latest"
+    prompt: Prompt
+
+
+class Submit(Continue):
+    bridge_session_id: ID
+    idempotency_key: Key
+
+
+class Delegate(SubmitOptions):
+    task: Prompt | None = None
+    prompt: Prompt | None = Field(None, description="Legacy alias for task.")
+    cwd: PathArg | None = None
+    bridge_session_id: ID | None = None
+    expected_result: str | None = Field(None, max_length=4000)
+
+
+class Run(SubmitOptions):
+    prompt: Prompt
+    cwd: PathArg
+    sandbox_mode: Sandbox = "read_only"
+
+
+class Import(Scope):
+    cwd: PathArg
+    codex_session_id: ID
+    idempotency_key: Key
+
+
+class SessionId(Inputs):
+    bridge_session_id: ID = "latest"
+
+
+class Sessions(Inputs):
+    limit: int = Field(50, ge=1, le=100)
+    offset: int = Field(0, ge=0, le=1000000)
+
+
+class TaskId(Inputs):
+    task_id: ID
+
+
+class Events(TaskId):
+    cursor: str | None = Field(None, max_length=180)
+    limit: int = Field(20, ge=1, le=50)
+
+
+class Result(Events):
+    limit: int = Field(8000, ge=1, le=16000)
+
+
+TOOLS = {
+    "codex_session_start": (
+        Start,
+        "Open project session",
+        "Create a durable collaboration session. An optional prompt queues the first task. "
+        "Save the returned IDs.",
+    ),
+    "codex_task_submit": (
+        Submit,
+        "Submit project task",
+        "Queue one turn in an existing session. Use a stable idempotency_key on retries, "
+        "then poll status/events/result.",
+    ),
+    "codex_task_status": (
+        TaskId,
+        "Get task status",
+        "Return the current state, timestamps and attempt ID immediately. An interrupted "
+        "attempt requires local review.",
+    ),
+    "codex_task_events": (
+        Events,
+        "Read task progress",
+        "Read incremental public output, tool types and state changes. Pass next_cursor "
+        "back to poll.",
+    ),
+    "codex_task_result": (
+        Result,
+        "Read task result",
+        "Return status immediately. After success, retrieve final text by character pages "
+        "until next_cursor is null.",
+    ),
+    "codex_task_reconcile": (
+        TaskId,
+        "Reconcile interrupted task",
+        "Check a stopped attempt against its exact native turn. Release the lock only on evidence.",
+    ),
+    "codex_task_cancel": (
+        TaskId,
+        "Cancel project task",
+        "Explicitly cancel queued or running work. Poll until cancelled, succeeded, failed "
+        "or interrupted.",
+    ),
+    "codex_session_continue": (
+        Continue,
+        "Continue project session",
+        "Queue a follow-up in the same native conversation. Reuse the key on retries.",
+    ),
+    "codex_session_import": (
+        Import,
+        "Import existing conversation",
+        "Explicitly register an authorized native Codex thread by UUID and verified "
+        "project. Does not execute it.",
+    ),
+    "codex_session_list": (
+        Sessions,
+        "List bridge sessions",
+        "List authorized sessions, including registrations that have not started a Codex process.",
+    ),
+    "codex_session_status": (
+        SessionId,
+        "Inspect bridge session",
+        "Look up a bridge or registered native ID, its scope and its most recent task IDs.",
+    ),
+    "codex_delegate": (
+        Delegate,
+        "Delegate a project task",
+        "Submit one user-authorized local project task. Returns a durable receipt "
+        "immediately. Use the same key on retry and codex_task_result for final text.",
+    ),
+    "codex_task_run": (
+        Run,
+        "Run local project task",
+        "Queue a project task and return its session and task IDs. Retrieve completion with "
+        "codex_task_result.",
+    ),
+}
+READ_ONLY = {
+    "codex_task_status",
+    "codex_task_events",
+    "codex_task_result",
+    "codex_session_list",
+    "codex_session_status",
+}
+
+
+def task_names(profile):
+    return [name for name in TOOLS if profile == "full" or name != "codex_task_run"]
+
+
+def definitions():
+    result = [
+        {
+            "name": name,
+            "title": title,
+            "description": description,
+            "inputSchema": model.model_json_schema(),
+            "annotations": {
+                "readOnlyHint": name in READ_ONLY,
+                "destructiveHint": name not in READ_ONLY,
+                "openWorldHint": name
+                in {
+                    "codex_task_submit",
+                    "codex_session_continue",
+                    "codex_session_start",
+                    "codex_delegate",
+                    "codex_task_run",
+                },
+            },
+        }
+        for name, (model, title, description) in TOOLS.items()
+    ]
+    for tool in result:
+        if tool["name"] in {
+            "codex_delegate",
+            "codex_task_run",
+            "codex_session_continue",
+            "codex_task_submit",
+        }:
+            tool["outputSchema"] = {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string"},
+                    "bridge_session_id": {"type": "string"},
+                    "codex_session_id": {"type": ["string", "null"]},
+                    "status": {"type": "string"},
+                },
+                "required": ["task_id", "bridge_session_id", "codex_session_id", "status"],
+                "additionalProperties": True,
+            }
+    return result
