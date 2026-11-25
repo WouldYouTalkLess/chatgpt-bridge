@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from codex_chatgpt_bridge import review_mcp
+from codex_chatgpt_bridge import cli, review_mcp
 from codex_chatgpt_bridge.config import BridgeConfig, BridgeGrant, load_config, save_config
 from codex_chatgpt_bridge.gateway import LocalGateway
 from codex_chatgpt_bridge.task_mounts import MountTargets
@@ -73,6 +73,54 @@ def test_review_grant_constraints(site):
     cfg.grants[0].review_write_paths = []
     with pytest.raises(TaskError):
         authorize(cfg, scope)
+
+
+async def test_project_default_only_for_eligible_new_sessions(site):
+    root, cfg, path = site
+    g = LocalGateway(cfg, config_path=path)
+    options = {"cwd": str(root), "permission_level": "repo_edit"}
+    old = await g.codex_session_start(**options, idempotency_key="old")
+    assert old.get("approval_mode", "never") == "never"
+    # Exercise the command-line configuration and on-disk round trip.
+    grant = cli._build_parser().parse_args(
+        [
+            "--config",
+            str(path),
+            "grant",
+            str(root),
+            "--write",
+            "--execute",
+            "--review-write-path",
+            "staging",
+            "--default-approval-mode",
+            "auto_review",
+        ]
+    )
+    cli._cmd_grant(grant)
+    assert load_config(path).grants[0].default_approval_mode == "auto_review"
+    new = await g.codex_session_start(**options, idempotency_key="new")
+    assert new["approval_mode"] == "auto_review"
+    inferred = await g.codex_task_run(cwd=str(root), sandbox_mode="workspace_write", prompt="edit")
+    assert inferred["approval_mode"] == "auto_review"
+    for key, extra in [
+        ("manual", {"approval_mode": "never"}),
+        ("read", {"permission_level": "read_only"}),
+        ("narrow", {"target_paths": ["unrelated"]}),
+        ("limited", {"sandbox_mode": "read_only"}),
+    ]:
+        session = await g.codex_session_start(**(options | extra), idempotency_key=key)
+        assert session.get("approval_mode", "never") == "never"
+    replay = await g.codex_session_start(**options, idempotency_key="old")
+    assert replay["bridge_session_id"] == old["bridge_session_id"]
+    continued = await g.codex_task_submit(
+        bridge_session_id=old["bridge_session_id"], idempotency_key="old-next", prompt="continue"
+    )
+    assert continued.get("approval_mode", "never") == "never"
+    save_config(cfg, path)
+    continued = await g.codex_task_submit(
+        bridge_session_id=new["bridge_session_id"], idempotency_key="new-next", prompt="continue"
+    )
+    assert continued["approval_mode"] == "auto_review"
 
 
 def gate(root):
@@ -238,13 +286,14 @@ async def test_official_git_worktree(site):
         check=True,
     )
     cfg.grants[0].review_write_paths = [".git/worktrees"]
+    cfg.grants[0].default_approval_mode = "auto_review"
     save_config(cfg, path)
     g = LocalGateway(cfg, config_path=path)
     await g.runtime.start()
     try:
         r = await g.codex_delegate(
             cwd=str(root),
-            **MODE,
+            permission_level="repo_edit",
             idempotency_key="integration",
             task=(
                 "Create a detached no-checkout worktree named bridge-accept at HEAD. "

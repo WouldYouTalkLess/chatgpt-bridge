@@ -102,6 +102,7 @@ def _build_parser() -> argparse.ArgumentParser:
     grant.add_argument("--no-read", action="store_true")
     grant.add_argument("--write", action="store_true")
     grant.add_argument("--execute", action="store_true")
+    grant.add_argument("--default-approval-mode", choices=["never", "auto_review"], default="never")
     grant.add_argument(
         "--review-write-path",
         action="append",
@@ -189,6 +190,7 @@ def _cmd_grant(args: argparse.Namespace) -> None:
         write=bool(args.write),
         execute=bool(args.execute),
         review_write_paths=args.review_write_path,
+        default_approval_mode=args.default_approval_mode,
     )
     path = save_config(updated, args.config)
     print(f"Updated config: {path}")

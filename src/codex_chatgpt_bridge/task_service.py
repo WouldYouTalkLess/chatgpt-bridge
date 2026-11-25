@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from uuid import uuid4
 
-from .task_policy import authorize, scope_for
+from .task_policy import authorize, project_approval_default, scope_for
 from .task_runtime import TaskRuntime
 from .task_store import DEFAULT_OWNER, TERMINAL, TaskError, TaskStore, audit, now
 from .task_worker import native_uuid, process_identity
@@ -121,7 +121,7 @@ class TaskService:
             prompt += "\n\nExpected result:\n" + expected_result
 
         def make_scope(parent):
-            return scope_for(
+            scope = scope_for(
                 parent,
                 cwd=cwd,
                 permission_level=permission_level,
@@ -129,6 +129,14 @@ class TaskService:
                 sandbox_mode=sandbox_mode,
                 target_paths=target_paths,
             )
+            if (
+                parent is None
+                and native is None
+                and approval_mode is None
+                and project_approval_default(self.task_config(), scope) == "auto_review"
+            ):
+                scope["approval_mode"] = "auto_review"
+            return scope
 
         receipt = await asyncio.to_thread(
             self.task_store.register,

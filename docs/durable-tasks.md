@@ -138,13 +138,14 @@ Linux 上的可写任务会在获准的写入根目录内为缺失的受保护�
 
 ## 可选的 Codex Auto-review
 
-Linux 上，项目所有者可以在本机 Bridge 配置的对应 `[[grants]]` 段加入以下一行。该项目需要已有 read、write、execute 授权，并使用 restricted 模式。
+Linux 上，项目所有者可以在本机 Bridge 配置的对应 `[[grants]]` 段配置默认审核方式和可审核的目录。该项目需要已有 read、write、execute 授权，并使用 restricted 模式。
 
 ```toml
 review_write_paths = [".git/worktrees"]
+default_approval_mode = "auto_review"
 ```
 
-也可在重新设置完整授权时使用 `codex-chatgpt-bridge grant /home/zhouhao/sionna_sim --write --execute --review-write-path .git/worktrees`。路径相对项目根目录，参数可以重复。普通目录需要预先存在。Git 登记目录可在第一次正式获批时创建。空列表关闭该项目的功能。
+也可在重新设置完整授权时使用 `codex-chatgpt-bridge grant /home/zhouhao/sionna_sim --write --execute --review-write-path .git/worktrees --default-approval-mode auto_review`。路径相对项目根目录，参数可以重复。普通目录需要预先存在。Git 登记目录可在第一次正式获批时创建。空列表关闭该项目的功能。
 
 在新会话的 `codex_delegate` 或 `codex_session_start` 请求中一起传入：
 
@@ -153,12 +154,11 @@ review_write_paths = [".git/worktrees"]
   "cwd": "/home/zhouhao/sionna_sim",
   "permission_level": "repo_edit",
   "sandbox_mode": "workspace_write",
-  "approval_mode": "auto_review",
   "target_paths": ["/home/zhouhao/sionna_sim"]
 }
 ```
 
-另加任务描述和稳定的幂等键。同一会话续接会沿用审批模式。已有普通会话、导入的会话以及只读任务不能升级。ChatGPT 应用刷新工具定义后才能传入新字段。
+另加任务描述和稳定的幂等键。省略 `approval_mode` 时，获准项目的新 `repo_edit / workspace_write` 会话使用项目默认值。目标范围与可审核目录完全无交集时沿用 `never`。新开会话时可显式传 `"approval_mode": "never"` 关闭自动审核。未配置项目默认值时仍为 `never`。同一会话续接会沿用审批模式。已有普通会话、导入的会话以及只读任务不能升级。ChatGPT 应用刷新工具定义后才能传入新字段。
 
 Codex CLI 0.166.0 的 App Server 在会话创建、续接及回合启动时接收 `approvalPolicy: "on-request"`、`approvalsReviewer: "auto_review"`。Bridge 在发送模型输入前核对原生回执。项目沙箱使用原有命名权限配置，Codex 的 `permissions` 和旧式 `sandbox` 不能在同一请求中同时传入。
 

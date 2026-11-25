@@ -4,6 +4,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .config import ApprovalMode
+
 Key = Annotated[str, Field(min_length=1, max_length=160)]
 ID = Annotated[str, Field(min_length=1, max_length=96)]
 PathArg = Annotated[str, Field(min_length=1, max_length=4096)]
@@ -17,9 +19,9 @@ class Inputs(BaseModel):
 
 
 class Scope(Inputs):
-    approval_mode: Literal["never", "auto_review"] | None = Field(
+    approval_mode: ApprovalMode | None = Field(
         None,
-        description="Opt in for a locally authorized repo_edit session. Default: never.",
+        description="Omit for the project default. Existing sessions retain their mode.",
     )
     permission_level: Level | None = None
     sandbox_mode: Sandbox | None = None

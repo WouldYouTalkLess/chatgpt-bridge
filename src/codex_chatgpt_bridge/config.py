@@ -9,6 +9,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+ApprovalMode = Literal["never", "auto_review"]
 TrustMode = Literal["restricted", "full_delegate"]
 ToolProfile = Literal["full", "delegate"]
 
@@ -22,6 +23,7 @@ class BridgeGrant(BaseModel):
     write: bool = False
     execute: bool = False
     review_write_paths: list[str] = Field(default_factory=list)
+    default_approval_mode: ApprovalMode = "never"
 
     @property
     def resolved_path(self) -> Path:
@@ -87,10 +89,20 @@ def add_grant(
     read: bool,
     write: bool,
     execute: bool,
+    review_write_paths: list[str] | None = None,
+    default_approval_mode: ApprovalMode = "never",
 ) -> BridgeConfig:
     """Return a config with a grant added or replaced by resolved path."""
 
-    grant = BridgeGrant(path=path, name=name, read=read, write=write, execute=execute)
+    grant = BridgeGrant(
+        path=path,
+        name=name,
+        read=read,
+        write=write,
+        execute=execute,
+        review_write_paths=review_write_paths or [],
+        default_approval_mode=default_approval_mode,
+    )
     grant_path = grant.resolved_path
     grants = [item for item in config.grants if item.resolved_path != grant_path]
     grants.append(grant)
@@ -124,6 +136,8 @@ def _to_toml(config: BridgeConfig) -> str:
         lines.append(f"read = {str(grant.read).lower()}")
         lines.append(f"write = {str(grant.write).lower()}")
         lines.append(f"execute = {str(grant.execute).lower()}")
+        if grant.default_approval_mode != "never":
+            lines.append(f"default_approval_mode = {_quote(grant.default_approval_mode)}")
         if grant.review_write_paths:
             lines.append(
                 "review_write_paths = ["

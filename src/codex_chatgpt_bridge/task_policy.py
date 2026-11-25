@@ -79,6 +79,26 @@ def scope_for(
     }
 
 
+def project_approval_default(cfg, scope):
+    """Resolve only new, local sessions whose targets overlap a review grant."""
+    if (
+        cfg.trust_mode != "restricted"
+        or scope["permission_level"] != "repo_edit"
+        or scope["sandbox_mode"] != "workspace_write"
+    ):
+        return "never"
+    root = Path(scope["cwd"])
+    grant = next((g for g in cfg.grants if g.resolved_path == root), None)
+    if not grant or grant.default_approval_mode != "auto_review":
+        return "never"
+    targets = [Path(t) for t in scope["target_paths"]] or [root]
+    for raw in grant.review_write_paths:
+        path = root / raw
+        if any(path.is_relative_to(t) or t.is_relative_to(path) for t in targets):
+            return "auto_review"
+    return "never"
+
+
 def authorize(cfg, scope, *, inspect=False, review_path=None):
     if not cfg.enable_codex_tasks:
         raise TaskError("Local Codex tasks are disabled")
