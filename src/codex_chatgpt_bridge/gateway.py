@@ -87,6 +87,7 @@ class LocalGateway(TaskService):
             "conda_read_prefixes": [str(p) for p in self._config.conda_read_prefixes],
             "auth_required": True,
             "codex_tasks_enabled": self._config.enable_codex_tasks,
+            "task_network_access": self.task_config().task_network_access,
             "history_projects": self.history.projects,
             "tools": self._visible_tool_names()
             + (list(HISTORY_TOOLS) if self.history.projects else []),

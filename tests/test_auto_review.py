@@ -374,3 +374,41 @@ async def test_patch_uses_project_profile(site):
         assert ok and not dst.exists(), output
     finally:
         mounts.close()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_network_policy_shared_by_worker_and_project_commands(site, monkeypatch, enabled):
+    root, cfg, path = site
+    cfg.task_network_access = enabled
+    cfg.codex_executable = "/usr/bin/true"
+    save_config(cfg, path)
+    gateway = LocalGateway(cfg, config_path=path)
+    worker = gateway.runtime.worker_factory()
+    scope = scope_for(None, cwd=str(root), **MODE)
+    sink = SimpleNamespace(filesystem=lambda: {str(root): "read"})
+    calls = []
+
+    class LaunchCaptured(Exception):
+        pass
+
+    async def capture(*argv, **kwargs):
+        calls.append(argv)
+        raise LaunchCaptured
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+    try:
+        with pytest.raises(LaunchCaptured):
+            await worker.run({"scope": json.dumps(scope), "attempt": "test"}, sink)
+        with pytest.raises(LaunchCaptured):
+            await worker.review.execute(review_mcp.BASE, {"argv": ["true"]})
+    finally:
+        await worker.stop()
+    assert len(calls) == 2
+    for argv in calls:
+        policy = next(s for s in argv if s.startswith("permissions.") and ".network" in s)
+        if enabled:
+            assert "features.network_proxy=true" in argv
+            assert 'domains={"*"="allow"}' in policy
+            assert "allow_local_binding=false" in policy
+        else:
+            assert policy.endswith(".network.enabled=false")

@@ -34,11 +34,16 @@ class TaskService:
     def init_tasks(self, path, legacy, config_reader):
         self.task_store = TaskStore(path, legacy, self.history.text.redact)
         self.task_config = config_reader
+
+        def worker_from_config():
+            cfg = self.task_config()
+            return AppWorker(cfg.codex_executable, network_access=cfg.task_network_access)
+
         self.runtime = TaskRuntime(
             self.task_store,
             self.check_execution,
             self.history.text.redact,
-            worker_factory=lambda: AppWorker(self.task_config().codex_executable),
+            worker_factory=worker_from_config,
         )
 
     def private_state_paths(self):

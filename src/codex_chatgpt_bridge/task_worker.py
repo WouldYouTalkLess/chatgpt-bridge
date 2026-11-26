@@ -14,6 +14,7 @@ from uuid import UUID
 
 from . import review_mcp
 from .task_mounts import PRIVATE_MOUNT_NAMES, MountTargets
+from .task_policy import network_args
 from .task_review import ReviewedTurn
 from .task_store import TaskError
 
@@ -69,7 +70,8 @@ def rpc_rejection(method, error):
 
 
 class AppWorker:
-    def __init__(self, executable="codex"):
+    def __init__(self, executable="codex", *, network_access=False):
+        self.network_access = network_access
         self.mount_targets = MountTargets()
         self.executable = executable
         self.proc = None
@@ -180,8 +182,7 @@ class AppWorker:
             "stdio://",
             "-c",
             conf,
-            "-c",
-            "permissions." + self.profile + ".network.enabled=false",
+            *network_args(self.profile, self.network_access),
             "-c",
             "default_permissions=" + json.dumps(self.profile),
             "-c",
@@ -192,7 +193,7 @@ class AppWorker:
         auto = scope.get("approval_mode") == "auto_review"
         approval = "on-request" if auto else "never"
         if auto:
-            self.review = ReviewedTurn(scope, sink, executable)
+            self.review = ReviewedTurn(scope, sink, executable, network_access=self.network_access)
             for feature in (
                 "hooks",
                 "plugin_hooks",

@@ -18,6 +18,21 @@ LEVELS = {"read_only": 0, "local_file_write": 1, "repo_edit": 2, "shell_command"
 SANDBOXES = {"read_only", "workspace_write"}
 
 
+def network_args(profile, enabled):
+    """Apply the same command network policy to the app server and reviewed subprocesses."""
+    key = f"permissions.{profile}.network"
+    if not enabled:
+        return ["-c", f"{key}.enabled=false"]
+    # Public destinations via Codex's proxy. Keep private-address and socket protections.
+    return [
+        "-c",
+        "features.network_proxy=true",
+        "-c",
+        key + '={enabled=true,domains={"*"="allow"},'
+        "allow_local_binding=false,allow_upstream_proxy=false}",
+    ]
+
+
 def scope_for(
     parent,
     *,

@@ -13,6 +13,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import review_exec_guard, review_mcp
+from .task_policy import network_args
 from .task_store import TaskError, canonical
 from .task_worktree import CommandFailure, WorktreeAdd
 
@@ -21,7 +22,8 @@ SAFE_ID = re.compile(r"[a-zA-Z0-9_:.\-]{1,180}")
 
 
 class ReviewedTurn:
-    def __init__(self, scope, sink, executable):
+    def __init__(self, scope, sink, executable, *, network_access=False):
+        self.network_access = network_access
         self.scope = scope
         self.sink = sink
         self.executable = str(Path(executable).resolve())
@@ -364,8 +366,7 @@ class ReviewedTurn:
             profile,
             "-c",
             conf,
-            "-c",
-            "permissions." + profile + ".network.enabled=false",
+            *network_args(profile, self.network_access),
             "--",
             *argv,
             cwd=root,
