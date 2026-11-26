@@ -63,6 +63,12 @@ async def test_scopes_and_account_notes(site):
     change.authorize(cfg, new, g.private_state_paths())
     change.apply()
     assert note.read_text() == "123" and policies[str(note.parent)] == "deny"
+    for p in (home / ".codex/research/parameters.json", home / ".ssh/notes/experiment.json"):
+        p.parent.mkdir(parents=True)
+        data = FileChange.parse(args(p, content='{"length": 2}'))
+        data.authorize(cfg, new, g.private_state_paths())
+        data.apply()
+        assert p.read_text() == '{"length": 2}'
     for p in (
         wt / "new.txt",
         wt.parent / "sibling.txt",
@@ -71,6 +77,8 @@ async def test_scopes_and_account_notes(site):
         home / ".codex/skills/new.txt",
         g._config_path,
         home / ".ssh/authorized_keys",
+        home / ".ssh/notes/credentials.json",
+        home / ".codex/sessions/foo.txt",
     ):
         with pytest.raises(TaskError):
             FileChange.parse(args(p, content="")).authorize(cfg, new, g.private_state_paths())

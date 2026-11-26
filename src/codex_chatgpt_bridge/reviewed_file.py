@@ -51,6 +51,11 @@ CODEX_CONTROL = frozenset(
         "rollout-migrations",
         "rules",
         "secrets",
+        "agents",
+        "commands",
+        "config",
+        "environments",
+        "policies",
         "sessions",
         "shell_snapshots",
         "skills",
@@ -164,18 +169,23 @@ class FileChange:
             p.resolve() != p
             or any(p.is_relative_to(q) for q in protected)
             or any(n in {".git", ".agents"} for n in p.parts)
-            or is_sensitive_path(p)
         ):
             raise TaskError("Protected account, runtime, or noncanonical file path")
         if private_global_path(p, read_exclusions(cfg)):
             # Keep the read denial. An explicit review can still publish a document.
             roots = [home / s for s in HOME_PRIVATE if p.is_relative_to(home / s)]
             if not roots or not self._private_note(max(roots, key=lambda r: len(r.parts))):
-                raise TaskError("Private account stores accept only ordinary text notes")
+                raise TaskError("Private account path is not eligible for a reviewed document")
+        elif is_sensitive_path(p):
+            raise TaskError("Protected credential path")
 
     def _private_note(self, base):
         rel = self.path.relative_to(base)
-        if not rel.parts or any(s.startswith(".") for s in rel.parts):
+        if (
+            not rel.parts
+            or any(s.startswith(".") for s in rel.parts)
+            or is_sensitive_path(Path("/") / rel)
+        ):
             return False
         if base == Path.home() / ".codex":
             if rel.parts[0] in CODEX_CONTROL or rel.name.lower() in {
@@ -184,14 +194,20 @@ class FileChange:
                 "skill.md",
             }:
                 return False
-            return self.operation == "mkdir" or self.path.suffix.lower() in DOCUMENT_SUFFIXES
+            if self.operation == "mkdir":
+                return "." not in rel.parts[0]
+            # User data trees can contain structured data as well as prose. The
+            # top level also contains live state files, so only documents go there.
+            return len(rel.parts) > 1 or self.path.suffix.lower() in DOCUMENT_SUFFIXES
         # Authentication and application stores can load arbitrary files inside their
         # own configuration trees. notes/ is available for reviewed documents there.
-        if self.operation == "mkdir":
-            return rel.parts[0] == "notes"
+        if rel.parts[0] == "notes":
+            return self.operation == "mkdir" or len(rel.parts) > 1
         return (
-            len(rel.parts) == 1 or rel.parts[0] == "notes"
-        ) and self.path.suffix.lower() in DOCUMENT_SUFFIXES
+            self.operation != "mkdir"
+            and len(rel.parts) == 1
+            and self.path.suffix.lower() in DOCUMENT_SUFFIXES
+        )
 
     def _check_entry(self, parent, original=None):
         if os.readlink(f"/proc/self/fd/{parent}") != str(self.path.parent):
