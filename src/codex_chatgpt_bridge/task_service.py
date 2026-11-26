@@ -60,6 +60,15 @@ class TaskService:
                 raise TaskError("Task scope includes a private bridge state file")
             if ":root" in policy or any(path.is_relative_to(t) for t in targets):
                 policy[str(path)] = "deny"
+        if ":root" in policy:
+            # A denied parent is mounted as an inaccessible placeholder. Mounting another
+            # denial inside it can fail on Linux when the original entry is a file.
+            denied = {Path(k) for k, v in policy.items() if v == "deny" and k.startswith("/")}
+            for key in list(policy):
+                if key.startswith("/") and any(parent in denied for parent in Path(key).parents):
+                    if policy[key] == "write":
+                        raise TaskError("A task write target overlaps a protected path")
+                    del policy[key]
         return policy
 
     def check_history_grant(self, cwd):

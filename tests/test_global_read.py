@@ -155,3 +155,13 @@ async def test_public_api_cannot_expand_write_scope(site):
     await gateway.write_file(path=str(nested), content="123", create_parents=True)
     await gateway.write_file(path=str(nested), content="4")
     assert nested.read_text() == "4"
+
+
+def test_protected_state_directory_needs_one_native_mount(site):
+    gateway, project, _ = site
+    gateway.config.global_read_exclude.append(gateway._config_path.parent)
+    save_config(gateway.config, gateway._config_path)
+    scope = scope_for(None, cwd=str(project), permission_level="repo_edit")
+    policy = gateway.check_scope(scope)
+    assert policy[str(gateway._config_path.parent)] == "deny"
+    assert all(str(path) not in policy for path in gateway.private_state_paths())
