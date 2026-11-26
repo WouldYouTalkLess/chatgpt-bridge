@@ -591,3 +591,24 @@ async def test_running_permission_revoked_stops_worker(site):
         fail = await state(g, task["task_id"], "failed")
         assert "denies" in fail["error"]
         assert process_identity(calls(trace, "process")[0]["pid"]) is None
+
+
+async def test_terminal_turn_reports_authentication_category():
+    worker = AppWorker("codex")
+    worker.thread, worker.turn, worker.sent_turn = "thread", "turn", True
+    await worker.notification(
+        "turn/completed",
+        {
+            "threadId": "thread",
+            "turn": {
+                "id": "turn",
+                "status": "failed",
+                "error": {
+                    "codexErrorInfo": "unauthorized",
+                    "message": "The refresh token was revoked.",
+                },
+            },
+        },
+        None,
+    )
+    assert worker.turn_failure == "Codex turn failed: unauthorized (refresh token was revoked)"

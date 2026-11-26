@@ -220,6 +220,12 @@ class ReviewedTurn:
                         {
                             "review_id": rid,
                             "reviewed": name == review_mcp.REVIEW,
+                            **(
+                                {"operation": "apply_patch"}
+                                if isinstance(args.get("argv"), list)
+                                and args["argv"][:1] == ["apply_patch"]
+                                else {}
+                            ),
                             "succeeded": success,
                             **({"error": failure} if failure else {}),
                             **details,
@@ -301,7 +307,11 @@ class ReviewedTurn:
 
     async def _run(self, policy, argv):
         root = Path(self.scope["cwd"])
+        patch_dir = Path(__file__).resolve().parent / "bin"
+        policy[str(patch_dir)] = "read"
         policy[self.executable] = "read"
+        if argv[0] == "apply_patch":
+            argv = [str(patch_dir / "apply_patch"), *argv[1:]]
         profile = "bridge_command_" + uuid4().hex
         conf = (
             "permissions."
@@ -329,7 +339,8 @@ class ReviewedTurn:
             cwd=root,
             env={
                 "HOME": str(Path.home()),
-                "PATH": "/usr/bin:/bin",
+                "PATH": f"{patch_dir}:/usr/bin:/bin",
+                "BRIDGE_CODEX_EXECUTABLE": self.executable,
                 "LANG": "C.UTF-8",
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_CONFIG_GLOBAL": "/dev/null",

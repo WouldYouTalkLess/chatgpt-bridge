@@ -13,7 +13,11 @@ ARGV = {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems":
 def definitions():
     tools = []
     for name, description in (
-        (BASE, "Execute argv within the current Bridge task's normal project sandbox."),
+        (
+            BASE,
+            "Execute argv within the current task scope. To edit a normal project file use "
+            '["apply_patch", "<complete patch>"]. Paths are relative to the task cwd or absolute.',
+        ),
         (
             REVIEW,
             "Request official one-time approval to execute exactly argv with additional write "

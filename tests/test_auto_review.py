@@ -323,3 +323,54 @@ async def test_official_git_worktree(site):
         assert (root / ".git/worktrees/bridge-accept/HEAD").is_file()
     finally:
         await g.runtime.close()
+
+
+@pytest.mark.skipif(not shutil.which("codex"), reason="needs native Codex sandbox")
+async def test_patch_uses_project_profile(site):
+    root, cfg, _ = site
+    scope = scope_for(None, cwd=str(root), **MODE)
+    policy = authorize(cfg, scope)
+    turn = ReviewedTurn(
+        scope,
+        SimpleNamespace(filesystem=lambda: dict(policy), redact=lambda s: s),
+        shutil.which("codex"),
+    )
+    mounts = MountTargets()
+    dst = root / "nested" / "probe"
+    dst.parent.mkdir()
+    try:
+        mounts.prepare(policy)
+        for argv in [
+            ["apply_patch", "*** Begin Patch\n*** Add File: nested/probe\n+before\n*** End Patch"],
+            [
+                "/bin/sh",
+                "-c",
+                "apply_patch <<'PATCH'\n*** Begin Patch\n*** Update File: nested/probe\n"
+                "@@\n-before\n+after\n*** End Patch\nPATCH",
+            ],
+        ]:
+            ok, output = await turn.execute(review_mcp.BASE, {"argv": argv})
+            assert ok, output
+        assert dst.read_text().splitlines() == ["after"]
+        protected = root / "staging/marker"
+        patch = f"*** Begin Patch\n*** Add File: {protected}\n+x\n*** End Patch"
+        ok, output = await turn.execute(review_mcp.BASE, {"argv": ["apply_patch", patch]})
+        assert not ok and not protected.exists(), output
+        # A :minimal sandbox can have a private /tmp. Verify the host file itself.
+        outside = root.parent / "outside"
+        outside.write_text("keep\n")
+        patch = f"*** Begin Patch\n*** Update File: {outside}\n@@\n-keep\n+changed\n*** End Patch"
+        await turn.execute(review_mcp.BASE, {"argv": ["apply_patch", patch]})
+        assert outside.read_text() == "keep\n"
+        ok, output = await turn.execute(
+            review_mcp.BASE,
+            {
+                "argv": [
+                    "apply_patch",
+                    "*** Begin Patch\n*** Delete File: nested/probe\n*** End Patch",
+                ]
+            },
+        )
+        assert ok and not dst.exists(), output
+    finally:
+        mounts.close()

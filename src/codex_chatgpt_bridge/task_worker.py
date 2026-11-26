@@ -79,6 +79,7 @@ class AppWorker:
         self.final = ""
         self.last_message = ""
         self.outcome = None
+        self.turn_failure = None
         self.sent_turn = False
         self.profile = None
         self.review = None
@@ -145,6 +146,15 @@ class AppWorker:
                         self.final = safe
         elif method == "turn/completed":
             self.outcome = turn.get("status") or "unknown"
+            error = turn.get("error") or {}
+            if self.outcome == "failed" and isinstance(error, dict):
+                kind = error.get("codexErrorInfo")
+                if kind == "unauthorized":
+                    self.turn_failure = "Codex turn failed: unauthorized"
+                    if "refresh token was revoked" in str(error.get("message", "")).lower():
+                        self.turn_failure += " (refresh token was revoked)"
+                elif kind == "usageLimitExceeded":
+                    self.turn_failure = "Codex turn failed: usage limit exceeded"
 
     async def run(self, task, sink):
         scope = json.loads(task["scope"])
@@ -263,7 +273,11 @@ class AppWorker:
                 approvalsReviewer="auto_review",
                 developerInstructions=(
                     "Use bridge_project.project_exec for ordinary project commands, including "
-                    "reads. For additional write access, use bridge_project.reviewed_project_exec "
+                    'reads and file patches. Use project_exec argv ["apply_patch", "<patch>"] '
+                    "for ordinary edits, including nested worktrees, using paths relative to the "
+                    "task cwd or absolute paths. The built-in apply_patch tool has no execution "
+                    "environment in this mode. Only for extra locally reviewed write paths use "
+                    "bridge_project.reviewed_project_exec "
                     "with exact argv, absolute write_path and justification. For Git worktrees "
                     "use git worktree add (--detach | -b NEW_BRANCH) [--no-checkout] DEST "
                     "(HEAD | FULL_COMMIT_SHA), with in-project paths and write_path "
@@ -331,7 +345,7 @@ class AppWorker:
         if self.outcome == "completed":
             return self.final or self.last_message
         if self.outcome in {"failed", "interrupted"}:
-            raise TaskError("Codex turn " + self.outcome)
+            raise TaskError(self.turn_failure or "Codex turn " + self.outcome)
         raise Uncertain("Unrecognized terminal Codex status")
 
     async def stop(self):

@@ -191,3 +191,5 @@ git worktree add -b codex/development artifacts/worktrees/development 2047e52db7
 在本机 TOML 顶层启用 `global_read = true` 并保留 `trust_mode = "restricted"`。MCP 的 `read_file`、指定搜索目录的 `search_files` 以及项目委托任务均可读取账号有权访问的普通文件。省略搜索目录时仍从项目开始。写入由现有项目 grant 和任务的目标路径决定，只读任务继续全程只读。该模式下，授权与信任级别只通过本机配置修改。Git 工作树的额外写入继续经过官方审核。
 
 Bridge 和 Codex 的私有状态、常见登录凭据目录和主机控制接口受保护。可以在顶层的 `global_read_exclude` 列表加入其他私有文件或目录的绝对路径。普通文件即使名称看起来无害，也可能包含私密内容，读取时可随工具结果返回。若 Codex 安装在被屏蔽的账号目录，请将 `codex_executable` 设为该目录以外的可信 CLI 程序路径。更新配置后重启 Bridge。
+
+在 Auto-review 会话中，普通补丁使用 `bridge_project.project_exec`，传入 `["apply_patch", "<完整的 Codex 补丁>"]`。相对路径以任务的 `cwd` 为准，也支持工作树内的绝对路径。Bridge 在与普通命令相同的权限配置下运行当前 Codex 版本的补丁程序。项目内已授权的修改无需另行申请 `write_path`。
