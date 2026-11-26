@@ -185,3 +185,9 @@ git worktree add -b codex/development artifacts/worktrees/development 2047e52db7
 ## 读取项目外的 Conda 环境
 
 本机配置的顶层 `conda_read_prefixes` 可以列出已安装 Conda 环境的绝对路径。Bridge 向 MCP 的读取、显式指定目录的搜索、以及已授权项目启动的任务开放这些环境的 `bin`、`lib`、`include`、`share`、`libexec` 和 `compiler_compat` 目录。任务可以使用环境中 Python 的绝对路径。该设置不授予写入环境、改变任务工作目录或启动新项目的权限。搜索省略目录时仍只搜索项目授权。Conda 的账号配置、环境变量状态和包缓存位于运行目录之外。新安装的默认列表为空。
+
+## 全局读取与项目写入
+
+在本机 TOML 顶层启用 `global_read = true` 并保留 `trust_mode = "restricted"`。MCP 的 `read_file`、指定搜索目录的 `search_files` 以及项目委托任务均可读取账号有权访问的普通文件。省略搜索目录时仍从项目开始。写入由现有项目 grant 和任务的目标路径决定，只读任务继续全程只读。该模式下，授权与信任级别只通过本机配置修改。Git 工作树的额外写入继续经过官方审核。
+
+Bridge 和 Codex 的私有状态、常见登录凭据目录和主机控制接口受保护。可以在顶层的 `global_read_exclude` 列表加入其他私有文件或目录的绝对路径。普通文件即使名称看起来无害，也可能包含私密内容，读取时可随工具结果返回。若 Codex 安装在被屏蔽的账号目录，请将 `codex_executable` 设为该目录以外的可信 CLI 程序路径。更新配置后重启 Bridge。

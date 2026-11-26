@@ -12,7 +12,7 @@ from uuid import uuid4
 from .task_policy import authorize, project_approval_default, scope_for
 from .task_runtime import TaskRuntime
 from .task_store import DEFAULT_OWNER, TERMINAL, TaskError, TaskStore, audit, now
-from .task_worker import native_uuid, process_identity
+from .task_worker import AppWorker, native_uuid, process_identity
 
 REQUEST_ID = ContextVar("bridge_request_id", default=None)
 
@@ -37,10 +37,10 @@ class TaskService:
             self.task_store,
             self.check_execution,
             self.history.text.redact,
+            worker_factory=lambda: AppWorker(self.task_config().codex_executable),
         )
 
-    def check_scope(self, scope, *, inspect=False, review_path=None):
-        policy = authorize(self.task_config(), scope, inspect=inspect, review_path=review_path)
+    def private_state_paths(self):
         state = self.task_store.path
         private = [
             self._config_path,
@@ -49,13 +49,16 @@ class TaskService:
             state.with_suffix(".worker.lock"),
         ]
         private += [Path(str(state) + suffix) for suffix in ("-journal", "-wal", "-shm")]
+        return [p.resolve() for p in private if p is not None]
+
+    def check_scope(self, scope, *, inspect=False, review_path=None):
+        cfg = self.task_config()
+        policy = authorize(cfg, scope, inspect=inspect, review_path=review_path)
         targets = [Path(p) for p in scope["target_paths"] or [scope["cwd"]]]
-        for path in private:
-            if path is None:
-                continue
+        for path in self.private_state_paths():
             if path in targets:
                 raise TaskError("Task scope includes a private bridge state file")
-            if any(path.is_relative_to(t) for t in targets):
+            if ":root" in policy or any(path.is_relative_to(t) for t in targets):
                 policy[str(path)] = "deny"
         return policy
 

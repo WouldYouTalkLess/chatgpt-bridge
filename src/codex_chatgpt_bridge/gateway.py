@@ -22,7 +22,15 @@ from .config import (
 )
 from .history import CodexHistory
 from .history_tools import HISTORY_TOOLS
-from .security import conda_runtime_paths, is_relative_to, is_sensitive_path, resolve_user_path
+from .security import (
+    PRIVATE_GLOBS,
+    conda_runtime_paths,
+    is_relative_to,
+    is_sensitive_path,
+    private_global_path,
+    read_exclusions,
+    resolve_user_path,
+)
 from .task_service import TaskService
 from .task_store import TaskError
 from .task_tools import task_names
@@ -74,6 +82,7 @@ class LocalGateway(TaskService):
             "trust_mode": self._config.trust_mode,
             "tool_profile": self._config.tool_profile,
             "grant_count": len(self._config.grants),
+            "global_read": self._config.global_read,
             "conda_read_prefixes": [str(p) for p in self._config.conda_read_prefixes],
             "auth_required": True,
             "codex_tasks_enabled": self._config.enable_codex_tasks,
@@ -87,9 +96,11 @@ class LocalGateway(TaskService):
         if self._config.tool_profile == "full":
             names.extend(
                 [
-                    "set_bridge_mode",
-                    "grant_path",
-                    "revoke_grant",
+                    *(
+                        []
+                        if self._config.global_read
+                        else ["set_bridge_mode", "grant_path", "revoke_grant"]
+                    ),
                     "list_grants",
                     "search_files",
                     "read_file",
@@ -106,6 +117,7 @@ class LocalGateway(TaskService):
         return {
             "trust_mode": self._config.trust_mode,
             "full_delegate": self._config.trust_mode == "full_delegate",
+            "global_read": self._config.global_read,
             "conda_read_prefixes": [str(p) for p in self._config.conda_read_prefixes],
             "grants": [
                 {
@@ -119,9 +131,16 @@ class LocalGateway(TaskService):
             ],
         }
 
+    def _require_local_grant_admin(self):
+        if self._config.global_read:
+            raise BridgeError(
+                "Project grants and trust mode are managed locally when global_read is enabled"
+            )
+
     async def set_bridge_mode(self, *, mode: TrustMode) -> JsonObject:
         """Set and persist the bridge trust mode."""
 
+        self._require_local_grant_admin()
         if mode not in {"restricted", "full_delegate"}:
             raise BridgeError("mode must be restricted or full_delegate")
         self._config = self._config.model_copy(update={"trust_mode": mode})
@@ -142,6 +161,7 @@ class LocalGateway(TaskService):
     ) -> JsonObject:
         """Grant a local path at runtime and persist the config."""
 
+        self._require_local_grant_admin()
         self._config = add_grant(
             self._config,
             path=Path(path),
@@ -168,6 +188,7 @@ class LocalGateway(TaskService):
         """Remove a local path grant at runtime and persist the config."""
 
         resolved = resolve_user_path(path)
+        self._require_local_grant_admin()
         before = len(self._config.grants)
         grants = [grant for grant in self._config.grants if grant.resolved_path != resolved]
         self._config = self._config.model_copy(update={"grants": grants})
@@ -216,12 +237,56 @@ class LocalGateway(TaskService):
         if len(content) > self._config.max_write_chars:
             raise BridgeError(f"content exceeds max_write_chars={self._config.max_write_chars}")
         resolved = self._authorize(path, write=True)
-        if create_parents:
-            await asyncio.to_thread(resolved.parent.mkdir, parents=True, exist_ok=True)
-        if not resolved.parent.exists():
-            raise BridgeError(f"parent directory does not exist: {resolved.parent}")
-        await asyncio.to_thread(resolved.write_text, content, encoding="utf-8")
+        if self._config.global_read:
+            grant = self._matching_grant(resolved)
+            if grant is None or not grant.write or grant.path.expanduser() != grant.resolved_path:
+                raise BridgeError("A canonical project write grant is required")
+            await asyncio.to_thread(
+                self._write_in_grant, grant.resolved_path, resolved, content, create_parents
+            )
+        else:
+            if create_parents:
+                await asyncio.to_thread(resolved.parent.mkdir, parents=True, exist_ok=True)
+            if not resolved.parent.exists():
+                raise BridgeError(f"parent directory does not exist: {resolved.parent}")
+            await asyncio.to_thread(resolved.write_text, content, encoding="utf-8")
         return {"path": str(resolved), "bytes": len(content.encode("utf-8"))}
+
+    @staticmethod
+    def _write_in_grant(root, path, content, create_parents):
+        """Pin directories before creating entries and verify the opened file before truncation."""
+        if path == root or not path.is_relative_to(root):
+            raise BridgeError("A file beneath the project write grant is required")
+        flags = os.O_DIRECTORY | os.O_NOFOLLOW
+        parent = os.open(root, flags)
+        try:
+            for component in path.parent.relative_to(root).parts:
+                if create_parents:
+                    with suppress(FileExistsError):
+                        os.mkdir(component, dir_fd=parent)
+                child = os.open(component, flags, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            if Path(os.readlink(f"/proc/self/fd/{parent}")) != path.parent:
+                raise BridgeError("Project directory changed during write")
+            fd = os.open(
+                path.name,
+                os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                0o666,
+                dir_fd=parent,
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise BridgeError("Write requires a regular project file with a single link")
+                if Path(os.readlink(f"/proc/self/fd/{fd}")) != path:
+                    raise BridgeError("Project file changed during write")
+                os.ftruncate(fd, 0)
+                stream.write(content)
+        except OSError as exc:
+            raise BridgeError(f"Project file write failed: {exc.strerror}") from exc
+        finally:
+            os.close(parent)
 
     async def search_files(
         self,
@@ -238,7 +303,11 @@ class LocalGateway(TaskService):
             raise BridgeError("max_results must be between 1 and 200")
         if shutil.which("rg") is None:
             raise BridgeError("ripgrep is required for search_files")
-        if root and resolve_user_path(root) in self._config.conda_read_prefixes:
+        if (
+            not self._config.global_read
+            and root
+            and resolve_user_path(root) in self._config.conda_read_prefixes
+        ):
             roots = [
                 self._authorize(str(p), read=True)
                 for p in conda_runtime_paths([resolve_user_path(root)])
@@ -274,6 +343,12 @@ class LocalGateway(TaskService):
         resolved = resolve_user_path(raw_path)
         if self._config.trust_mode == "full_delegate":
             return resolved
+        if self._config.global_read:
+            excluded = read_exclusions(self._config) | set(self.private_state_paths())
+            if private_global_path(resolved, excluded):
+                raise BridgeError("Access to a protected host or Bridge path is denied")
+            if write and any(p in {".git", ".codex", ".agents"} for p in resolved.parts):
+                raise BridgeError("Direct writes to protected project metadata are denied")
         if is_sensitive_path(resolved):
             raise BridgeError(f"refusing sensitive-looking path: {resolved}")
         grant = self._matching_grant(resolved)
@@ -281,9 +356,12 @@ class LocalGateway(TaskService):
             if (
                 read
                 and not (write or execute)
-                and any(
-                    resolved.is_relative_to(p)
-                    for p in conda_runtime_paths(self._config.conda_read_prefixes)
+                and (
+                    self._config.global_read
+                    or any(
+                        resolved.is_relative_to(p)
+                        for p in conda_runtime_paths(self._config.conda_read_prefixes)
+                    )
                 )
             ):
                 return resolved
@@ -325,6 +403,14 @@ class LocalGateway(TaskService):
         ]
         for name in (".git", ".venv", "node_modules"):
             command.extend(["--glob", f"!{name}/**"])
+        if self._config.global_read:
+            private = read_exclusions(self._config) | set(self.private_state_paths())
+            private.update(g.resolved_path for g in self._config.grants if not g.read)
+            private.update(Path(pattern).expanduser() for pattern in PRIVATE_GLOBS)
+            for path in private:
+                if path.is_relative_to(root) and path != root:
+                    rel = path.relative_to(root)
+                    command.extend(["--glob", f"!/{rel}", "--glob", f"!/{rel}/**"])
         command.extend(["-e", query, "--", str(root)])
         process = await asyncio.create_subprocess_exec(
             *command,

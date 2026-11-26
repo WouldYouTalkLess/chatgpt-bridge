@@ -114,11 +114,11 @@ class AttemptSink:
 
 
 class TaskRuntime:
-    def __init__(self, store, authorize, redact):
+    def __init__(self, store, authorize, redact, *, worker_factory=AppWorker):
         self.store = store
         self.authorize = authorize
         self.redact = redact
-        self.worker_factory = AppWorker
+        self.worker_factory = worker_factory
         self.dispatcher = None
         self.jobs = set()
         self.wake = asyncio.Event()

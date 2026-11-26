@@ -3,10 +3,13 @@
 from pathlib import Path
 
 from .security import (
+    PRIVATE_GLOBS,
     SENSITIVE_NAMES,
     SENSITIVE_SEGMENTS,
     conda_runtime_paths,
     is_sensitive_path,
+    private_global_path,
+    read_exclusions,
     resolve_user_path,
 )
 from .task_store import TaskError
@@ -119,13 +122,17 @@ def authorize(cfg, scope, *, inspect=False, review_path=None):
         root / ".codex",
         root / ".agents",
     ]
+    broad = cfg.global_read and cfg.trust_mode == "restricted"
+    excluded = read_exclusions(cfg) if broad else set()
     writable = not inspect and scope.get("sandbox_mode") == "workspace_write"
 
     def check(path, write=False, execute=False):
         p = Path(path)
         if p.resolve() != p or not p.is_relative_to(root) or is_sensitive_path(p):
             raise TaskError("Path is no longer in the approved scope")
-        if any(p.is_relative_to(private) for private in private_dirs):
+        if (broad and private_global_path(p, excluded)) or any(
+            p.is_relative_to(private) for private in private_dirs
+        ):
             raise TaskError("Target is a private configuration directory")
         if write and p.is_relative_to(root / ".git"):
             raise TaskError("Git metadata is read-only for project tasks")
@@ -140,9 +147,11 @@ def authorize(cfg, scope, *, inspect=False, review_path=None):
 
     check(root, execute=not inspect)
     paths = scope["target_paths"] or [str(root)]
-    filesystem = {":minimal": "read"}
+    filesystem = {":root" if broad else ":minimal": "read"}
     dependencies = (
-        conda_runtime_paths(cfg.conda_read_prefixes) if cfg.trust_mode == "restricted" else []
+        conda_runtime_paths(cfg.conda_read_prefixes)
+        if cfg.trust_mode == "restricted" and not broad
+        else []
     )
     for dep in dependencies:
         # A local denial wins. Never install a read rule beneath an unreadable grant.
@@ -154,7 +163,7 @@ def authorize(cfg, scope, *, inspect=False, review_path=None):
     if cfg.trust_mode != "full_delegate":
         for g in cfg.grants:
             p = g.resolved_path
-            if not g.read and any(p.is_relative_to(dep) for dep in dependencies):
+            if not g.read and (broad or any(p.is_relative_to(dep) for dep in dependencies)):
                 filesystem[str(p)] = "deny"
             if any(p.is_relative_to(Path(base)) for base in paths):
                 if not g.read or not g.execute:
@@ -168,6 +177,15 @@ def authorize(cfg, scope, *, inspect=False, review_path=None):
                 filesystem[str(Path(base) / name)] = "deny"
     for p in private_dirs:
         if any(p.is_relative_to(Path(base)) for base in paths):
+            filesystem[str(p)] = "deny"
+    if broad:
+        # The native runtime supplies its own isolated procfs and /dev.
+        for p in excluded - {Path("/proc"), Path("/dev")}:
+            filesystem[str(p)] = "deny"
+        filesystem["glob_scan_max_depth"] = 1
+        for pattern in PRIVATE_GLOBS:
+            filesystem[str(Path(pattern).expanduser())] = "deny"
+        for p in private_dirs:
             filesystem[str(p)] = "deny"
     git_meta = root / ".git"
     if writable and any(git_meta.is_relative_to(Path(base)) for base in paths):
@@ -200,6 +218,10 @@ def authorize(cfg, scope, *, inspect=False, review_path=None):
                 and rel.parts != (".git", "worktrees")
             ):
                 raise TaskError("Invalid reviewed-write path in local grant")
+            if broad and (
+                private_global_path(p, excluded) or any(q.is_relative_to(p) for q in excluded)
+            ):
+                raise TaskError("Protected path overlaps a reviewed-write path")
             if not any(p.is_relative_to(Path(t)) for t in paths):
                 continue
             if any(

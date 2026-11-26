@@ -7,7 +7,7 @@ from pathlib import Path
 from secrets import token_urlsafe
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 ApprovalMode = Literal["never", "auto_review"]
 TrustMode = Literal["restricted", "full_delegate"]
@@ -41,12 +41,28 @@ class BridgeConfig(BaseModel):
     connector_secret: str = Field(default_factory=lambda: token_urlsafe(32))
     trust_mode: TrustMode = "restricted"
     tool_profile: ToolProfile = "full"
+    codex_executable: str = "codex"
+    global_read: bool = False
+    global_read_exclude: list[Path] = Field(default_factory=list)
     enable_codex_tasks: bool = False
     conda_read_prefixes: list[Path] = Field(default_factory=list)
     history_projects: list[Path] = Field(default_factory=list)
     max_file_chars: int = 200_000
     max_write_chars: int = 400_000
     grants: list[BridgeGrant] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_global_access(self):
+        if self.global_read:
+            if self.trust_mode != "restricted":
+                raise ValueError("global_read requires restricted mode")
+            for grant in self.grants:
+                if grant.write and (
+                    grant.path.expanduser() != grant.resolved_path
+                    or grant.resolved_path == Path("/")
+                ):
+                    raise ValueError("Global reads require explicit canonical project write grants")
+        return self
 
 
 def default_config_path() -> Path:
@@ -77,7 +93,8 @@ def save_config(config: BridgeConfig, path: Path | None = None) -> Path:
 
     config_path = path or default_config_path()
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(_to_toml(config), encoding="utf-8")
+    validated = BridgeConfig.model_validate(config.model_dump())
+    config_path.write_text(_to_toml(validated), encoding="utf-8")
     config_path.chmod(0o600)
     return config_path
 
@@ -123,6 +140,11 @@ def _to_toml(config: BridgeConfig) -> str:
         f"connector_secret = {_quote(config.connector_secret)}",
         f"trust_mode = {_quote(config.trust_mode)}",
         f"tool_profile = {_quote(config.tool_profile)}",
+        f"codex_executable = {_quote(config.codex_executable)}",
+        f"global_read = {str(config.global_read).lower()}",
+        "global_read_exclude = ["
+        + ", ".join(_quote(str(p)) for p in config.global_read_exclude)
+        + "]",
         f"enable_codex_tasks = {str(config.enable_codex_tasks).lower()}",
         "history_projects = [" + ", ".join(_quote(str(p)) for p in config.history_projects) + "]",
         f"max_file_chars = {config.max_file_chars}",

@@ -107,6 +107,7 @@ async def call_tool(gateway: LocalGateway, params: JsonObject) -> JsonObject:
         gateway.config.enable_codex_tasks,
         tool_profile=gateway.config.tool_profile,
         history_enabled=bool(gateway.history.projects),
+        local_grant_admin=gateway.config.global_read,
     )
     handlers = {
         tool_name: handler for tool_name, handler in handlers.items() if tool_name in visible_names
@@ -141,6 +142,7 @@ async def _handle_mcp_request(
                     auth_mode=auth_mode,
                     tool_profile=gateway.config.tool_profile,
                     history_enabled=bool(gateway.history.projects),
+                    local_grant_admin=gateway.config.global_read,
                 )
             }
         elif request.method == "tools/call":
@@ -175,6 +177,7 @@ def tool_definitions(
     auth_mode: str = "bearer",
     tool_profile: ToolProfile = "full",
     history_enabled: bool = False,
+    local_grant_admin: bool = False,
 ) -> list[JsonObject]:
     """Return tool schemas visible to ChatGPT."""
 
@@ -255,7 +258,7 @@ def tool_definitions(
         {
             "name": "search_files",
             "title": "Search approved local files",
-            "description": "Search a project or Conda runtime path. Defaults to project grants.",
+            "description": "Search a readable path. Defaults to the configured project grants.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -271,7 +274,7 @@ def tool_definitions(
         {
             "name": "read_file",
             "title": "Read approved local file",
-            "description": "Read a text file in an approved project or Conda runtime directory.",
+            "description": "Read a text file allowed by the local read policy.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -312,6 +315,7 @@ def tool_definitions(
         enable_codex_tasks,
         tool_profile=tool_profile,
         history_enabled=history_enabled,
+        local_grant_admin=local_grant_admin,
     )
     tools = [tool for tool in tools if tool["name"] in names]
     for tool in tools:
@@ -335,6 +339,7 @@ def visible_tool_names(
     *,
     tool_profile: ToolProfile = "full",
     history_enabled: bool = False,
+    local_grant_admin: bool = False,
 ) -> set[str]:
     """Return the tool names visible to ChatGPT for the selected profile."""
 
@@ -353,6 +358,8 @@ def visible_tool_names(
         )
     if enable_codex_tasks:
         names.update(task_names(tool_profile))
+    if local_grant_admin:
+        names.difference_update({"set_bridge_mode", "grant_path", "revoke_grant"})
     if history_enabled:
         names.update(HISTORY_TOOLS)
     return names
