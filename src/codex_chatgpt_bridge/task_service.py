@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from uuid import uuid4
 
+from .reviewed_file import FileChange
 from .task_policy import authorize, project_approval_default, scope_for
 from .task_runtime import TaskRuntime
 from .task_store import DEFAULT_OWNER, TERMINAL, TaskError, TaskStore, audit, now
@@ -75,11 +76,17 @@ class TaskService:
         if cwd not in {str(p.resolve()) for p in self.task_config().history_projects}:
             raise TaskError("Project history access is not authorized")
 
-    def check_execution(self, task, *, review_path=None):
+    def check_execution(self, task, *, review_path=None, file_change=None):
         scope = json.loads(task["scope"])
         if task["legacy"] == 2:
             self.check_history_grant(scope["cwd"])
-        return self.check_scope(scope, review_path=review_path)
+        policy = self.check_scope(scope, review_path=review_path)
+        if file_change is not None:
+            cfg = self.task_config()
+            change = FileChange.parse(file_change)
+            change.authorize(cfg, scope, self.private_state_paths())
+            return change
+        return policy
 
     async def _submit(
         self,
@@ -141,13 +148,21 @@ class TaskService:
                 sandbox_mode=sandbox_mode,
                 target_paths=target_paths,
             )
+            cfg = self.task_config()
             if (
                 parent is None
                 and native is None
                 and approval_mode is None
-                and project_approval_default(self.task_config(), scope) == "auto_review"
+                and project_approval_default(cfg, scope) == "auto_review"
             ):
                 scope["approval_mode"] = "auto_review"
+            if (
+                not parent
+                and not native
+                and cfg.global_file_review
+                and scope.get("approval_mode") == "auto_review"
+            ):
+                scope["global_file_review"] = True
             return scope
 
         receipt = await asyncio.to_thread(

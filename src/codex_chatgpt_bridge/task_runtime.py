@@ -35,6 +35,14 @@ class AttemptSink:
         self.filesystem()
         return self.runtime.authorize(self.task, review_path=path)
 
+    def reviewed_file(self, args):
+        self.filesystem()
+        with self.store.transaction() as db:
+            t = self.store.task(db, self.task["id"])
+            if t["state"] != "running" or t["attempt"] != self.task["attempt"]:
+                raise StopRequested("Reviewed file operation no longer owns a running task")
+        return self.runtime.authorize(self.task, file_change=args)
+
     def process_started(self, pid):
         with self.store.transaction() as db:
             db.execute(

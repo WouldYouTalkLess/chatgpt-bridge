@@ -83,6 +83,7 @@ class LocalGateway(TaskService):
             "tool_profile": self._config.tool_profile,
             "grant_count": len(self._config.grants),
             "global_read": self._config.global_read,
+            "global_file_review": self._config.global_file_review,
             "conda_read_prefixes": [str(p) for p in self._config.conda_read_prefixes],
             "auth_required": True,
             "codex_tasks_enabled": self._config.enable_codex_tasks,
@@ -118,6 +119,7 @@ class LocalGateway(TaskService):
             "trust_mode": self._config.trust_mode,
             "full_delegate": self._config.trust_mode == "full_delegate",
             "global_read": self._config.global_read,
+            "global_file_review": self._config.global_file_review,
             "conda_read_prefixes": [str(p) for p in self._config.conda_read_prefixes],
             "grants": [
                 {

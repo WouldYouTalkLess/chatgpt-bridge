@@ -43,6 +43,7 @@ class BridgeConfig(BaseModel):
     tool_profile: ToolProfile = "full"
     codex_executable: str = "codex"
     global_read: bool = False
+    global_file_review: bool = False
     global_read_exclude: list[Path] = Field(default_factory=list)
     enable_codex_tasks: bool = False
     conda_read_prefixes: list[Path] = Field(default_factory=list)
@@ -53,6 +54,8 @@ class BridgeConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_global_access(self):
+        if self.global_file_review and not self.global_read:
+            raise ValueError("global_file_review requires restricted global_read")
         if self.global_read:
             if self.trust_mode != "restricted":
                 raise ValueError("global_read requires restricted mode")
@@ -142,6 +145,7 @@ def _to_toml(config: BridgeConfig) -> str:
         f"tool_profile = {_quote(config.tool_profile)}",
         f"codex_executable = {_quote(config.codex_executable)}",
         f"global_read = {str(config.global_read).lower()}",
+        f"global_file_review = {str(config.global_file_review).lower()}",
         "global_read_exclude = ["
         + ", ".join(_quote(str(p)) for p in config.global_read_exclude)
         + "]",

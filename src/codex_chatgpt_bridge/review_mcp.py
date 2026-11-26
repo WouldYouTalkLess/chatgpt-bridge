@@ -7,10 +7,12 @@ import sys
 SERVER = "bridge_project"
 BASE = "project_exec"
 REVIEW = "reviewed_project_exec"
+FILE = "reviewed_file_change"
+REVIEWED = (REVIEW, FILE)
 ARGV = {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 128}
 
 
-def definitions():
+def definitions(global_files=False):
     tools = []
     for name, description in (
         (
@@ -46,10 +48,41 @@ def definitions():
                 },
             }
         )
+    if global_files:
+        tools.append(
+            {
+                "name": FILE,
+                "description": "Review one external file operation once. "
+                "Use a canonical absolute path and justification. create/replace take literal "
+                "UTF-8 content (<=256 KiB); replace/delete require expected_sha256 of the "
+                "existing file. mkdir creates one new directory. No shell. In private stores "
+                "only ordinary documents are eligible; do not read protected files.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "operation": {
+                            "type": "string",
+                            "enum": ["create", "replace", "delete", "mkdir"],
+                        },
+                        "path": {"type": "string"},
+                        "justification": {"type": "string"},
+                        "content": {"type": "string"},
+                        "expected_sha256": {"type": "string"},
+                    },
+                    "required": ["operation", "path", "justification"],
+                    "additionalProperties": False,
+                },
+                "annotations": {
+                    "readOnlyHint": False,
+                    "destructiveHint": True,
+                    "openWorldHint": False,
+                },
+            }
+        )
     return tools
 
 
-def main(address):
+def main(address, global_files=False):
     for line in sys.stdin:
         q = json.loads(line)
         if "id" not in q:
@@ -62,7 +95,7 @@ def main(address):
                 "capabilities": {"tools": {}},
             }
         elif method == "tools/list":
-            result = {"tools": definitions()}
+            result = {"tools": definitions(global_files)}
         elif method == "tools/call":
             with socket.socket(socket.AF_UNIX) as conn:
                 conn.settimeout(130)
@@ -88,4 +121,4 @@ def main(address):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1], "--global-files" in sys.argv[2:])

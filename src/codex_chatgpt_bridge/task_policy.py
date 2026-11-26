@@ -81,11 +81,20 @@ def scope_for(
         raise TaskError("Auto-review requires repo_edit and workspace_write")
     return {
         **({"approval_mode": reviewer} if reviewer != "never" else {}),
+        **({"global_file_review": True} if previous.get("global_file_review") else {}),
         "cwd": str(root),
         "permission_level": level,
         "sandbox_mode": mode,
         "target_paths": paths,
     }
+
+
+def review_project(cfg, root):
+    return max(
+        (g for g in cfg.grants if root.is_relative_to(g.resolved_path)),
+        key=lambda g: len(g.resolved_path.parts),
+        default=None,
+    )
 
 
 def project_approval_default(cfg, scope):
@@ -97,8 +106,12 @@ def project_approval_default(cfg, scope):
     ):
         return "never"
     root = Path(scope["cwd"])
-    grant = next((g for g in cfg.grants if g.resolved_path == root), None)
+    grant = review_project(cfg, root)
     if not grant or grant.default_approval_mode != "auto_review":
+        return "never"
+    if cfg.global_file_review and grant.read and grant.write and grant.execute:
+        return "auto_review"
+    if grant.resolved_path != root:
         return "never"
     targets = [Path(t) for t in scope["target_paths"]] or [root]
     for raw in grant.review_write_paths:
@@ -193,15 +206,17 @@ def authorize(cfg, scope, *, inspect=False, review_path=None):
     if review_path is not None and scope.get("approval_mode") != "auto_review":
         raise TaskError("This task does not accept reviewed permissions")
     if scope.get("approval_mode") == "auto_review" and not inspect:
-        grant = next((g for g in cfg.grants if g.resolved_path == root), None)
+        grant = review_project(cfg, root)
+        external = scope.get("global_file_review") and cfg.global_file_review
+        local_paths = grant.review_write_paths if grant and grant.resolved_path == root else []
         if (
             cfg.trust_mode != "restricted"
             or not grant
-            or not (grant.read and grant.write and grant.execute and grant.review_write_paths)
+            or not (grant.read and grant.write and grant.execute and (local_paths or external))
         ):
             raise TaskError("Project grant does not authorize Auto-review")
         allowed = []
-        for raw in grant.review_write_paths:
+        for raw in local_paths:
             rel = Path(raw)
             p = root / rel
             if (
@@ -252,6 +267,6 @@ def authorize(cfg, scope, *, inspect=False, review_path=None):
                     "Requested write path is outside the local review grant or task targets"
                 )
             filesystem[review_path] = "write"
-        if not allowed:
+        if not allowed and not external:
             raise TaskError("No reviewed-write directory is inside the task target paths")
     return filesystem

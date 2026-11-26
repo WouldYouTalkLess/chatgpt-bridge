@@ -193,3 +193,11 @@ git worktree add -b codex/development artifacts/worktrees/development 2047e52db7
 Bridge 和 Codex 的私有状态、常见登录凭据目录和主机控制接口受保护。可以在顶层的 `global_read_exclude` 列表加入其他私有文件或目录的绝对路径。普通文件即使名称看起来无害，也可能包含私密内容，读取时可随工具结果返回。若 Codex 安装在被屏蔽的账号目录，请将 `codex_executable` 设为该目录以外的可信 CLI 程序路径。更新配置后重启 Bridge。
 
 在 Auto-review 会话中，普通补丁使用 `bridge_project.project_exec`，传入 `["apply_patch", "<完整的 Codex 补丁>"]`。相对路径以任务的 `cwd` 为准，也支持工作树内的绝对路径。Bridge 在与普通命令相同的权限配置下运行当前 Codex 版本的补丁程序。项目内已授权的修改无需另行申请 `write_path`。
+
+### 项目外单次文件审核
+
+本机配置的顶层选项 `global_file_review = true` 需要同时启用 `global_read = true` 和 `trust_mode = "restricted"`。新建的 `repo_edit / workspace_write / auto_review` 会话记录这一能力，续接时继承。旧会话维持原范围。授权项目可以使用更窄的工作树目标，普通命令的写入仍受项目 grant 与任务目标约束。
+
+项目外使用内部工具 `bridge_project.reviewed_file_change`。每次提交一个绝对路径、操作和理由。创建和替换文件需提供实际 UTF-8 内容，每次上限为 256 KiB，同时遵守本地写入长度限制。替换或删除要求给出原文件的 SHA-256。该工具也可以创建一个目录。Codex 官方 Reviewer 审核完整参数；批准回执仅可使用一次。Bridge 在实际修改前再次核对任务、配置和文件。任务事件包含审核结果、操作类型、路径摘要和回执编号。项目目录及 Git 元数据继续使用原有接口。
+
+私有目录的普通文档也可以提交官方审核，普通命令对这些目录仍受原有读取限制。比如可以为 `~/.codex/research/note.md` 申请创建文件（父目录须已存在）。Codex 私有目录接受普通文档格式 txt、md、csv、tsv、rst；其他受保护的账号存储接受其根下或 `notes/` 内的普通文档。凭据、Codex 控制文件、Bridge 运行环境和本机显式排除的路径继续受保护。此工具不会把外部目录挂载成可写，也不会执行安装脚本或外部命令。

@@ -283,7 +283,15 @@ class AppWorker:
                     "(HEAD | FULL_COMMIT_SHA), with in-project paths and write_path "
                     "cwd/.git/worktrees. Report the tool outcome. Project read-only paths: "
                 )
-                + json.dumps(local),
+                + json.dumps(local)
+                + (
+                    " For one explicitly requested file change outside the project, use "
+                    "bridge_project.reviewed_file_change with the exact path, operation and "
+                    "justification. Every change requires a fresh official review. The project "
+                    "target list bounds normal commands; never request a parent mount."
+                    if scope.get("global_file_review")
+                    else ""
+                ),
             )
         existing = task["native"]
         if existing:
@@ -316,9 +324,12 @@ class AppWorker:
         self.sent_turn = True
         prompt = task["prompt"]
         if scope["target_paths"]:
-            prompt += "\n\nApproved target paths for this task: " + json.dumps(
-                scope["target_paths"], ensure_ascii=False
+            label = (
+                "Ordinary project write targets (external file changes require separate review)"
+                if scope.get("global_file_review")
+                else "Approved target paths for this task"
             )
+            prompt += "\n\n" + label + ": " + json.dumps(scope["target_paths"], ensure_ascii=False)
         resp = await self.rpc(
             "turn/start",
             {

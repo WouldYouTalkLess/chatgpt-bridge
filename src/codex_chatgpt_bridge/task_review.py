@@ -36,18 +36,28 @@ class ReviewedTurn:
     async def start(self):
         self.temp = tempfile.TemporaryDirectory(prefix="bridge-review-", dir="/tmp")
         address = str(Path(self.temp.name) / "rpc")
-        self.server = await asyncio.start_unix_server(self.handle, address, limit=65000)
+        self.server = await asyncio.start_unix_server(
+            self.handle, address, limit=2_000_000 if self.scope.get("global_file_review") else 65000
+        )
+        global_files = bool(self.scope.get("global_file_review"))
+        file_tool = {review_mcp.FILE: {"approval_mode": "prompt"}} if global_files else {}
         return {
             "command": sys.executable,
-            "args": ["-I", str(Path(review_mcp.__file__).resolve()), address],
+            "args": [
+                "-I",
+                str(Path(review_mcp.__file__).resolve()),
+                address,
+                *(["--global-files"] if global_files else []),
+            ],
             "required": True,
             "enabled": True,
-            "enabled_tools": [review_mcp.BASE, review_mcp.REVIEW],
+            "enabled_tools": [review_mcp.BASE, review_mcp.REVIEW, *file_tool],
             "default_tools_approval_mode": "prompt",
             "tool_timeout_sec": 135,
             "tools": {
                 review_mcp.BASE: {"approval_mode": "approve"},
                 review_mcp.REVIEW: {"approval_mode": "prompt"},
+                **file_tool,
             },
         }
 
@@ -91,7 +101,7 @@ class ReviewedTurn:
                 }
             elif method == "item/completed":
                 call = self.calls.pop(key, None)
-                if call and call["name"] == review_mcp.REVIEW and not call["used"]:
+                if call and call["name"] in review_mcp.REVIEWED and not call["used"]:
                     self.error = (
                         self.error
                         or "Reviewed command did not receive a matching execution receipt"
@@ -106,10 +116,10 @@ class ReviewedTurn:
         record = self.calls.get(target)
         matches = (
             record is not None
-            and record["name"] == review_mcp.REVIEW
+            and record["name"] in review_mcp.REVIEWED
             and action.get("type") == "mcpToolCall"
             and action.get("server") == review_mcp.SERVER
-            and action.get("toolName") == review_mcp.REVIEW
+            and action.get("toolName") == record["name"]
         )
         status = p["review"].get("status")
         data = {
@@ -126,6 +136,10 @@ class ReviewedTurn:
         if matches:
             data["action_sha256"] = sha256(record["args"].encode()).hexdigest()
             args = json.loads(record["args"])
+            if record["name"] == review_mcp.FILE:
+                data["operation"] = "global_file"
+                data["change"] = args.get("operation")
+                data["path_sha256"] = sha256(str(args.get("path", "")).encode()).hexdigest()
             if args.get("write_path") == str(Path(self.scope["cwd"]) / ".git/worktrees"):
                 data["operation"] = "git_worktree"
         if method.endswith("/started"):
@@ -185,12 +199,30 @@ class ReviewedTurn:
             async with asyncio.timeout(4):
                 payload = json.loads(await reader.readline())
             name, args = payload["name"], payload["arguments"]
-            if name not in {review_mcp.BASE, review_mcp.REVIEW} or not isinstance(args, dict):
+            if (
+                name not in (review_mcp.BASE, *review_mcp.REVIEWED)
+                or not isinstance(args, dict)
+                or name == review_mcp.FILE
+                and not self.scope.get("global_file_review")
+            ):
                 raise TaskError("Unknown project operation")
             rid = await self.claim(name, args)
             matched = True
-            success, output = await self.execute(name, args)
-            if name == review_mcp.REVIEW and not success:
+            if name == review_mcp.FILE:
+                if not rid:
+                    raise TaskError("Missing official file review")
+                details = {"operation": "global_file", "change": args.get("operation")}
+                change = self.sink.reviewed_file(args)
+                try:
+                    change.apply()
+                except OSError as exc:
+                    raise CommandFailure(
+                        "execution", f"Reviewed file change: {exc.strerror}"
+                    ) from exc
+                success, output = True, "Applied reviewed file change"
+            else:
+                success, output = await self.execute(name, args)
+            if name in review_mcp.REVIEWED and not success:
                 failure = "Reviewed command returned a failure"
                 details = {"failure_stage": "execution"}
                 self.error = self.error or failure
@@ -200,8 +232,8 @@ class ReviewedTurn:
                 if isinstance(exc, TaskError)
                 else "Project command unavailable: " + type(exc).__name__
             )
-            if matched and name == review_mcp.REVIEW:
-                details = (
+            if matched and name in review_mcp.REVIEWED:
+                details.update(
                     exc.details
                     if isinstance(exc, CommandFailure)
                     else {
@@ -219,7 +251,7 @@ class ReviewedTurn:
                         "project_command",
                         {
                             "review_id": rid,
-                            "reviewed": name == review_mcp.REVIEW,
+                            "reviewed": name in review_mcp.REVIEWED,
                             **(
                                 {"operation": "apply_patch"}
                                 if isinstance(args.get("argv"), list)
