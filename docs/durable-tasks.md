@@ -205,3 +205,20 @@ Bridge 和 Codex 的私有状态、常见登录凭据目录和主机控制接口
 本机配置的顶层字段 `task_network_access = true` 允许委托任务通过 Codex 代理访问公网。每次启动或续接任务时读取该设置，普通命令和经审核的项目命令共用。设置为 `false` 可关闭任务联网；未配置该字段的安装默认关闭。
 
 需要访问私网或本机回环服务时，在同一配置中设置 `task_private_network_access = true`。该选项在 `task_network_access = true` 时生效。普通任务和 Auto-review 项目命令都会沿用 Codex 托管代理；新任务及续接任务会读取当前配置。将私网选项设为 `false` 可恢复仅公网访问。
+
+## 长时间实验作业
+
+Linux 上的 Auto-review 委托回合可以用私有工具 `bridge_project.project_job_start` 启动一个前台命令。适合超过普通项目命令 115 秒上限的实验。需要安装的 Bridge Python 环境和可用的 systemd 用户管理器。每个作业有单独的临时 systemd 服务，沿用该回合普通命令的 Codex 文件及网络权限。额外路径的单次审核只覆盖原命令。
+
+提交参数为 `argv`、同一 Bridge 会话内稳定的 `idempotency_key`、秒数 `timeout_s` 和可选的带时区绝对截止时间 `deadline_at`。命令应在前台运行，并及时刷新标准输出。不要在参数中放密钥。相同键和参数始终返回同一作业；换命令、权限或预算需要新键。截止时间取命令预算、原任务剩余时间和指定绝对截止时间中的最早值。多阶段实验可以共享一个绝对截止时间；单个协调程序内部各阶段的预算由该程序执行。每个冲突项目范围一次只运行一个作业，整套安装最多两个。
+
+ChatGPT 提交委托后，可以从 `codex_task_status.project_job_ids` 或 `codex_task_events` 取回 ID，再直接调用以下 MCP 工具。委托回合完成只代表提交结束，实验是否完成请看作业结果。
+
+| 工具 | 输入和用途 |
+| --- | --- |
+| `project_job_status` | 传 `job_id` 查询状态、开始时间、截止时间和最近输出时间 |
+| `project_job_logs` | 传 `job_id` 和上次的 `next_cursor` 读取下一段。保留最近 65,536 个脱敏字符，旧记录过期会返回 `truncated=true`。进度来自程序实际输出 |
+| `project_job_result` | 传 `job_id`，读取 `ready`、终态、真实退出码和最近 4,000 个输出字符 |
+| `project_job_cancel` | 传 `job_id` 请求停止；轮询到终态即可核实 |
+
+断开 ChatGPT、结束提交回合和单独重启 Bridge 都允许作业继续。截止、取消或授权范围变更会停止执行。主机关机或监督进程失去后，查询会标记 `interrupted`，保留最后的日志。Bridge 不会自动重跑已经登记的作业。网页端刷新 Bridge 应用的工具列表后，在启用该应用的对话中查询。

@@ -6,6 +6,7 @@ import sys
 
 SERVER = "bridge_project"
 BASE = "project_exec"
+JOB = "project_job_start"
 REVIEW = "reviewed_project_exec"
 FILE = "reviewed_file_change"
 REVIEWED = (REVIEW, FILE)
@@ -48,6 +49,26 @@ def definitions(global_files=False):
                 },
             }
         )
+    tools.append(
+        {
+            "name": JOB,
+            "description": "Start a long foreground command in the ordinary scope. Returns "
+            "job_id immediately. Reuse the same key within this session. Pass the authorized "
+            "timeout_s and any shared absolute campaign deadline_at. Report job_id to the caller.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "argv": ARGV,
+                    "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 160},
+                    "timeout_s": {"type": "integer", "minimum": 1, "maximum": 86400},
+                    "deadline_at": {"type": "string", "format": "date-time"},
+                },
+                "required": ["argv", "idempotency_key", "timeout_s"],
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True},
+        }
+    )
     if global_files:
         tools.append(
             {

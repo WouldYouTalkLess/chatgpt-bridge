@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import sqlite3
+import time
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,6 +35,38 @@ def canonical(data):
 
 def digest(data):
     return hashlib.sha256(data.encode()).hexdigest()
+
+
+def process_identity(pid):
+    try:
+        tail = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip() + ":" + tail[19]
+    except (OSError, IndexError):
+        return None
+
+
+def reconcile_jobs(db):
+    # Claim-before-exec and the conditional update fence off a late unit start.
+    # Never replay an unknown outcome. PID identity includes the Linux boot ID.
+    for row in db.execute(
+        "SELECT id,state,created,pid,identity FROM project_jobs WHERE state IN ('queued','running')"
+    ):
+        current = process_identity(row["pid"]) if row["pid"] else None
+        lost = (row["state"] == "queued" and time.time() - row["created"] > 45) or (
+            row["state"] == "running"
+            and (
+                (current and current != row["identity"]) or not Path(f"/proc/{row['pid']}").exists()
+            )
+        )
+        if lost:
+            db.execute(
+                "UPDATE project_jobs SET state='interrupted',reason=?,finished=? WHERE id=?",
+                (
+                    "Local supervisor unavailable; outcome unconfirmed, command not replayed",
+                    time.time(),
+                    row["id"],
+                ),
+            )
 
 
 def audit(kind, **fields):
@@ -67,6 +100,16 @@ CREATE TABLE IF NOT EXISTS events (
  kind TEXT NOT NULL, data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS task_events ON events(task,seq);
+CREATE TABLE IF NOT EXISTS project_jobs (
+ id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id),
+ session TEXT NOT NULL REFERENCES sessions(id),
+ key_hash TEXT NOT NULL, signature TEXT NOT NULL, argv TEXT NOT NULL, permissions TEXT NOT NULL,
+ state TEXT NOT NULL, created REAL NOT NULL, deadline REAL NOT NULL, started REAL, finished REAL,
+ pid INTEGER, identity TEXT, exit_code INTEGER, reason TEXT, cancel INTEGER NOT NULL DEFAULT 0,
+ log TEXT NOT NULL DEFAULT '', log_offset INTEGER NOT NULL DEFAULT 0, log_updated REAL,
+ UNIQUE(session,key_hash)
+);
+CREATE INDEX IF NOT EXISTS project_job_state ON project_jobs(state);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY);
 """
 
@@ -209,6 +252,12 @@ class TaskStore:
             "task_id": t["id"],
             "bridge_session_id": t["session"],
             "codex_session_id": t["native"],
+            "project_job_ids": [
+                r[0]
+                for r in db.execute(
+                    "SELECT id FROM project_jobs WHERE task=? ORDER BY created", (t["id"],)
+                )
+            ],
             "attempt_id": t["attempt"],
             "status": t["state"],
             "created_at": t["created"],
@@ -330,6 +379,14 @@ class TaskStore:
             ]
             if sum(a["state"] != "interrupted" for a in active) >= cap:
                 return None
+            # The independently supervised command retains the original writer lock.
+            reconcile_jobs(db)
+            held = list(
+                db.execute(
+                    "SELECT t.session,t.scope FROM project_jobs j JOIN tasks t ON j.task=t.id "
+                    "WHERE j.state IN ('queued','running')"
+                )
+            )
             waiting = []
             for candidate in db.execute(
                 """SELECT q.id,q.session,q.scope,q.state FROM tasks q WHERE q.state='queued'
@@ -337,7 +394,7 @@ class TaskStore:
                    AND earlier.state='queued' AND earlier.seq<q.seq) ORDER BY q.seq"""
             ):
                 row = dict(candidate)
-                if any(conflicts(row, other) for other in [*active, *waiting]):
+                if any(conflicts(row, other) for other in [*active, *held, *waiting]):
                     waiting.append(row)
                     continue
                 aid = str(uuid4())

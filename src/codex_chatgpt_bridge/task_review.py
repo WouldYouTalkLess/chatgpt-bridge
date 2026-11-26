@@ -10,10 +10,9 @@ import tempfile
 from contextlib import suppress
 from hashlib import sha256
 from pathlib import Path
-from uuid import uuid4
 
-from . import review_exec_guard, review_mcp
-from .task_policy import network_args
+from . import review_mcp
+from .project_command import spawn_project_command
 from .task_store import TaskError, canonical
 from .task_worktree import CommandFailure, WorktreeAdd
 
@@ -56,11 +55,12 @@ class ReviewedTurn:
             ],
             "required": True,
             "enabled": True,
-            "enabled_tools": [review_mcp.BASE, review_mcp.REVIEW, *file_tool],
+            "enabled_tools": [review_mcp.BASE, review_mcp.JOB, review_mcp.REVIEW, *file_tool],
             "default_tools_approval_mode": "prompt",
             "tool_timeout_sec": 135,
             "tools": {
                 review_mcp.BASE: {"approval_mode": "approve"},
+                review_mcp.JOB: {"approval_mode": "approve"},
                 review_mcp.REVIEW: {"approval_mode": "prompt"},
                 **file_tool,
             },
@@ -185,7 +185,7 @@ class ReviewedTurn:
                         not call["used"]
                         and call["name"] == name
                         and call["args"] == signature
-                        and (name == review_mcp.BASE or call["approved"])
+                        and (name in (review_mcp.BASE, review_mcp.JOB) or call["approved"])
                     ):
                         call["used"] = True
                         return call.get("review_id")
@@ -205,7 +205,7 @@ class ReviewedTurn:
                 payload = json.loads(await reader.readline())
             name, args = payload["name"], payload["arguments"]
             if (
-                name not in (review_mcp.BASE, *review_mcp.REVIEWED)
+                name not in (review_mcp.BASE, review_mcp.JOB, *review_mcp.REVIEWED)
                 or not isinstance(args, dict)
                 or name == review_mcp.FILE
                 and not self.scope.get("global_file_review")
@@ -213,7 +213,22 @@ class ReviewedTurn:
                 raise TaskError("Unknown project operation")
             rid = await self.claim(name, args)
             matched = True
-            if name == review_mcp.FILE:
+            if name == review_mcp.JOB:
+                self._validate_argv(args.get("argv"))
+                receipt = await self.sink.start_project_job(
+                    args,
+                    {
+                        "executable": self.executable,
+                        "network_access": self.network_access,
+                        "private_network_access": self.private_network_access,
+                    },
+                )
+                details = {"operation": name, "job_id": receipt["job_id"]}
+                success, output = (
+                    receipt["status"] not in {"failed", "interrupted"},
+                    canonical(receipt),
+                )
+            elif name == review_mcp.FILE:
                 if not rid:
                     raise TaskError("Missing official file review")
                 details = {"operation": "global_file", "change": args.get("operation")}
@@ -344,50 +359,8 @@ class ReviewedTurn:
 
     async def _run(self, policy, argv):
         root = Path(self.scope["cwd"])
-        patch_dir = Path(__file__).resolve().parent / "bin"
-        policy[str(patch_dir)] = "read"
-        policy[self.executable] = "read"
-        if argv[0] == "apply_patch":
-            argv = [str(patch_dir / "apply_patch"), *argv[1:]]
-        profile = "bridge_command_" + uuid4().hex
-        conf = (
-            "permissions."
-            + profile
-            + ".filesystem={"
-            + ", ".join(json.dumps(k) + "=" + json.dumps(v) for k, v in policy.items())
-            + "}"
-        )
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-I",
-            str(Path(review_exec_guard.__file__).resolve()),
-            self.executable,
-            "sandbox",
-            "-C",
-            str(root),
-            "-P",
-            profile,
-            "-c",
-            conf,
-            *network_args(
-                profile, self.network_access, private_network_access=self.private_network_access
-            ),
-            "--",
-            *argv,
-            cwd=root,
-            env={
-                "HOME": str(Path.home()),
-                "PATH": f"{patch_dir}:/usr/bin:/bin",
-                "BRIDGE_CODEX_EXECUTABLE": self.executable,
-                "LANG": "C.UTF-8",
-                "GIT_CONFIG_NOSYSTEM": "1",
-                "GIT_CONFIG_GLOBAL": "/dev/null",
-                "GIT_TERMINAL_PROMPT": "0",
-            },
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True,
+        proc = await spawn_project_command(
+            root, policy, argv, self.executable, self.network_access, self.private_network_access
         )
         data = bytearray()
         try:

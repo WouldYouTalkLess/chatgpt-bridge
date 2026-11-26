@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from uuid import uuid4
 
+from .project_jobs import ProjectJobs
 from .reviewed_file import FileChange
 from .task_policy import authorize, project_approval_default, scope_for
 from .task_runtime import TaskRuntime
@@ -43,11 +44,13 @@ class TaskService:
                 private_network_access=cfg.task_private_network_access,
             )
 
+        self.project_jobs = ProjectJobs(self)
         self.runtime = TaskRuntime(
             self.task_store,
             self.check_execution,
             self.history.text.redact,
             worker_factory=worker_from_config,
+            start_job=self.project_jobs.start,
         )
 
     def private_state_paths(self):
@@ -303,6 +306,11 @@ class TaskService:
                     db.execute(
                         "UPDATE tasks SET state='cancelling',updated=? WHERE id=?", (now(), task_id)
                     )
+                    db.execute(
+                        "UPDATE project_jobs SET cancel=1 WHERE task=? "
+                        "AND state IN ('queued','running')",
+                        (task_id,),
+                    )
                     store.event(db, t, "cancel_requested")
                 return store.view(db, store.task(db, task_id))
             start = bookmark(cursor, task_id, operation)
@@ -386,6 +394,18 @@ class TaskService:
                     reason="Native Codex turn failed" if state == "failed" else None,
                 )
             return store.view(db, store.task(db, task_id))
+
+    async def project_job_status(self, *, job_id):
+        return await asyncio.to_thread(self.project_jobs.query, job_id, "status")
+
+    async def project_job_logs(self, *, job_id, cursor=0, limit=4000):
+        return await asyncio.to_thread(self.project_jobs.query, job_id, "logs", cursor, limit)
+
+    async def project_job_cancel(self, *, job_id):
+        return await asyncio.to_thread(self.project_jobs.query, job_id, "cancel")
+
+    async def project_job_result(self, *, job_id):
+        return await asyncio.to_thread(self.project_jobs.query, job_id, "result")
 
     async def codex_task_status(self, *, task_id):
         return await asyncio.to_thread(self._query, task_id, "status")

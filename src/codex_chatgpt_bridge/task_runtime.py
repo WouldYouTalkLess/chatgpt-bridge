@@ -31,6 +31,12 @@ class AttemptSink:
         self.profile_snapshot = dict(policy)
         return policy
 
+    async def start_project_job(self, args, runner):
+        permissions = {"policy": self.filesystem(), **runner}
+        if self.runtime.start_job is None:
+            raise TaskError("Durable project jobs are unavailable")
+        return await asyncio.to_thread(self.runtime.start_job, self.task, args, permissions)
+
     def reviewed_filesystem(self, path):
         self.filesystem()
         return self.runtime.authorize(self.task, review_path=path)
@@ -122,10 +128,11 @@ class AttemptSink:
 
 
 class TaskRuntime:
-    def __init__(self, store, authorize, redact, *, worker_factory=AppWorker):
+    def __init__(self, store, authorize, redact, *, worker_factory=AppWorker, start_job=None):
         self.store = store
         self.authorize = authorize
         self.redact = redact
+        self.start_job = start_job
         self.worker_factory = worker_factory
         self.dispatcher = None
         self.jobs = set()

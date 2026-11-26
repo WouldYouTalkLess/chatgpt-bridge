@@ -17,6 +17,7 @@ from .task_mounts import PRIVATE_MOUNT_NAMES, MountTargets
 from .task_policy import network_args
 from .task_review import ReviewedTurn
 from .task_store import TaskError
+from .task_store import process_identity as process_identity
 
 # Only these typed tool names are published. Arguments, output, and reasoning stay private.
 TOOL_KINDS = {
@@ -32,14 +33,6 @@ FRAME_LIMIT = 32 * 1024 * 1024
 
 class Uncertain(TaskError):
     pass
-
-
-def process_identity(pid):
-    try:
-        tail = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        return Path("/proc/sys/kernel/random/boot_id").read_text().strip() + ":" + tail[19]
-    except (OSError, IndexError):
-        return None
 
 
 def native_uuid(value):
@@ -284,7 +277,11 @@ class AppWorker:
             opts.update(
                 approvalsReviewer="auto_review",
                 developerInstructions=(
-                    "Use bridge_project.project_exec for ordinary project commands, including "
+                    "For a foreground command that may exceed 115 seconds, use "
+                    "bridge_project.project_job_start with a stable idempotency_key and authorized "
+                    "timeout_s. Preserve per-seat budgets and any shared absolute deadline_at. "
+                    "Return its job_id as submitted; the caller can poll project_job_result. "
+                    "Use bridge_project.project_exec for short project commands, including "
                     'reads and file patches. Use project_exec argv ["apply_patch", "<patch>"] '
                     "for ordinary edits, including nested worktrees, using paths relative to the "
                     "task cwd or absolute paths. The built-in apply_patch tool has no execution "

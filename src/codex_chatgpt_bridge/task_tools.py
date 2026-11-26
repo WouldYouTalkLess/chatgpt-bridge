@@ -99,7 +99,36 @@ class Result(Events):
     limit: int = Field(8000, ge=1, le=16000)
 
 
+class JobId(Inputs):
+    job_id: ID
+
+
+class JobLogs(JobId):
+    cursor: int = Field(0, ge=0, le=2**53 - 1)
+    limit: int = Field(4000, ge=1, le=16000)
+
+
 TOOLS = {
+    "project_job_status": (
+        JobId,
+        "Inspect experiment job",
+        "Get command status and absolute deadline.",
+    ),
+    "project_job_logs": (
+        JobLogs,
+        "Read experiment progress",
+        "Read bounded redacted output from a character cursor.",
+    ),
+    "project_job_result": (
+        JobId,
+        "Get experiment result",
+        "Get exit code and final output. Poll until ready.",
+    ),
+    "project_job_cancel": (
+        JobId,
+        "Cancel experiment job",
+        "Request termination of this background command.",
+    ),
     "codex_session_start": (
         Start,
         "Open project session",
@@ -176,6 +205,9 @@ TOOLS = {
     ),
 }
 READ_ONLY = {
+    "project_job_status",
+    "project_job_logs",
+    "project_job_result",
     "codex_task_status",
     "codex_task_events",
     "codex_task_result",
