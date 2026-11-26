@@ -112,6 +112,8 @@ class TaskService:
         approval_mode=None,
         sandbox_mode=None,
         target_paths=None,
+        model=None,
+        reasoning_effort=None,
         expected_result=None,
         execution_timeout_s=7200,
         wait_timeout_s=None,
@@ -143,6 +145,13 @@ class TaskService:
             "expected_result": expected_result,
             "execution_timeout_s": execution_timeout_s,
         }
+        if raw_prompt is None and (model is not None or reasoning_effort is not None):
+            raise TaskError("Model and reasoning effort apply to a task; supply a prompt")
+        # Keep pre-upgrade intent signatures stable when both options are omitted.
+        if model is not None:
+            intent["model"] = model
+        if reasoning_effort is not None:
+            intent["reasoning_effort"] = reasoning_effort
         if approval_mode is not None:
             intent["approval_mode"] = approval_mode
         if native and approval_mode == "auto_review":

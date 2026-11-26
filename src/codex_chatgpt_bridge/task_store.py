@@ -86,6 +86,9 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS queued_tasks ON tasks(state, seq);
 CREATE INDEX IF NOT EXISTS session_queue ON tasks(session, state, seq);
+CREATE TABLE IF NOT EXISTS task_model_settings (
+ task TEXT PRIMARY KEY REFERENCES tasks(id), model TEXT, reasoning_effort TEXT
+);
 CREATE TABLE IF NOT EXISTS intents (
  owner TEXT NOT NULL, key_hash TEXT NOT NULL, signature TEXT NOT NULL,
  session TEXT NOT NULL REFERENCES sessions(id), task TEXT REFERENCES tasks(id),
@@ -223,8 +226,10 @@ class TaskStore:
     def task(self, db, identifier, owner=DEFAULT_OWNER):
         row = db.execute(
             """SELECT t.id,t.seq,t.session,t.scope,t.state,t.created,t.updated,t.deadline,
-                      t.attempt,t.reason,t.request,t.key_hash,s.native,s.owner,s.legacy
+                      t.attempt,t.reason,t.request,t.key_hash,s.native,s.owner,s.legacy,
+                      m.model AS requested_model,m.reasoning_effort AS requested_reasoning_effort
                  FROM tasks t JOIN sessions s ON t.session=s.id
+                 LEFT JOIN task_model_settings m ON m.task=t.id
                            WHERE t.id=? AND s.owner=?""",
             (identifier, owner),
         ).fetchone()
@@ -258,6 +263,8 @@ class TaskStore:
                     "SELECT id FROM project_jobs WHERE task=? ORDER BY created", (t["id"],)
                 )
             ],
+            "requested_model": t["requested_model"],
+            "requested_reasoning_effort": t["requested_reasoning_effort"],
             "attempt_id": t["attempt"],
             "status": t["state"],
             "created_at": t["created"],
@@ -361,6 +368,12 @@ class TaskStore:
                               VALUES(?,?,?,?,'queued',?,?,?,?,?)""",
                     (tid, sid, canonical(scope), prompt, when, when, deadline, request_id, kh),
                 )
+                if "model" in raw or "reasoning_effort" in raw:
+                    db.execute(
+                        "INSERT INTO task_model_settings (task,model,reasoning_effort) "
+                        "VALUES(?,?,?)",
+                        (tid, raw.get("model"), raw.get("reasoning_effort")),
+                    )
                 db.execute("UPDATE sessions SET last_task=?,updated=? WHERE id=?", (tid, when, sid))
                 t = self.task(db, tid, owner)
                 self.event(db, t, "accepted")

@@ -612,3 +612,47 @@ async def test_terminal_turn_reports_authentication_category():
         None,
     )
     assert worker.turn_failure == "Codex turn failed: unauthorized (refresh token was revoked)"
+
+
+async def test_model_settings_follow_task_across_resume_and_retry(site):
+    project, trace, _, _, build = site
+    g = build()
+    options = {"model": "fixture-fast", "reasoning_effort": "medium"}
+    with pytest.raises(TaskError, match="supply a prompt"):
+        await g.codex_session_start(cwd=str(project), **options)
+    first = await g.codex_delegate(
+        cwd=str(project), task="first", idempotency_key="first", **options
+    )
+    with pytest.raises(TaskError, match="different parameters"):
+        await g.codex_delegate(
+            cwd=str(project),
+            task="first",
+            idempotency_key="first",
+            **(options | {"reasoning_effort": "high"}),
+        )
+    # Start a new gateway on the same ledger: queued selections survive a restart.
+    g = build()
+    async with running(g):
+        result = await state(g, first["task_id"], "succeeded")
+        assert (result["requested_model"], result["requested_reasoning_effort"]) == (
+            "fixture-fast",
+            "medium",
+        )
+        session = first["bridge_session_id"]
+        for opts in [{"model": "fixture-other"}, {"reasoning_effort": "high"}, {}]:
+            task = await g.codex_session_continue(bridge_session_id=session, prompt="next", **opts)
+            await state(g, task["task_id"], "succeeded")
+        (trace / "implicit-defaults").touch()
+        task = await g.codex_task_submit(
+            bridge_session_id=session, prompt="implicit defaults", idempotency_key="last"
+        )
+        await state(g, task["task_id"], "succeeded")
+    turns = calls(trace, "turn")
+    assert len({row["native"] for row in turns}) == 1
+    assert [(row["model"], row["effort"]) for row in turns] == [
+        ("fixture-fast", "medium"),
+        ("fixture-other", "xhigh"),
+        ("fixture-default", "high"),
+        ("fixture-default", "xhigh"),
+        ("fixture-default", "low"),
+    ]

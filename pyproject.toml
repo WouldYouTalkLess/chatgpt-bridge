@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "codex-chatgpt-bridge"
-version = "0.5.0"
+version = "0.5.1"
 description = "A local MCP bridge that lets ChatGPT web sessions inspect approved local files and delegate work to local Codex."
 readme = "README.md"
 requires-python = ">=3.11"

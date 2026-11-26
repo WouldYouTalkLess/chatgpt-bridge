@@ -29,6 +29,21 @@ class Scope(Inputs):
 
 
 class SubmitOptions(Scope):
+    model: str | None = Field(
+        None,
+        min_length=1,
+        max_length=160,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$",
+        description="Optional local Codex model ID for this turn only. Omit for the local default.",
+    )
+    reasoning_effort: str | None = Field(
+        None,
+        min_length=1,
+        max_length=40,
+        pattern=r"^[a-z][a-z0-9_-]*$",
+        description="Optional effort supported by the selected model, e.g. low, high or xhigh. "
+        "Omit for the local default for this turn.",
+    )
     idempotency_key: Key | None = Field(
         None,
         description="Reuse this key on every retry of the same intent. Use a fresh key for "

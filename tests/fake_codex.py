@@ -36,7 +36,23 @@ for line in sys.stdin:
     if m == "initialize":
         response(req)
     elif m == "config/read":
-        response(req, config={"mcp_servers": {"fixture": {}}})
+        config = {"mcp_servers": {"fixture": {}}}
+        if not (trace / "implicit-defaults").exists():
+            config.update(model="fixture-default", model_reasoning_effort="xhigh")
+        response(req, config=config)
+    elif m == "model/list":
+        response(
+            req,
+            data=[
+                {
+                    "id": "fixture-default",
+                    "model": "fixture-default",
+                    "isDefault": True,
+                    "defaultReasoningEffort": "low",
+                }
+            ],
+            nextCursor=None,
+        )
     elif m == "thread/read":
         response(req, thread={"id": p["threadId"], "cwd": cwd})
     elif m in {"thread/start", "thread/resume"}:
@@ -46,11 +62,15 @@ for line in sys.stdin:
                 time.sleep(0.015)
         profile = p["permissions"]
         native = p.get("threadId", str(uuid4()))
-        write(m, native=native, profile=profile, cwd=cwd)
+        model = p.get("model", "fixture-default")
+        effort = p["config"].get("model_reasoning_effort", "low")
+        write(m, native=native, profile=profile, cwd=cwd, model=model, effort=effort)
         response(
             req,
             cwd=cwd,
             thread={"id": native, "cwd": cwd},
+            model=model,
+            reasoningEffort=effort,
             activePermissionProfile={"id": profile},
             approvalPolicy="never",
         )
@@ -63,7 +83,7 @@ for line in sys.stdin:
         prompt = p["input"][0]["text"]
         turn = str(uuid4())
         common = {"threadId": native, "turnId": turn}
-        write("turn", native=native, prompt=prompt)
+        write("turn", native=native, prompt=prompt, model=p.get("model"), effort=p.get("effort"))
         note("turn/started", threadId=native, turn={"id": turn})
         response(req, turn={"id": turn})
         note("item/completed", **common, item={"type": "reasoning", "text": "HIDDEN_FIXTURE"})

@@ -222,3 +222,21 @@ ChatGPT 提交委托后，可以从 `codex_task_status.project_job_ids` 或 `cod
 | `project_job_cancel` | 传 `job_id` 请求停止；轮询到终态即可核实 |
 
 断开 ChatGPT、结束提交回合和单独重启 Bridge 都允许作业继续。截止、取消或授权范围变更会停止执行。主机关机或监督进程失去后，查询会标记 `interrupted`，保留最后的日志。Bridge 不会自动重跑已经登记的作业。网页端刷新 Bridge 应用的工具列表后，在启用该应用的对话中查询。
+
+## 为本次委托选择模型和推理强度
+
+在 `codex_delegate`、带提示词的 `codex_session_start`、`codex_session_continue`、`codex_task_submit` 或 `codex_task_run` 中，可以分别传入 `model` 和 `reasoning_effort`。例如，要用较低推理强度运行一次只读任务：
+
+```json
+{
+  "cwd": "/home/zhouhao/sionna_sim",
+  "task": "只回复 OK",
+  "permission_level": "read_only",
+  "model": "gpt-6.2-sol",
+  "reasoning_effort": "low"
+}
+```
+
+模型和档位须受本机 Codex 及当前账号支持。每个字段只对本次任务生效。省略的字段按任务执行时该工作目录的本机配置解析；续接时也会重新解析。仅创建空会话时，在随后提交提示词的调用中指定这两个字段。修改参数并重新提交时使用新的幂等键。
+
+`codex_task_status` 中的 `requested_model` 和 `requested_reasoning_effort` 是调用者的请求。可以通过 `codex_task_events` 中的 `model_settings` 查看 Codex 在启动推理前确认的设置，通过 `codex_task_result` 查看是否成功。

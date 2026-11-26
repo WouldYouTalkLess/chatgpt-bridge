@@ -152,6 +152,29 @@ class AppWorker:
                 elif kind == "usageLimitExceeded":
                     self.turn_failure = "Codex turn failed: usage limit exceeded"
 
+    async def turn_settings(self, task, config, sink):
+        model = task.get("requested_model") or config.get("model")
+        effort = task.get("requested_reasoning_effort") or config.get("model_reasoning_effort")
+        if task["native"] and (model is None or effort is None):
+            # A resumed thread can remember a previous override. Resolve implicit defaults
+            # from the current local provider as well as explicit values from config/read.
+            params = {"includeHidden": True}
+            while True:
+                page = await self.rpc("model/list", params, sink)
+                for item in page["data"]:
+                    if model in (item["model"], item["id"]) or (
+                        model is None and item["isDefault"]
+                    ):
+                        return model or item["model"], effort or item["defaultReasoningEffort"]
+                cursor = page.get("nextCursor")
+                if not cursor:
+                    raise TaskError(
+                        "Could not resolve the local Codex defaults for this resumed turn; "
+                        "specify model and reasoning_effort"
+                    )
+                params["cursor"] = cursor
+        return model, effort
+
     async def run(self, task, sink):
         scope = json.loads(task["scope"])
         self.profile = "bridge_" + task["attempt"].replace("-", "")
@@ -233,6 +256,7 @@ class AppWorker:
         effective = await self.rpc(
             "config/read", {"includeLayers": False, "cwd": scope["cwd"]}, sink
         )
+        model, effort = await self.turn_settings(task, effective["config"], sink)
         servers = effective["config"].get("mcp_servers") or {}
         if any(
             not name.replace("-", "_").isascii() or not name.replace("-", "_").isidentifier()
@@ -263,6 +287,10 @@ class AppWorker:
             "config": overrides,
             "selectedCapabilityRoots": [],
         }
+        if model is not None:
+            opts["model"] = model
+        if effort is not None:
+            overrides["model_reasoning_effort"] = effort
         review_turn = {}
         if self.review:
             # The reviewer has no local execution environment. Every project command
@@ -329,6 +357,17 @@ class AppWorker:
         ):
             raise TaskError("Codex did not confirm the authorized thread and permission profile")
         sink.bind(self.thread)
+        if (model is not None and reply["model"] != model) or (
+            effort is not None and reply["reasoningEffort"] != effort
+        ):
+            raise TaskError("Local Codex did not confirm the selected model and reasoning effort")
+        sink.output(
+            "model_settings",
+            {
+                "model": reply["model"],
+                "reasoning_effort": reply.get("reasoningEffort"),
+            },
+        )
         sink.before_turn()
         self.sent_turn = True
         prompt = task["prompt"]
@@ -348,6 +387,8 @@ class AppWorker:
                 "runtimeWorkspaceRoots": [scope["cwd"]],
                 "approvalPolicy": approval,
                 **review_turn,
+                **({"model": model} if model is not None else {}),
+                **({"effort": effort} if effort is not None else {}),
                 "input": [{"type": "text", "text": prompt, "text_elements": []}],
             },
             sink,
