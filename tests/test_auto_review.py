@@ -376,13 +376,19 @@ async def test_patch_uses_project_profile(site):
         mounts.close()
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-async def test_network_policy_shared_by_worker_and_project_commands(site, monkeypatch, enabled):
+@pytest.mark.parametrize(
+    ("enabled", "private"), [(False, False), (False, True), (True, False), (True, True)]
+)
+async def test_network_policy_shared_by_worker_and_project_commands(
+    site, monkeypatch, enabled, private
+):
     root, cfg, path = site
     cfg.task_network_access = enabled
+    cfg.task_private_network_access = private
     cfg.codex_executable = "/usr/bin/true"
     save_config(cfg, path)
     gateway = LocalGateway(cfg, config_path=path)
+    assert (await gateway.bridge_status())["task_private_network_access"] == (enabled and private)
     worker = gateway.runtime.worker_factory()
     scope = scope_for(None, cwd=str(root), **MODE)
     sink = SimpleNamespace(filesystem=lambda: {str(root): "read"})
@@ -409,6 +415,7 @@ async def test_network_policy_shared_by_worker_and_project_commands(site, monkey
         if enabled:
             assert "features.network_proxy=true" in argv
             assert 'domains={"*"="allow"}' in policy
-            assert "allow_local_binding=false" in policy
+            assert f"allow_local_binding={str(private).lower()}" in policy
+            assert "allow_upstream_proxy=false" in policy
         else:
             assert policy.endswith(".network.enabled=false")

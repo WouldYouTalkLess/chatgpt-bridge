@@ -22,8 +22,11 @@ SAFE_ID = re.compile(r"[a-zA-Z0-9_:.\-]{1,180}")
 
 
 class ReviewedTurn:
-    def __init__(self, scope, sink, executable, *, network_access=False):
+    def __init__(
+        self, scope, sink, executable, *, network_access=False, private_network_access=False
+    ):
         self.network_access = network_access
+        self.private_network_access = private_network_access
         self.scope = scope
         self.sink = sink
         self.executable = str(Path(executable).resolve())
@@ -366,7 +369,9 @@ class ReviewedTurn:
             profile,
             "-c",
             conf,
-            *network_args(profile, self.network_access),
+            *network_args(
+                profile, self.network_access, private_network_access=self.private_network_access
+            ),
             "--",
             *argv,
             cwd=root,

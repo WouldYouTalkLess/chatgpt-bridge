@@ -75,6 +75,7 @@ class LocalGateway(TaskService):
     async def bridge_status(self) -> JsonObject:
         """Return basic bridge status without leaking file contents."""
 
+        cfg = self.task_config()
         return {
             "status": "ok",
             "host": self._config.host,
@@ -87,7 +88,9 @@ class LocalGateway(TaskService):
             "conda_read_prefixes": [str(p) for p in self._config.conda_read_prefixes],
             "auth_required": True,
             "codex_tasks_enabled": self._config.enable_codex_tasks,
-            "task_network_access": self.task_config().task_network_access,
+            "task_network_access": cfg.task_network_access,
+            "task_private_network_access": cfg.task_network_access
+            and cfg.task_private_network_access,
             "history_projects": self.history.projects,
             "tools": self._visible_tool_names()
             + (list(HISTORY_TOOLS) if self.history.projects else []),

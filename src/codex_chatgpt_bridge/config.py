@@ -43,6 +43,7 @@ class BridgeConfig(BaseModel):
     tool_profile: ToolProfile = "full"
     codex_executable: str = "codex"
     task_network_access: bool = False
+    task_private_network_access: bool = False
     global_read: bool = False
     global_file_review: bool = False
     global_read_exclude: list[Path] = Field(default_factory=list)
@@ -146,6 +147,7 @@ def _to_toml(config: BridgeConfig) -> str:
         f"tool_profile = {_quote(config.tool_profile)}",
         f"codex_executable = {_quote(config.codex_executable)}",
         f"task_network_access = {str(config.task_network_access).lower()}",
+        f"task_private_network_access = {str(config.task_private_network_access).lower()}",
         f"global_read = {str(config.global_read).lower()}",
         f"global_file_review = {str(config.global_file_review).lower()}",
         "global_read_exclude = ["

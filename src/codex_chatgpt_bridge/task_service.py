@@ -37,7 +37,11 @@ class TaskService:
 
         def worker_from_config():
             cfg = self.task_config()
-            return AppWorker(cfg.codex_executable, network_access=cfg.task_network_access)
+            return AppWorker(
+                cfg.codex_executable,
+                network_access=cfg.task_network_access,
+                private_network_access=cfg.task_private_network_access,
+            )
 
         self.runtime = TaskRuntime(
             self.task_store,
