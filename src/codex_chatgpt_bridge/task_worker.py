@@ -305,10 +305,15 @@ class AppWorker:
             opts.update(
                 approvalsReviewer="auto_review",
                 developerInstructions=(
-                    "For authorized Git staging or a local commit, use bridge_project.reviewed_git "
-                    "separately for git add -- FILE ... and git commit -m MESSAGE. Supply the "
-                    "absolute worktree root, current branch and expected_head; for commit list "
-                    "all staged_paths. Inspect status first. Use explicit ordinary files. "
+                    "Run read-only Git inspection via project_exec. For each Git mutation or "
+                    "remote operation use bridge_project.reviewed_git with argv, worktree, "
+                    "branch, full expected_head and justification. For merge --ff-only specify "
+                    "the full target SHA and include affected_paths from git diff --name-only "
+                    "when practical. For switch NAME also supply its full target_head. "
+                    "Use reviewed_git for git worktree add under its additional local grant. "
+                    "For git add use -- and exact files. For commit -m "
+                    "include all staged_paths. Supply explicit HTTPS destinations for remote "
+                    "requests. Report the review and execution outcomes. "
                     "For a foreground command that may exceed 115 seconds, use "
                     "bridge_project.project_job_start with a stable idempotency_key and authorized "
                     "timeout_s. Preserve per-seat budgets and any shared absolute deadline_at. "

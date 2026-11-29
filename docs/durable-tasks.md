@@ -245,9 +245,13 @@ ChatGPT 提交委托后，可以从 `codex_task_status.project_job_ids` 或 `cod
 
 在主仓库的 `[[grants]]` 设置 `review_git_changes = true`，同时授予读、写、执行和 Auto-review。也可以在本机设置完整 grant 时传入 `--review-git-changes`。已绑定的 Auto-review 会话在下一回合读取该设置。主检出目录和该授权目录下双向登记的 linked worktree 均可使用。操作需要已检出的本地分支和一个已有提交。
 
-ChatGPT 可以委托：“在此工作树暂存指定文件并提交到当前分支。” 本机 Codex 先用只读 Git 命令取得工作树、分支和完整 HEAD，再分别调用 `bridge_project.reviewed_git`。每次调用都需官方审核，输入包含 `worktree`、`branch`、`expected_head`、`justification` 和一条 `argv`。
+普通 Git 查询通过 `bridge_project.project_exec` 直接执行，例如 `git status`、`git diff` 和 `git log`。直接 Git 查询使用只读文件系统并关闭网络。`bridge_project.reviewed_git` 接收一条写入或远端命令，每次调用单独送官方 Auto-review。参数包括绝对 `worktree`、当前本地 `branch`、完整 `expected_head`、`argv` 和 `justification`。事件中的 `review_id` 可以关联审核决定与实际执行结果。
 
-- `["git","add","--","src/result.py","tests/test_result.py"]` 暂存显式列出的普通文件，也支持已跟踪文件的删除。目录、通配符、符号链接和 Git 子模块不属于这个操作。
-- `["git","commit","-m","Record experiment result"]` 另外传入 `staged_paths`，列出该次提交所含的每个文件。完整暂存差异和清单一致、分支仍指向已审核的 HEAD 时，才会创建单父提交并更新分支。
+- 使用 `git add -- FILE ...` 暂存显式指定的普通文件。使用 `git commit -m MESSAGE` 时，通过 `staged_paths` 声明完整暂存集合。
+- 使用 `git merge --ff-only FULL_SHA` 快进当前分支。暂存区须为空，可保留与传入路径无关的未提交文件。路径冲突、非快进、分支状态变化和越出任务范围的改动会停止执行。
+- 其他本地命令在一次性检出目录中执行。Bridge 根据 Git 生成的提交树、索引树和工作树逐项验证普通文件变更，只发布当前任务获准的效果。例如，干净工作树支持 `cherry-pick`、`revert` 和可无冲突完成的 `rebase`。`git switch NAME` 或 `git checkout NAME` 可切换到未被其他工作树使用的已有本地分支，需额外提供完整 `target_head` 并授权整个工作树。
+- 远端命令需要任务网络授权，使用无凭据的 HTTPS 仓库 URL 和完整远端 ref，例如 `git fetch https://host/repo.git refs/heads/main`。fetch 返回可用于快进的本地提交 SHA。`ls-remote` 使用相同格式。`push` 的 ref 参数形如 `HEAD:refs/heads/topic`。远端进程使用临时仓库；push 只装入从获批 HEAD 可达的历史。
+- 其他工作树、任意共享引用、hooks、凭据库和仓库配置仍受保护。跨这些边界的操作会说明原因。创建工作树可通过 `reviewed_git` 或原有的 `reviewed_project_exec` 发起，两者共用 `.git/worktrees` 的额外授权和执行器。冲突中的临时检出会丢弃，真实工作树不会进入待解决的合并状态。依赖交互编辑、SSH 凭据、自定义检出过滤器或本地签名的工作流需在本机完成。
+- 直接 Git 调用和 Git 后台任务共用查询路由。普通项目子进程默认禁用 Git 传输协议。已获授权的通用程序仍可使用项目网络，这套 Git 工具不提供整台机器的网络流量审计。
 
-普通命令和后台作业沿用普通权限。Git 操作在独立、关闭网络的权限配置中准备对象和暂存区；发布时使用 Git 锁和分支旧提交校验。签名提交、需要本地钩子或自定义过滤器的操作、合并或变基中的索引均需使用相应的本地 Git 工作流。失败的准备步骤可能留下不可达 Git 对象。审核通过和执行结果分别记录于 `review_completed` 与 `project_command`，使用相同的 `review_id` 对照。
+Git 锁、预期 HEAD 和审核后的权限复核保护发布阶段。失败的对象导入可能留下不可达对象，后续由仓库正常回收。外层 ChatGPT 的委托入口不变，下一次 Codex 回合会载入新工具定义。

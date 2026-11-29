@@ -73,10 +73,12 @@ def definitions(global_files=False):
     tools.append(
         {
             "name": GIT,
-            "description": "Request official approval for a single git add -- FILE ... "
-            "or git commit -m MESSAGE in a worktree. Provide its absolute worktree "
-            "root, current branch and the full HEAD commit ID. For commit include "
-            "staged_paths listing every staged file. Use literal relative file names.",
+            "description": "Request official Auto-review for one Git mutation or remote action. "
+            "Use project_exec for direct read-only Git queries. Bind argv to the absolute "
+            "registered worktree, checked-out branch and full expected_head. For merge --ff-only "
+            "supply the full target commit ID. For add use literal files; commit -m requires "
+            "all staged_paths. Remote fetch/ls-remote/push require an explicit HTTPS URL and "
+            "one full ref (push HEAD:refs/heads/NAME). Each receipt authorizes only this call.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": False,
@@ -84,13 +86,23 @@ def definitions(global_files=False):
                     "worktree": {"type": "string"},
                     "branch": {"type": "string"},
                     "expected_head": {"type": "string"},
+                    "target_head": {
+                        "type": "string",
+                        "description": "Full destination commit for switch/checkout NAME",
+                    },
                     "argv": ARGV,
                     "staged_paths": ARGV,
+                    "affected_paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "maxItems": 512,
+                        "description": "Exact ordinary paths the local operation will change",
+                    },
                     "justification": {"type": "string"},
                 },
                 "required": ["worktree", "branch", "expected_head", "argv", "justification"],
             },
-            "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
+            "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True},
         }
     )
     if global_files:

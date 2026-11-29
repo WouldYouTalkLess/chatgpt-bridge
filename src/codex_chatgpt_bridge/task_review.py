@@ -12,6 +12,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from . import review_mcp
+from .git_operation import direct_git
 from .project_command import spawn_project_command
 from .task_store import TaskError, canonical
 from .task_worktree import CommandFailure, WorktreeAdd
@@ -109,6 +110,13 @@ class ReviewedTurn:
                 if item["tool"] == review_mcp.GIT:
                     try:
                         git_plan = self.sink.reviewed_git(args)
+                        if git_plan.command[:3] == ("git", "worktree", "add"):
+                            if git_plan.worktree != root:
+                                raise TaskError(
+                                    "Worktree registration requires the primary task cwd"
+                                )
+                            rules = self.sink.reviewed_filesystem(str(root / ".git/worktrees"))
+                            WorktreeAdd.parse(root, args["argv"], rules)
                     except (TaskError, ValueError, OSError) as exc:
                         reason = self.sink.redact(str(exc))[:1200]
                         self.sink.output(
@@ -168,9 +176,7 @@ class ReviewedTurn:
             data["action_sha256"] = sha256(record["args"].encode()).hexdigest()
             args = json.loads(record["args"])
             if record["name"] == review_mcp.GIT:
-                data["operation"] = (
-                    "git_add" if record["git_plan"].message is None else "git_commit"
-                )
+                data["operation"] = record["git_plan"].operation
             if record["name"] == review_mcp.FILE:
                 data["operation"] = "global_file"
                 data["change"] = args.get("operation")
@@ -263,7 +269,7 @@ class ReviewedTurn:
                     raise TaskError("Missing official Git review")
                 call = next(c for c in self.calls.values() if c.get("review_id") == rid)
                 operation = call["git_plan"]
-                details = {"operation": "git_add" if operation.message is None else "git_commit"}
+                details = {"operation": operation.operation}
 
                 def refresh(*, locked=False):
                     return self.sink.reviewed_git(args, locked=locked)
@@ -271,9 +277,21 @@ class ReviewedTurn:
                 if refresh() != operation:
                     raise CommandFailure("preflight", "Git state changed during Auto-review")
                 async with asyncio.timeout(115):
-                    output = await operation.execute(
-                        self.sink.filesystem(), self.executable, self.sink.redact, refresh
-                    )
+                    if operation.command[:3] == ("git", "worktree", "add"):
+                        success, output = await self.execute(
+                            review_mcp.REVIEW,
+                            {
+                                "argv": args["argv"],
+                                "justification": args["justification"],
+                                "write_path": str(operation.worktree / ".git/worktrees"),
+                            },
+                        )
+                        if not success:
+                            raise CommandFailure("execution", output)
+                    else:
+                        output = await operation.execute(
+                            self.sink.filesystem(), self.executable, self.sink.redact, refresh
+                        )
                 success = True
             elif name == review_mcp.FILE:
                 if not rid:
@@ -289,6 +307,8 @@ class ReviewedTurn:
                 success, output = True, "Applied reviewed file change"
             else:
                 success, output = await self.execute(name, args)
+                if name == review_mcp.BASE and Path(args["argv"][0]).name == "git":
+                    details = {"operation": "git_read"}
             if name in review_mcp.REVIEWED and not success:
                 failure = "Reviewed command returned a failure"
                 details = {"failure_stage": "execution"}
@@ -388,6 +408,11 @@ class ReviewedTurn:
             if set(args) != {"argv"}:
                 raise TaskError("Unexpected project command arguments")
             policy = self.sink.filesystem()
+            direct = direct_git(argv, policy)
+            if direct:
+                command, readonly = direct
+                code, output = await self._run(readonly, command, network=False)
+                return code == 0, output
         code, output = await self._run(policy, argv)
         return code == 0, output
 
@@ -404,10 +429,15 @@ class ReviewedTurn:
             )
         return output
 
-    async def _run(self, policy, argv):
+    async def _run(self, policy, argv, *, network=True):
         root = Path(self.scope["cwd"])
         proc = await spawn_project_command(
-            root, policy, argv, self.executable, self.network_access, self.private_network_access
+            root,
+            policy,
+            argv,
+            self.executable,
+            network and self.network_access,
+            network and self.private_network_access,
         )
         data = bytearray()
         try:

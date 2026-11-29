@@ -1,4 +1,4 @@
-"""Reviewed staging and commits for one authorized, named, checked-out branch."""
+"""Authorization and publication of reviewed changes to a registered Git worktree."""
 
 import asyncio
 import hashlib
@@ -48,6 +48,18 @@ BUSY = (
 )
 
 
+def validate_branch(branch):
+    if (
+        not isinstance(branch, str)
+        or not re.fullmatch(r"[\w/-][\w./-]{0,199}", branch, re.ASCII)
+        or branch.startswith(("-", "/"))
+        or branch.endswith(".")
+        or ".." in branch
+        or any(not p or p.startswith(".") or p.endswith(".lock") for p in branch.split("/"))
+    ):
+        invalid("Specify a literal local branch name")
+
+
 def one_line(path):
     if not path.is_file() or path.is_symlink() or path.stat().st_size > 8192:
         invalid(f"Invalid Git metadata file: {path.name}")
@@ -90,6 +102,18 @@ class GitChange:
     message: str | None
     index_hash: str
     file_stats: tuple
+    command: tuple = ()
+    network: bool = False
+    private_network: bool = False
+    scope_policy: tuple = ()
+    target_head: str | None = None
+    affected: tuple | None = None
+
+    @property
+    def operation(self):
+        return "git_" + (
+            self.command[1] if self.command else "add" if self.message is None else "commit"
+        )
 
     @classmethod
     def authorize(cls, cfg, scope, policy, args, *, locked=False):
@@ -103,7 +127,16 @@ class GitChange:
         if (
             not isinstance(args, dict)
             or set(args)
-            - {"worktree", "branch", "expected_head", "argv", "staged_paths", "justification"}
+            - {
+                "worktree",
+                "branch",
+                "expected_head",
+                "argv",
+                "staged_paths",
+                "justification",
+                "target_head",
+                "affected_paths",
+            }
             or not isinstance(args.get("justification"), str)
             or not args["justification"].strip()
         ):
@@ -115,6 +148,9 @@ class GitChange:
             or any(not isinstance(s, str) or "\0" in s for s in argv)
         ):
             invalid("Invalid Git argument list")
+        if argv[0] != "git" or not re.fullmatch(r"[a-z][a-z0-9-]{0,50}", argv[1]):
+            invalid("Specify one Git subcommand directly, without global overrides")
+        command = ()
         if argv[:2] == ["git", "add"] and "staged_paths" not in args:
             raw = argv[3:] if argv[2:3] == ["--"] else argv[2:]
             if argv[2:3] != ["--"] and any(p.startswith("-") for p in raw):
@@ -128,10 +164,15 @@ class GitChange:
         ):
             message, raw = argv[3], args.get("staged_paths")
         else:
-            invalid("Use git add -- FILE ... or git commit -m MESSAGE with staged_paths")
+            if "staged_paths" in args or argv[1] in {"add", "commit"}:
+                invalid("Use literal add paths or commit -m MESSAGE with exact staged_paths")
+            from .git_operation import validate_command
+
+            validate_command(argv, cfg.task_network_access)
+            command, raw, message = tuple(argv), [], None
         if (
             not isinstance(raw, list)
-            or not 1 <= len(raw) <= 128
+            or not (0 if command else 1) <= len(raw) <= 128
             or not all(isinstance(s, str) and s for s in raw)
             or len(set(raw)) != len(raw)
         ):
@@ -151,6 +192,14 @@ class GitChange:
             or not (grant.read and grant.write and grant.execute)
         ):
             invalid("Worktree is outside the authorized Git change grant or task cwd")
+        if command:
+            from .git_operation import REMOTE
+
+            targets = [Path(t) for t in scope["target_paths"]] or [cwd]
+            if not any(wt.is_relative_to(t) or t.is_relative_to(wt) for t in targets):
+                invalid("Worktree is outside task targets")
+            if command[1] in REMOTE and not any(wt.is_relative_to(t) for t in targets):
+                invalid("Remote Git requires the task target to cover the worktree")
         base = grant.resolved_path
         common = base / ".git"
         if not common.is_dir() or common.resolve() != common:
@@ -184,15 +233,19 @@ class GitChange:
         ):
             invalid("Git metadata overlaps a private exclusion")
         branch = args.get("branch")
-        if (
-            not isinstance(branch, str)
-            or not re.fullmatch(r"[\w/-][\w./-]{0,199}", branch, re.ASCII)
-            or branch.startswith(("-", "/"))
-            or branch.endswith(".")
-            or ".." in branch
-            or any(not p or p.startswith(".") or p.endswith(".lock") for p in branch.split("/"))
-        ):
-            invalid("Specify a literal local branch name")
+        validate_branch(branch)
+        target_head = args.get("target_head")
+        if target_head is not None:
+            if not (
+                len(command) == 3
+                and command[1] in {"switch", "checkout"}
+                and isinstance(target_head, str)
+                and OID.fullmatch(target_head)
+            ):
+                invalid("target_head pins a literal switch/checkout destination branch")
+            validate_branch(command[2])
+            if not any(wt.is_relative_to(t) for t in targets):
+                invalid("Switching branches requires a task target covering this worktree")
         if one_line(admin / "HEAD") != "ref: refs/heads/" + branch:
             invalid("Requested branch is not the current checked-out local branch")
         head = args.get("expected_head")
@@ -215,6 +268,23 @@ class GitChange:
             if not (locked and name.endswith(".lock"))
         ):
             invalid("Cannot stage or commit during another Git operation")
+        affected = args.get("affected_paths")
+        if affected is not None:
+            if (
+                not command
+                or not isinstance(affected, list)
+                or len(affected) > 512
+                or not all(isinstance(path, str) and path for path in affected)
+                or len(affected) != len(set(affected))
+            ):
+                invalid("affected_paths must list distinct worktree-relative paths")
+            for name in affected:
+                path = wt / name
+                if Path(name).is_absolute() or Path(name).as_posix() != name:
+                    invalid("Expected worktree-relative affected_paths")
+                from .git_operation import asset
+
+                asset(path, wt, policy)
         stats = []
         for name in raw:
             path = wt / name
@@ -248,42 +318,25 @@ class GitChange:
             message,
             hashlib.sha256(data).hexdigest(),
             tuple(stats) if message is None else (),
+            command,
+            cfg.task_network_access,
+            cfg.task_private_network_access,
+            tuple(sorted(policy.items())) if command else (),
+            target_head,
+            tuple(sorted(affected)) if affected is not None else None,
         )
 
     async def execute(self, policy, executable, redact, refresh):
+        if self.command:
+            from .git_operation import execute_git
+
+            return await execute_git(self, policy, executable, redact, refresh)
         readonly = {p: "read" if v == "write" else v for p, v in policy.items()}
         readonly[str(self.common)] = "read"
         branch_ref = "refs/heads/" + self.branch
         real = [*GIT, "--git-dir=" + str(self.admin), "--work-tree=" + str(self.worktree)]
 
-        async def run(argv, phase, rules=readonly, *, allowed=(0,)):
-            proc = await spawn_project_command(
-                self.worktree, rules, argv, executable, False, False, merge_stderr=False
-            )
-
-            async def capture(stream):
-                data = bytearray()
-                while block := await stream.read(65536):
-                    data.extend(block)
-                    if len(data) > 1024 * 1024:
-                        raise CommandFailure("execution", f"Git {phase} output exceeds 1 MiB")
-                return bytes(data)
-
-            readers = [asyncio.create_task(capture(s)) for s in (proc.stdout, proc.stderr)]
-            try:
-                stdout, stderr = await asyncio.gather(*readers)
-                code = await proc.wait()
-            finally:
-                with suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                await asyncio.gather(*readers, return_exceptions=True)
-                await proc.wait()
-            if code not in allowed:
-                reason = redact(stderr.decode(errors="replace").strip())[:800]
-                raise CommandFailure(
-                    "execution", f"Git {phase} exited {code}: {reason}", exit_code=code
-                )
-            return stdout
+        run = self.runner(readonly, executable, redact)
 
         def recheck():
             if refresh(locked=True) != self:
@@ -490,38 +543,82 @@ class GitChange:
             if not OID.fullmatch(commit):
                 invalid("Invalid commit object")
             recheck()
-            ref = self.common / branch_ref
-            log = self.common / "logs" / branch_ref
-            # Git's ref transaction also needs HEAD.lock even when advancing a named
-            # branch. Keep the real HEAD pinned; let Git lock a private copy of HEAD
-            # and use the common repository for the atomic old-OID -> new-OID update.
-            transaction = temp / "ref-transaction"
-            transaction.mkdir()
-            (transaction / "HEAD").write_text("ref: " + branch_ref + "\n")
-            (transaction / "commondir").write_text(str(self.common) + "\n")
-            (transaction / "logs").symlink_to(self.admin / "logs", target_is_directory=True)
-            updates = {**readonly, str(transaction): "write", str(ref.parent): "write"}
-            if log.parent.is_dir():
-                updates[str(log.parent)] = "write"
-            headlogs = self.admin / "logs"
-            if headlogs.is_dir():
-                updates[str(headlogs)] = "write"
-                if self.admin == self.common and (headlogs / "refs").is_dir():
-                    updates[str(headlogs / "refs")] = "read"
-            await run(
-                [
-                    *GIT,
-                    "--git-dir=" + str(transaction),
-                    "--work-tree=" + str(self.worktree),
-                    "update-ref",
-                    "--no-deref",
-                    "-m",
-                    "commit: " + self.message.splitlines()[0],
-                    branch_ref,
-                    commit,
-                    self.head,
-                ],
-                "advance current branch",
-                updates,
+            await self.update_branch(
+                run, temp, readonly, commit, "commit: " + self.message.splitlines()[0]
             )
             return "Committed " + commit + " on " + self.branch
+
+    async def update_branch(self, run, temp, readonly, commit, reason):
+        branch_ref = "refs/heads/" + self.branch
+        ref = self.common / branch_ref
+        log = self.common / "logs" / branch_ref
+        # Git's ref transaction also needs HEAD.lock even when advancing a named
+        # branch. Keep the real HEAD pinned; let Git lock a private copy of HEAD
+        # and use the common repository for the atomic old-OID -> new-OID update.
+        transaction = temp / "ref-transaction"
+        transaction.mkdir()
+        (transaction / "HEAD").write_text("ref: " + branch_ref + "\n")
+        (transaction / "commondir").write_text(str(self.common) + "\n")
+        (transaction / "logs").symlink_to(self.admin / "logs", target_is_directory=True)
+        updates = {**readonly, str(transaction): "write", str(ref.parent): "write"}
+        if log.parent.is_dir():
+            updates[str(log.parent)] = "write"
+        headlogs = self.admin / "logs"
+        if headlogs.is_dir():
+            updates[str(headlogs)] = "write"
+            if self.admin == self.common and (headlogs / "refs").is_dir():
+                updates[str(headlogs / "refs")] = "read"
+        await run(
+            [
+                *GIT,
+                "--git-dir=" + str(transaction),
+                "--work-tree=" + str(self.worktree),
+                "update-ref",
+                "--no-deref",
+                "-m",
+                reason,
+                branch_ref,
+                commit,
+                self.head,
+            ],
+            "advance current branch",
+            updates,
+        )
+
+    def runner(self, readonly, executable, redact):
+        async def run(argv, phase, rules=readonly, *, allowed=(0,), network=False, cwd=None):
+            proc = await spawn_project_command(
+                cwd or self.worktree,
+                rules,
+                argv,
+                executable,
+                network,
+                network and self.private_network,
+                merge_stderr=False,
+            )
+
+            async def capture(stream):
+                data = bytearray()
+                while block := await stream.read(65536):
+                    data.extend(block)
+                    if len(data) > 1024 * 1024:
+                        raise CommandFailure("execution", f"Git {phase} output exceeds 1 MiB")
+                return bytes(data)
+
+            readers = [asyncio.create_task(capture(s)) for s in (proc.stdout, proc.stderr)]
+            try:
+                stdout, stderr = await asyncio.gather(*readers)
+                code = await proc.wait()
+            finally:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                await asyncio.gather(*readers, return_exceptions=True)
+                await proc.wait()
+            if code not in allowed:
+                reason = redact(stderr.decode(errors="replace").strip())[:800]
+                raise CommandFailure(
+                    "execution", f"Git {phase} exited {code}: {reason}", exit_code=code
+                )
+            return stdout
+
+        return run

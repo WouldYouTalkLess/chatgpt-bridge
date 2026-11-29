@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from .git_operation import direct_git
 from .task_store import TaskError, canonical, conflicts, digest, reconcile_jobs
 
 ACTIVE = ("queued", "running")
@@ -113,6 +114,7 @@ class ProjectJobs:
             or len(canonical(argv).encode()) > 48000
         ):
             raise TaskError("Invalid background command arguments")
+        direct_git(argv, {})  # Reject reviewed mutations before registering an ordinary job.
         if not isinstance(key, str) or not key.strip() or len(key) > 160:
             raise TaskError("Provide a stable idempotency key of 1 to 160 characters")
         if type(timeout) is not int or not 1 <= timeout <= 86400:
