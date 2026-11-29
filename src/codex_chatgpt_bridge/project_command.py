@@ -11,7 +11,7 @@ from .task_policy import network_args
 
 
 async def spawn_project_command(
-    root, policy, argv, executable, network_access, private_network_access
+    root, policy, argv, executable, network_access, private_network_access, *, merge_stderr=True
 ):
     policy = dict(policy)
     patch_dir = Path(__file__).resolve().parent / "bin"
@@ -54,6 +54,6 @@ async def spawn_project_command(
         },
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
+        stderr=asyncio.subprocess.STDOUT if merge_stderr else asyncio.subprocess.PIPE,
         start_new_session=True,
     )

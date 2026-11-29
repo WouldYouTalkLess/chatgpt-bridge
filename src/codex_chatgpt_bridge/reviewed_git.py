@@ -1,5 +1,6 @@
 """Reviewed staging and commits for one authorized, named, checked-out branch."""
 
+import asyncio
 import hashlib
 import os
 import re
@@ -256,24 +257,33 @@ class GitChange:
         real = [*GIT, "--git-dir=" + str(self.admin), "--work-tree=" + str(self.worktree)]
 
         async def run(argv, phase, rules=readonly, *, allowed=(0,)):
-            proc = await spawn_project_command(self.worktree, rules, argv, executable, False, False)
-            data = bytearray()
-            try:
-                while block := await proc.stdout.read(65536):
+            proc = await spawn_project_command(
+                self.worktree, rules, argv, executable, False, False, merge_stderr=False
+            )
+
+            async def capture(stream):
+                data = bytearray()
+                while block := await stream.read(65536):
                     data.extend(block)
                     if len(data) > 1024 * 1024:
                         raise CommandFailure("execution", f"Git {phase} output exceeds 1 MiB")
+                return bytes(data)
+
+            readers = [asyncio.create_task(capture(s)) for s in (proc.stdout, proc.stderr)]
+            try:
+                stdout, stderr = await asyncio.gather(*readers)
                 code = await proc.wait()
             finally:
                 with suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
+                await asyncio.gather(*readers, return_exceptions=True)
                 await proc.wait()
             if code not in allowed:
-                reason = redact(data.decode(errors="replace").strip())[:800]
+                reason = redact(stderr.decode(errors="replace").strip())[:800]
                 raise CommandFailure(
                     "execution", f"Git {phase} exited {code}: {reason}", exit_code=code
                 )
-            return bytes(data)
+            return stdout
 
         def recheck():
             if refresh(locked=True) != self:

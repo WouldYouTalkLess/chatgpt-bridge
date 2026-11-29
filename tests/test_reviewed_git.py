@@ -70,6 +70,11 @@ async def test_stage_commit_and_unrelated_staging(site):
     _, _, args = site
     wt = Path(args["worktree"])
     (wt / ".agents").mkdir(exist_ok=True)
+    # Git reports unreadable ignore files on stderr while returning an empty list
+    # of ignored names on stdout. The protected directory must remain unreadable.
+    private = wt / ".agents" / "local-ignore"
+    private.write_text("other-ignored-file\n")
+    git(wt, "config", "core.excludesFile", str(private))
     plan, policy, refresh = make(site, args)
     assert policy[str(wt / ".git")] == "read"
     await plan.execute(policy, CODEX, lambda s: s, refresh)
