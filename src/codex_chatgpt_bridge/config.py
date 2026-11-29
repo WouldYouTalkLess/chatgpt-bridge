@@ -22,6 +22,7 @@ class BridgeGrant(BaseModel):
     read: bool = True
     write: bool = False
     execute: bool = False
+    review_git_changes: bool = False
     review_write_paths: list[str] = Field(default_factory=list)
     default_approval_mode: ApprovalMode = "never"
 
@@ -113,6 +114,7 @@ def add_grant(
     write: bool,
     execute: bool,
     review_write_paths: list[str] | None = None,
+    review_git_changes: bool = False,
     default_approval_mode: ApprovalMode = "never",
 ) -> BridgeConfig:
     """Return a config with a grant added or replaced by resolved path."""
@@ -124,6 +126,7 @@ def add_grant(
         write=write,
         execute=execute,
         review_write_paths=review_write_paths or [],
+        review_git_changes=review_git_changes,
         default_approval_mode=default_approval_mode,
     )
     grant_path = grant.resolved_path
@@ -175,6 +178,8 @@ def _to_toml(config: BridgeConfig) -> str:
         lines.append(f"execute = {str(grant.execute).lower()}")
         if grant.default_approval_mode != "never":
             lines.append(f"default_approval_mode = {_quote(grant.default_approval_mode)}")
+        if grant.review_git_changes:
+            lines.append("review_git_changes = true")
         if grant.review_write_paths:
             lines.append(
                 "review_write_paths = ["

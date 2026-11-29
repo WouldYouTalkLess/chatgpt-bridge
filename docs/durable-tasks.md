@@ -240,3 +240,14 @@ ChatGPT 提交委托后，可以从 `codex_task_status.project_job_ids` 或 `cod
 模型和档位须受本机 Codex 及当前账号支持。每个字段只对本次任务生效。省略的字段按任务执行时该工作目录的本机配置解析；续接时也会重新解析。仅创建空会话时，在随后提交提示词的调用中指定这两个字段。修改参数并重新提交时使用新的幂等键。
 
 `codex_task_status` 中的 `requested_model` 和 `requested_reasoning_effort` 是调用者的请求。可以通过 `codex_task_events` 中的 `model_settings` 查看 Codex 在启动推理前确认的设置，通过 `codex_task_result` 查看是否成功。
+
+## 在获授权的工作树暂存和提交
+
+在主仓库的 `[[grants]]` 设置 `review_git_changes = true`，同时授予读、写、执行和 Auto-review。也可以在本机设置完整 grant 时传入 `--review-git-changes`。已绑定的 Auto-review 会话在下一回合读取该设置。主检出目录和该授权目录下双向登记的 linked worktree 均可使用。操作需要已检出的本地分支和一个已有提交。
+
+ChatGPT 可以委托：“在此工作树暂存指定文件并提交到当前分支。” 本机 Codex 先用只读 Git 命令取得工作树、分支和完整 HEAD，再分别调用 `bridge_project.reviewed_git`。每次调用都需官方审核，输入包含 `worktree`、`branch`、`expected_head`、`justification` 和一条 `argv`。
+
+- `["git","add","--","src/result.py","tests/test_result.py"]` 暂存显式列出的普通文件，也支持已跟踪文件的删除。目录、通配符、符号链接和 Git 子模块不属于这个操作。
+- `["git","commit","-m","Record experiment result"]` 另外传入 `staged_paths`，列出该次提交所含的每个文件。完整暂存差异和清单一致、分支仍指向已审核的 HEAD 时，才会创建单父提交并更新分支。
+
+普通命令和后台作业沿用普通权限。Git 操作在独立、关闭网络的权限配置中准备对象和暂存区；发布时使用 Git 锁和分支旧提交校验。签名提交、需要本地钩子或自定义过滤器的操作、合并或变基中的索引均需使用相应的本地 Git 工作流。失败的准备步骤可能留下不可达 Git 对象。审核通过和执行结果分别记录于 `review_completed` 与 `project_command`，使用相同的 `review_id` 对照。

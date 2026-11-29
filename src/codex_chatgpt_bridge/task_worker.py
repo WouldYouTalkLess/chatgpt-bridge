@@ -305,6 +305,10 @@ class AppWorker:
             opts.update(
                 approvalsReviewer="auto_review",
                 developerInstructions=(
+                    "For authorized Git staging or a local commit, use bridge_project.reviewed_git "
+                    "separately for git add -- FILE ... and git commit -m MESSAGE. Supply the "
+                    "absolute worktree root, current branch and expected_head; for commit list "
+                    "all staged_paths. Inspect status first. Use explicit ordinary files. "
                     "For a foreground command that may exceed 115 seconds, use "
                     "bridge_project.project_job_start with a stable idempotency_key and authorized "
                     "timeout_s. Preserve per-seat budgets and any shared absolute deadline_at. "

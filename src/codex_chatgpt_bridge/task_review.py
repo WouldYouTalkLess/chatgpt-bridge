@@ -55,13 +55,20 @@ class ReviewedTurn:
             ],
             "required": True,
             "enabled": True,
-            "enabled_tools": [review_mcp.BASE, review_mcp.JOB, review_mcp.REVIEW, *file_tool],
+            "enabled_tools": [
+                review_mcp.BASE,
+                review_mcp.JOB,
+                review_mcp.REVIEW,
+                review_mcp.GIT,
+                *file_tool,
+            ],
             "default_tools_approval_mode": "prompt",
             "tool_timeout_sec": 135,
             "tools": {
                 review_mcp.BASE: {"approval_mode": "approve"},
                 review_mcp.JOB: {"approval_mode": "approve"},
                 review_mcp.REVIEW: {"approval_mode": "prompt"},
+                review_mcp.GIT: {"approval_mode": "prompt"},
                 **file_tool,
             },
         }
@@ -98,7 +105,26 @@ class ReviewedTurn:
                             },
                         )
                         raise CommandFailure("preflight", reason) from exc
+                git_plan = None
+                if item["tool"] == review_mcp.GIT:
+                    try:
+                        git_plan = self.sink.reviewed_git(args)
+                    except (TaskError, ValueError, OSError) as exc:
+                        reason = self.sink.redact(str(exc))[:1200]
+                        self.sink.output(
+                            "project_command",
+                            {
+                                "reviewed": False,
+                                "review_id": None,
+                                "operation": "git_change",
+                                "succeeded": False,
+                                "failure_stage": "preflight",
+                                "error": reason,
+                            },
+                        )
+                        raise CommandFailure("preflight", reason) from exc
                 self.calls[key] = {
+                    "git_plan": git_plan,
                     "name": item["tool"],
                     "args": canonical(item["arguments"]),
                     "used": False,
@@ -141,6 +167,10 @@ class ReviewedTurn:
         if matches:
             data["action_sha256"] = sha256(record["args"].encode()).hexdigest()
             args = json.loads(record["args"])
+            if record["name"] == review_mcp.GIT:
+                data["operation"] = (
+                    "git_add" if record["git_plan"].message is None else "git_commit"
+                )
             if record["name"] == review_mcp.FILE:
                 data["operation"] = "global_file"
                 data["change"] = args.get("operation")
@@ -228,6 +258,23 @@ class ReviewedTurn:
                     receipt["status"] not in {"failed", "interrupted"},
                     canonical(receipt),
                 )
+            elif name == review_mcp.GIT:
+                if not rid:
+                    raise TaskError("Missing official Git review")
+                call = next(c for c in self.calls.values() if c.get("review_id") == rid)
+                operation = call["git_plan"]
+                details = {"operation": "git_add" if operation.message is None else "git_commit"}
+
+                def refresh(*, locked=False):
+                    return self.sink.reviewed_git(args, locked=locked)
+
+                if refresh() != operation:
+                    raise CommandFailure("preflight", "Git state changed during Auto-review")
+                async with asyncio.timeout(115):
+                    output = await operation.execute(
+                        self.sink.filesystem(), self.executable, self.sink.redact, refresh
+                    )
+                success = True
             elif name == review_mcp.FILE:
                 if not rid:
                     raise TaskError("Missing official file review")

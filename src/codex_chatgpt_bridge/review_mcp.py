@@ -9,7 +9,8 @@ BASE = "project_exec"
 JOB = "project_job_start"
 REVIEW = "reviewed_project_exec"
 FILE = "reviewed_file_change"
-REVIEWED = (REVIEW, FILE)
+GIT = "reviewed_git"
+REVIEWED = (REVIEW, FILE, GIT)
 ARGV = {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 128}
 
 
@@ -67,6 +68,29 @@ def definitions(global_files=False):
                 "required": ["argv", "idempotency_key", "timeout_s"],
             },
             "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True},
+        }
+    )
+    tools.append(
+        {
+            "name": GIT,
+            "description": "Request official approval for a single git add -- FILE ... "
+            "or git commit -m MESSAGE in a worktree. Provide its absolute worktree "
+            "root, current branch and the full HEAD commit ID. For commit include "
+            "staged_paths listing every staged file. Use literal relative file names.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "worktree": {"type": "string"},
+                    "branch": {"type": "string"},
+                    "expected_head": {"type": "string"},
+                    "argv": ARGV,
+                    "staged_paths": ARGV,
+                    "justification": {"type": "string"},
+                },
+                "required": ["worktree", "branch", "expected_head", "argv", "justification"],
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
         }
     )
     if global_files:

@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from .project_jobs import ProjectJobs
 from .reviewed_file import FileChange
+from .reviewed_git import GitChange
 from .task_policy import authorize, project_approval_default, scope_for
 from .task_runtime import TaskRuntime
 from .task_store import DEFAULT_OWNER, TERMINAL, TaskError, TaskStore, audit, now
@@ -88,11 +89,15 @@ class TaskService:
         if cwd not in {str(p.resolve()) for p in self.task_config().history_projects}:
             raise TaskError("Project history access is not authorized")
 
-    def check_execution(self, task, *, review_path=None, file_change=None):
+    def check_execution(
+        self, task, *, review_path=None, file_change=None, git_change=None, locked=False
+    ):
         scope = json.loads(task["scope"])
         if task["legacy"] == 2:
             self.check_history_grant(scope["cwd"])
         policy = self.check_scope(scope, review_path=review_path)
+        if git_change is not None:
+            return GitChange.authorize(self.task_config(), scope, policy, git_change, locked=locked)
         if file_change is not None:
             cfg = self.task_config()
             change = FileChange.parse(file_change)

@@ -124,7 +124,12 @@ def project_approval_default(cfg, scope):
     grant = review_project(cfg, root)
     if not grant or grant.default_approval_mode != "auto_review":
         return "never"
-    if cfg.global_file_review and grant.read and grant.write and grant.execute:
+    if (
+        (cfg.global_file_review or grant.review_git_changes)
+        and grant.read
+        and grant.write
+        and grant.execute
+    ):
         return "auto_review"
     if grant.resolved_path != root:
         return "never"
@@ -227,7 +232,12 @@ def authorize(cfg, scope, *, inspect=False, review_path=None):
         if (
             cfg.trust_mode != "restricted"
             or not grant
-            or not (grant.read and grant.write and grant.execute and (local_paths or external))
+            or not (
+                grant.read
+                and grant.write
+                and grant.execute
+                and (local_paths or external or grant.review_git_changes)
+            )
         ):
             raise TaskError("Project grant does not authorize Auto-review")
         allowed = []
@@ -282,6 +292,6 @@ def authorize(cfg, scope, *, inspect=False, review_path=None):
                     "Requested write path is outside the local review grant or task targets"
                 )
             filesystem[review_path] = "write"
-        if not allowed and not external:
+        if not allowed and not external and not grant.review_git_changes:
             raise TaskError("No reviewed-write directory is inside the task target paths")
     return filesystem

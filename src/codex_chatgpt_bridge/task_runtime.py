@@ -41,6 +41,14 @@ class AttemptSink:
         self.filesystem()
         return self.runtime.authorize(self.task, review_path=path)
 
+    def reviewed_git(self, args, *, locked=False):
+        self.filesystem()
+        with self.store.transaction(False) as db:
+            t = self.store.task(db, self.task["id"])
+            if t["state"] != "running" or t["attempt"] != self.task["attempt"]:
+                raise StopRequested("Reviewed Git action requires its owning running task")
+        return self.runtime.authorize(self.task, git_change=args, locked=locked)
+
     def reviewed_file(self, args):
         self.filesystem()
         with self.store.transaction() as db:
