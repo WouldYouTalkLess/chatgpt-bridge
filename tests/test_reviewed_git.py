@@ -65,6 +65,28 @@ def make(site, args):
     return refresh(), policy, refresh
 
 
+@pytest.mark.parametrize("verb", ["add", "commit"])
+def test_affected_paths_accepts_matching_scoped_add_or_commit(site, verb):
+    _, _, args = site
+    request = args | {"affected_paths": ["note.txt"]}
+    if verb == "commit":
+        request |= {
+            "argv": ["git", "commit", "-m", "reviewed fixture"],
+            "staged_paths": ["note.txt"],
+        }
+
+    plan, _, _ = make(site, request)
+
+    assert plan.operation == f"git_{verb}"
+    assert plan.paths == ("note.txt",)
+
+    for wrong in ([], ["other.txt"], ["note.txt", "other.txt"]):
+        with pytest.raises(TaskError, match="affected_paths must match"):
+            make(site, request | {"affected_paths": wrong})
+    with pytest.raises(TaskError, match="distinct worktree-relative paths"):
+        make(site, request | {"affected_paths": ["note.txt", "note.txt"]})
+
+
 @pytest.mark.skipif(not CODEX, reason="native sandbox required")
 async def test_stage_commit_and_unrelated_staging(site):
     _, _, args = site
@@ -75,6 +97,7 @@ async def test_stage_commit_and_unrelated_staging(site):
     private = wt / ".agents" / "local-ignore"
     private.write_text("other-ignored-file\n")
     git(wt, "config", "core.excludesFile", str(private))
+    args = args | {"affected_paths": ["note.txt"]}
     plan, policy, refresh = make(site, args)
     assert policy[str(wt / ".git")] == "read"
     await plan.execute(policy, CODEX, lambda s: s, refresh)

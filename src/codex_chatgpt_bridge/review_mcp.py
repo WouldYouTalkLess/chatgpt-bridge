@@ -96,7 +96,11 @@ def definitions(global_files=False):
                         "type": "array",
                         "items": {"type": "string"},
                         "maxItems": 512,
-                        "description": "Exact ordinary paths the local operation will change",
+                        "description": (
+                            "Explicit worktree-relative paths. For git add, match the literal "
+                            "argv paths. For git commit, match staged_paths. For other local "
+                            "operations, list the exact affected paths."
+                        ),
                     },
                     "justification": {"type": "string"},
                 },

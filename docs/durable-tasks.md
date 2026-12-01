@@ -247,7 +247,7 @@ ChatGPT 提交委托后，可以从 `codex_task_status.project_job_ids` 或 `cod
 
 普通 Git 查询通过 `bridge_project.project_exec` 直接执行，例如 `git status`、`git diff` 和 `git log`。直接 Git 查询使用只读文件系统并关闭网络。`bridge_project.reviewed_git` 接收一条写入或远端命令，每次调用单独送官方 Auto-review。参数包括绝对 `worktree`、当前本地 `branch`、完整 `expected_head`、`argv` 和 `justification`。事件中的 `review_id` 可以关联审核决定与实际执行结果。
 
-- 使用 `git add -- FILE ...` 暂存显式指定的普通文件。使用 `git commit -m MESSAGE` 时，通过 `staged_paths` 声明完整暂存集合。
+- 使用 `git add -- FILE ...` 暂存显式指定的普通文件。使用 `git commit -m MESSAGE` 时，通过 `staged_paths` 声明完整暂存集合。 两种命令都可附带 `affected_paths`，其路径集合须分别与 `git add` 的显式文件或 `staged_paths` 完全一致。
 - 使用 `git merge --ff-only FULL_SHA` 快进当前分支。暂存区须为空，可保留与传入路径无关的未提交文件。路径冲突、非快进、分支状态变化和越出任务范围的改动会停止执行。
 - 其他本地命令在一次性检出目录中执行。Bridge 根据 Git 生成的提交树、索引树和工作树逐项验证普通文件变更，只发布当前任务获准的效果。例如，干净工作树支持 `cherry-pick`、`revert` 和可无冲突完成的 `rebase`。`git switch NAME` 或 `git checkout NAME` 可切换到未被其他工作树使用的已有本地分支，需额外提供完整 `target_head` 并授权整个工作树。
 - 远端命令需要任务网络授权，使用无凭据的 HTTPS 仓库 URL 和完整远端 ref，例如 `git fetch https://host/repo.git refs/heads/main`。fetch 返回可用于快进的本地提交 SHA。`ls-remote` 使用相同格式。`push` 的 ref 参数形如 `HEAD:refs/heads/topic`。远端进程使用临时仓库；push 只装入从获批 HEAD 可达的历史。

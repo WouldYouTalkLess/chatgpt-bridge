@@ -271,20 +271,23 @@ class GitChange:
         affected = args.get("affected_paths")
         if affected is not None:
             if (
-                not command
-                or not isinstance(affected, list)
+                not isinstance(affected, list)
                 or len(affected) > 512
                 or not all(isinstance(path, str) and path for path in affected)
                 or len(affected) != len(set(affected))
             ):
                 invalid("affected_paths must list distinct worktree-relative paths")
-            for name in affected:
-                path = wt / name
-                if Path(name).is_absolute() or Path(name).as_posix() != name:
-                    invalid("Expected worktree-relative affected_paths")
+            if command:
                 from .git_operation import asset
 
-                asset(path, wt, policy)
+                for name in affected:
+                    path = wt / name
+                    if Path(name).is_absolute() or Path(name).as_posix() != name:
+                        invalid("Expected worktree-relative affected_paths")
+                    asset(path, wt, policy)
+            elif set(affected) != set(raw):
+                source = "the literal git add paths" if message is None else "staged_paths"
+                invalid(f"affected_paths must match {source}")
         stats = []
         for name in raw:
             path = wt / name
