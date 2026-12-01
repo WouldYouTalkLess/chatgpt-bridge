@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
@@ -16,9 +18,10 @@ from .config import ToolProfile
 from .gateway import BridgeError, LocalGateway
 from .history_rpc import HistoryError
 from .history_tools import HISTORY_TOOLS, history_tool_definitions
+from .monitor import MAX_RESPONSE, MONITOR_PATH, monitor_overview
 from .task_http import RequestAudit
 from .task_service import REQUEST_ID
-from .task_store import audit, digest
+from .task_store import TaskError, audit, digest
 from .task_tools import TOOLS, definitions, task_names
 
 JsonObject = dict[str, Any]
@@ -51,6 +54,26 @@ def create_app(gateway: LocalGateway) -> FastAPI:
     @app.get("/healthz")
     async def healthz() -> JsonObject:
         return {"status": "ok", "server": "codex-chatgpt-bridge"}
+
+    @app.get(MONITOR_PATH)
+    async def monitor_endpoint(
+        authorization: str | None = Header(default=None),
+    ) -> JSONResponse:
+        auth_error = _auth_error(gateway.config.auth_token, authorization)
+        if auth_error is not None:
+            return auth_error
+        headers = {"Cache-Control": "no-store"}
+        try:
+            cfg = gateway.task_config()
+            if not cfg.enable_codex_tasks:
+                return JSONResponse({"error": "Task monitoring is disabled"}, 404, headers=headers)
+            snapshot = await asyncio.to_thread(monitor_overview, gateway, cfg)
+            reply = JSONResponse(snapshot, headers=headers)
+            if len(reply.body) <= MAX_RESPONSE:
+                return reply
+        except (OSError, sqlite3.Error, ValueError, TaskError):
+            pass
+        return JSONResponse({"error": "Task overview unavailable"}, 503, headers=headers)
 
     @app.post("/mcp")
     async def mcp_endpoint(

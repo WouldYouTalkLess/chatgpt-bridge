@@ -38,6 +38,10 @@ def main() -> None:
         _cmd_grant(args)
     elif args.command == "run":
         _cmd_run(args)
+    elif args.command == "monitor-stdio":
+        from .monitor import serve_monitor_stdio
+
+        serve_monitor_stdio(args.config, sys.stdin.buffer, sys.stdout)
     elif args.command == "doctor":
         _cmd_doctor(args)
     elif args.command == "set-mode":
@@ -119,6 +123,7 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--port", type=int, default=None)
     run.add_argument("--log-level", default="info", choices=["debug", "info", "warning", "error"])
 
+    subparsers.add_parser("monitor-stdio", help="Read the local service's task overview over stdio")
     subparsers.add_parser("doctor", help="Check config and local dependencies")
 
     mode = subparsers.add_parser("set-mode", help="Set restricted or full_delegate trust mode")

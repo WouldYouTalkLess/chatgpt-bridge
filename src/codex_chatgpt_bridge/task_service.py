@@ -65,8 +65,8 @@ class TaskService:
         private += [Path(str(state) + suffix) for suffix in ("-journal", "-wal", "-shm")]
         return [p.resolve() for p in private if p is not None]
 
-    def check_scope(self, scope, *, inspect=False, review_path=None):
-        cfg = self.task_config()
+    def check_scope(self, scope, *, inspect=False, review_path=None, config=None):
+        cfg = self.task_config() if config is None else config
         policy = authorize(cfg, scope, inspect=inspect, review_path=review_path)
         targets = [Path(p) for p in scope["target_paths"] or [scope["cwd"]]]
         for path in self.private_state_paths():
