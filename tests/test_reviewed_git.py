@@ -239,7 +239,9 @@ async def test_scoped_fast_forward(site):
     wt = Path(args["worktree"])
     target = next_commit(wt)
     args = args | {"argv": ["git", "merge", "--ff-only", target]}
-    scope["target_paths"] = [str(wt / "note.txt")]
+    narrow = wt / "allowed"
+    narrow.mkdir()
+    scope["target_paths"] = [str(narrow)]
     plan, policy, refresh = make(site, args)
     with pytest.raises(TaskError, match="deny writes"):
         await plan.execute(policy, CODEX, str, refresh)
@@ -282,7 +284,9 @@ def test_git_query_and_remote_routes(site):
         make(site, remote)
     cfg.task_network_access = True
     assert make(site, remote)[0].operation == "git_ls-remote"
-    scope["target_paths"] = [args["worktree"] + "/note.txt"]
+    narrow = Path(args["worktree"]) / "allowed"
+    narrow.mkdir()
+    scope["target_paths"] = [str(narrow)]
     with pytest.raises(TaskError, match="cover the worktree"):
         make(site, remote)
 

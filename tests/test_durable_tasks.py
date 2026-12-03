@@ -286,6 +286,37 @@ async def test_scopes_and_intentional_repeat(site):
         await g.codex_task_result(task_id=first["task_id"], cursor="events.fake.20")
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux Codex writable mount roots")
+async def test_linux_file_target_rejected_before_worker_start(site):
+    project, trace, _, _, build = site
+    directory = project / "src"
+    directory.mkdir()
+    target = project / "script.py"
+    target.write_text("pass\n")
+    g = build()
+    options = {"cwd": str(project), "prompt": "fixture", "permission_level": "repo_edit"}
+    error = "regular file as a writable mount root"
+    for paths in ([str(target)], [str(directory), str(target)]):
+        with pytest.raises(TaskError, match=error):
+            await g.codex_session_start(**options, target_paths=paths)
+    session = await g.codex_session_start(cwd=str(project), permission_level="repo_edit")
+    with pytest.raises(TaskError, match=error):
+        await g.codex_task_submit(
+            bridge_session_id=session["bridge_session_id"],
+            prompt="fixture",
+            idempotency_key="file-target",
+            target_paths=[str(target)],
+        )
+    with g.task_store.transaction(False) as db:
+        assert db.execute("SELECT count(*) FROM tasks").fetchone()[0] == 0
+    assert not calls(trace, "process")
+    read = await g.codex_session_start(
+        cwd=str(project), prompt="read", permission_level="read_only", target_paths=[str(target)]
+    )
+    write = await g.codex_session_start(**options, target_paths=[str(directory)])
+    assert read["status"] == write["status"] == "queued"
+
+
 async def test_explicit_cancel_timeout_and_restart(site):
     project, trace, _, _, build = site
     g = build()

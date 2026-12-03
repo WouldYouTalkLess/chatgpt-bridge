@@ -1,5 +1,6 @@
 """Build the same project scope at registration, dispatch, resume, and data access."""
 
+import sys
 from pathlib import Path
 
 from .security import (
@@ -192,6 +193,11 @@ def authorize(cfg, scope, *, inspect=False, review_path=None):
             filesystem[str(dep)] = "read"
     for path in paths:
         check(path, write=writable, execute=not inspect)
+        if writable and sys.platform == "linux" and Path(path).is_file():
+            raise TaskError(
+                "The Linux Codex sandbox does not support a regular file as a writable mount root. "
+                "Explicitly authorize its parent directory."
+            )
         filesystem[path] = "write" if writable else "read"
     if cfg.trust_mode != "full_delegate":
         for g in cfg.grants:
