@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
+from codex_chatgpt_bridge import config as config_module
 from codex_chatgpt_bridge.config import BridgeConfig, add_grant, load_config, save_config
 
 
@@ -65,3 +68,23 @@ def test_full_delegate_trust_mode_roundtrip(tmp_path: Path) -> None:
 
     assert loaded.trust_mode == "full_delegate"
     assert loaded.tool_profile == "delegate"
+
+
+def test_failed_config_replace_preserves_current_grants(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "config.toml"
+    original = BridgeConfig()
+    save_config(original, path)
+    updated = add_grant(
+        original, path=tmp_path / "project", name="project", read=True, write=True, execute=True
+    )
+
+    def fail_replace(staged, destination):
+        assert destination == path
+        assert load_config(staged) == updated
+        assert load_config(destination) == original
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(config_module.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        save_config(updated, path)
+    assert load_config(path) == original

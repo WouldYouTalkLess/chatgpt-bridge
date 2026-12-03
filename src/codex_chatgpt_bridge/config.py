@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import fcntl
+import json
+import os
 import tomllib
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from secrets import token_urlsafe
+from tempfile import NamedTemporaryFile
 from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -83,13 +89,17 @@ def default_config() -> BridgeConfig:
     return BridgeConfig()
 
 
-def load_config(path: Path | None = None) -> BridgeConfig:
+def load_config(path: Path | None = None, *, required: bool = False) -> BridgeConfig:
     """Load bridge config from TOML, returning the secure default if missing."""
 
     config_path = path or default_config_path()
-    if not config_path.exists():
+    try:
+        handle = config_path.open("rb")
+    except FileNotFoundError:
+        if required:
+            raise
         return default_config()
-    with config_path.open("rb") as handle:
+    with handle:
         data = tomllib.load(handle)
     return BridgeConfig.model_validate(data)
 
@@ -98,11 +108,60 @@ def save_config(config: BridgeConfig, path: Path | None = None) -> Path:
     """Write bridge config as TOML and return the path."""
 
     config_path = path or default_config_path()
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    validated = BridgeConfig.model_validate(config.model_dump())
-    config_path.write_text(_to_toml(validated), encoding="utf-8")
-    config_path.chmod(0o600)
+    with _config_write_lock(config_path) as destination:
+        _replace_config(config, destination)
     return config_path
+
+
+def update_config(
+    path: Path,
+    change: Callable[[BridgeConfig], BridgeConfig],
+    *,
+    read: Callable[[], BridgeConfig] | None = None,
+) -> tuple[BridgeConfig, BridgeConfig]:
+    """Apply a change to the latest config while holding the writer lock."""
+
+    with _config_write_lock(path) as destination:
+        before = load_config(destination) if read is None else read()
+        after = change(before)
+        _replace_config(after, destination)
+    return before, after
+
+
+def config_write_directory(path: Path) -> Path:
+    """Return the private directory used to stage and serialize config writes."""
+
+    return path.resolve().parent / ".codex-chatgpt-bridge-config"
+
+
+@contextmanager
+def _config_write_lock(path: Path) -> Iterator[Path]:
+    destination = path.resolve()
+    directory = config_write_directory(destination)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if directory.is_symlink():
+        raise OSError("Bridge configuration staging directory must not be a symlink")
+    fd = os.open(directory / "write.lock", os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield destination
+    finally:
+        os.close(fd)
+
+
+def _replace_config(config: BridgeConfig, destination: Path) -> None:
+    validated = BridgeConfig.model_validate(config.model_dump())
+    directory = config_write_directory(destination)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as handle:
+        staged = Path(handle.name)
+        try:
+            handle.write(_to_toml(validated))
+            handle.flush()
+            os.fsync(handle.fileno())
+            handle.close()
+            os.replace(staged, destination)
+        finally:
+            staged.unlink(missing_ok=True)
 
 
 def add_grant(
@@ -136,8 +195,7 @@ def add_grant(
 
 
 def _quote(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
 def _to_toml(config: BridgeConfig) -> str:

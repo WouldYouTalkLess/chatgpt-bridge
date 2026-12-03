@@ -15,6 +15,7 @@ from codex_chatgpt_bridge.config import BridgeConfig, BridgeGrant, save_config
 from codex_chatgpt_bridge.gateway import LocalGateway
 from codex_chatgpt_bridge.history_rpc import HistoryError
 from codex_chatgpt_bridge.mcp import create_app
+from codex_chatgpt_bridge.monitor import monitor_overview
 from codex_chatgpt_bridge.task_service import resolve_interrupted
 from codex_chatgpt_bridge.task_store import TaskError
 from codex_chatgpt_bridge.task_worker import AppWorker, process_identity
@@ -86,6 +87,32 @@ async def running(g):
         yield g
     finally:
         await g.runtime.close()
+
+
+async def test_task_plan_progress_tracks_latest_matching_turn(site):
+    project, trace, cfg, _, build = site
+    g = build()
+    async with running(g):
+        submitted = await g.codex_delegate(
+            cwd=str(project), task="stall plan-progress", idempotency_key="task-plan"
+        )
+
+        async def plan():
+            for task in monitor_overview(g, cfg)["tasks"]:
+                if task["task_id"] == submitted["task_id"]:
+                    return task.get("plan")
+
+        assert await eventually(plan) == {
+            "completed": 1,
+            "total": 2,
+            "steps": [
+                {"number": 1, "step": "Read [REDACTED]", "status": "completed"},
+                {"number": 2, "step": "Run tests", "status": "inProgress"},
+            ],
+        }
+        (trace / "release").touch()
+        await state(g, submitted["task_id"], "succeeded")
+        assert (await plan())["completed"] == 2
 
 
 async def test_lost_http_response_replay_and_continue(site):

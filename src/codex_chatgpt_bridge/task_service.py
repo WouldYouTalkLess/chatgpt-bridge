@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from uuid import uuid4
 
+from .config import config_write_directory
 from .project_jobs import ProjectJobs
 from .reviewed_file import FileChange
 from .reviewed_git import GitChange
@@ -58,6 +59,7 @@ class TaskService:
         state = self.task_store.path
         private = [
             self._config_path,
+            config_write_directory(self._config_path),
             self.task_store.legacy,
             state,
             state.with_suffix(".worker.lock"),
@@ -85,21 +87,22 @@ class TaskService:
                     del policy[key]
         return policy
 
-    def check_history_grant(self, cwd):
-        if cwd not in {str(p.resolve()) for p in self.task_config().history_projects}:
+    def check_history_grant(self, cwd, *, config=None):
+        cfg = self.task_config() if config is None else config
+        if cwd not in {str(p.resolve()) for p in cfg.history_projects}:
             raise TaskError("Project history access is not authorized")
 
     def check_execution(
         self, task, *, review_path=None, file_change=None, git_change=None, locked=False
     ):
         scope = json.loads(task["scope"])
+        cfg = self.task_config()
         if task["legacy"] == 2:
-            self.check_history_grant(scope["cwd"])
-        policy = self.check_scope(scope, review_path=review_path)
+            self.check_history_grant(scope["cwd"], config=cfg)
+        policy = self.check_scope(scope, review_path=review_path, config=cfg)
         if git_change is not None:
-            return GitChange.authorize(self.task_config(), scope, policy, git_change, locked=locked)
+            return GitChange.authorize(cfg, scope, policy, git_change, locked=locked)
         if file_change is not None:
-            cfg = self.task_config()
             change = FileChange.parse(file_change)
             change.authorize(cfg, scope, self.private_state_paths())
             return change

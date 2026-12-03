@@ -6,6 +6,7 @@ import asyncio
 import os
 import shutil
 import stat
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -16,9 +17,10 @@ from .config import (
     BridgeGrant,
     TrustMode,
     add_grant,
+    config_write_directory,
     default_config_path,
     load_config,
-    save_config,
+    update_config,
 )
 from .history import CodexHistory
 from .history_tools import HISTORY_TOOLS
@@ -51,20 +53,38 @@ class LocalGateway(TaskService):
     ) -> None:
         self._config = config
         self._config_path = config_path or default_config_path()
+        self._read_config_from_disk = config_path is not None
         self.history = CodexHistory(
             config.history_projects,
             (config.auth_token, config.connector_secret),
         )
         legacy = session_store_path or default_session_store_path(self._config_path)
-        self._started_with_file = self._config_path.is_file()
+        self._has_config_file = self._read_config_from_disk and self._config_path.is_file()
         self.init_tasks(legacy.with_suffix(".sqlite3"), legacy, self._effective_task_config)
 
-    def _effective_task_config(self):
-        if self._config_path.is_file():
-            return load_config(self._config_path)
-        if self._started_with_file:
-            raise BridgeError("Bridge configuration is no longer available")
-        return self._config
+    def _effective_task_config(self) -> BridgeConfig:
+        if not self._read_config_from_disk:
+            return self._config
+        try:
+            config = load_config(self._config_path, required=True)
+        except FileNotFoundError:
+            if not self._has_config_file:
+                return self._config
+            raise BridgeError("Bridge configuration is no longer available") from None
+        except (OSError, ValueError):
+            raise BridgeError("Bridge configuration could not be loaded") from None
+        self._has_config_file = True
+        return config
+
+    def _file_config(self) -> BridgeConfig:
+        """Use current grants with the active settings for file tools."""
+
+        grants = self.task_config().grants
+        config = self._config.model_copy(update={"grants": grants})
+        try:
+            return config.validate_global_access()
+        except ValueError:
+            raise BridgeError("Project grants are incompatible with the active mode") from None
 
     @property
     def config(self) -> BridgeConfig:
@@ -82,7 +102,7 @@ class LocalGateway(TaskService):
             "port": self._config.port,
             "trust_mode": self._config.trust_mode,
             "tool_profile": self._config.tool_profile,
-            "grant_count": len(self._config.grants),
+            "grant_count": len(cfg.grants),
             "global_read": self._config.global_read,
             "global_file_review": self._config.global_file_review,
             "conda_read_prefixes": [str(p) for p in self._config.conda_read_prefixes],
@@ -119,12 +139,13 @@ class LocalGateway(TaskService):
     async def list_grants(self) -> JsonObject:
         """List configured grants."""
 
+        config = self._file_config()
         return {
-            "trust_mode": self._config.trust_mode,
-            "full_delegate": self._config.trust_mode == "full_delegate",
-            "global_read": self._config.global_read,
-            "global_file_review": self._config.global_file_review,
-            "conda_read_prefixes": [str(p) for p in self._config.conda_read_prefixes],
+            "trust_mode": config.trust_mode,
+            "full_delegate": config.trust_mode == "full_delegate",
+            "global_read": config.global_read,
+            "global_file_review": config.global_file_review,
+            "conda_read_prefixes": [str(p) for p in config.conda_read_prefixes],
             "grants": [
                 {
                     "name": grant.name,
@@ -133,12 +154,12 @@ class LocalGateway(TaskService):
                     "write": grant.write,
                     "execute": grant.execute,
                 }
-                for grant in self._config.grants
+                for grant in config.grants
             ],
         }
 
-    def _require_local_grant_admin(self):
-        if self._config.global_read:
+    def _require_local_grant_admin(self, config: BridgeConfig) -> None:
+        if self._config.global_read or config.global_read:
             raise BridgeError(
                 "Project grants and trust mode are managed locally when global_read is enabled"
             )
@@ -146,11 +167,10 @@ class LocalGateway(TaskService):
     async def set_bridge_mode(self, *, mode: TrustMode) -> JsonObject:
         """Set and persist the bridge trust mode."""
 
-        self._require_local_grant_admin()
         if mode not in {"restricted", "full_delegate"}:
             raise BridgeError("mode must be restricted or full_delegate")
+        self._update_runtime_config(lambda config: config.model_copy(update={"trust_mode": mode}))
         self._config = self._config.model_copy(update={"trust_mode": mode})
-        self._save_runtime_config()
         return {
             "trust_mode": self._config.trust_mode,
             "full_delegate": self._config.trust_mode == "full_delegate",
@@ -167,19 +187,18 @@ class LocalGateway(TaskService):
     ) -> JsonObject:
         """Grant a local path at runtime and persist the config."""
 
-        self._require_local_grant_admin()
-        self._config = add_grant(
-            self._config,
-            path=Path(path),
-            name=name,
-            read=read,
-            write=write,
-            execute=execute,
-        )
-        self._save_runtime_config()
-        grant = self._matching_grant(resolve_user_path(path))
-        if grant is None:
-            raise BridgeError(f"failed to persist grant: {path}")
+        def change(config: BridgeConfig) -> BridgeConfig:
+            return add_grant(
+                config,
+                path=Path(path),
+                name=name,
+                read=read,
+                write=write,
+                execute=execute,
+            )
+
+        _, config = self._update_runtime_config(change)
+        grant = config.grants[-1]
         return {
             "grant": {
                 "name": grant.name,
@@ -194,17 +213,18 @@ class LocalGateway(TaskService):
         """Remove a local path grant at runtime and persist the config."""
 
         resolved = resolve_user_path(path)
-        self._require_local_grant_admin()
-        before = len(self._config.grants)
-        grants = [grant for grant in self._config.grants if grant.resolved_path != resolved]
-        self._config = self._config.model_copy(update={"grants": grants})
-        self._save_runtime_config()
-        return {"path": str(resolved), "removed": len(grants) < before}
+
+        def change(config: BridgeConfig) -> BridgeConfig:
+            grants = [grant for grant in config.grants if grant.resolved_path != resolved]
+            return config.model_copy(update={"grants": grants})
+
+        before, after = self._update_runtime_config(change)
+        return {"path": str(resolved), "removed": len(after.grants) < len(before.grants)}
 
     async def read_file(self, *, path: str, max_chars: int | None = None) -> JsonObject:
         """Read an approved UTF-8 file."""
 
-        resolved = self._authorize(path, read=True)
+        resolved = self._authorize(path, self._file_config(), read=True)
         limit = max_chars or self._config.max_file_chars
         if limit <= 0 or limit > self._config.max_file_chars:
             raise BridgeError(f"max_chars must be between 1 and {self._config.max_file_chars}")
@@ -242,9 +262,10 @@ class LocalGateway(TaskService):
 
         if len(content) > self._config.max_write_chars:
             raise BridgeError(f"content exceeds max_write_chars={self._config.max_write_chars}")
-        resolved = self._authorize(path, write=True)
-        if self._config.global_read:
-            grant = self._matching_grant(resolved)
+        config = self._file_config()
+        resolved = self._authorize(path, config, write=True)
+        if config.global_read:
+            grant = self._matching_grant(resolved, config.grants)
             if grant is None or not grant.write or grant.path.expanduser() != grant.resolved_path:
                 raise BridgeError("A canonical project write grant is required")
             await asyncio.to_thread(
@@ -309,23 +330,27 @@ class LocalGateway(TaskService):
             raise BridgeError("max_results must be between 1 and 200")
         if shutil.which("rg") is None:
             raise BridgeError("ripgrep is required for search_files")
+        config = self._file_config()
         if (
-            not self._config.global_read
+            not config.global_read
             and root
-            and resolve_user_path(root) in self._config.conda_read_prefixes
+            and resolve_user_path(root) in config.conda_read_prefixes
         ):
             roots = [
-                self._authorize(str(p), read=True)
+                self._authorize(str(p), config, read=True)
                 for p in conda_runtime_paths([resolve_user_path(root)])
             ]
+        elif root:
+            roots = [self._authorize(root, config, read=True)]
         else:
-            roots = [self._authorize(root, read=True)] if root else self._readable_roots()
+            roots = [grant.resolved_path for grant in config.grants if grant.read]
         matches: list[JsonObject] = []
         for search_root in roots:
             if not search_root.exists():
                 continue
             matches.extend(
                 await self._run_rg(
+                    config=config,
                     query=query,
                     root=search_root,
                     remaining=max_results - len(matches),
@@ -335,38 +360,38 @@ class LocalGateway(TaskService):
                 break
         return {"query": query, "matches": matches, "truncated": len(matches) >= max_results}
 
-    def _readable_roots(self) -> list[Path]:
-        return [grant.resolved_path for grant in self._config.grants if grant.read]
-
     def _authorize(
         self,
         raw_path: str,
+        config: BridgeConfig,
         *,
         read: bool = False,
         write: bool = False,
         execute: bool = False,
     ) -> Path:
         resolved = resolve_user_path(raw_path)
-        if self._config.trust_mode == "full_delegate":
+        if config.trust_mode == "full_delegate":
             return resolved
-        if self._config.global_read:
-            excluded = read_exclusions(self._config) | set(self.private_state_paths())
+        if resolved.is_relative_to(config_write_directory(self._config_path)):
+            raise BridgeError("Access to a protected Bridge path is denied")
+        if config.global_read:
+            excluded = read_exclusions(config) | set(self.private_state_paths())
             if private_global_path(resolved, excluded):
                 raise BridgeError("Access to a protected host or Bridge path is denied")
             if write and any(p in {".git", ".codex", ".agents"} for p in resolved.parts):
                 raise BridgeError("Direct writes to protected project metadata are denied")
         if is_sensitive_path(resolved):
             raise BridgeError(f"refusing sensitive-looking path: {resolved}")
-        grant = self._matching_grant(resolved)
+        grant = self._matching_grant(resolved, config.grants)
         if grant is None:
             if (
                 read
                 and not (write or execute)
                 and (
-                    self._config.global_read
+                    config.global_read
                     or any(
                         resolved.is_relative_to(p)
-                        for p in conda_runtime_paths(self._config.conda_read_prefixes)
+                        for p in conda_runtime_paths(config.conda_read_prefixes)
                     )
                 )
             ):
@@ -380,18 +405,33 @@ class LocalGateway(TaskService):
             raise BridgeError(f"execute is not allowed for grant: {grant.resolved_path}")
         return resolved
 
-    def _matching_grant(self, path: Path) -> BridgeGrant | None:
-        matches = [
-            grant for grant in self._config.grants if is_relative_to(path, grant.resolved_path)
-        ]
+    @staticmethod
+    def _matching_grant(path: Path, grants: list[BridgeGrant]) -> BridgeGrant | None:
+        matches = [grant for grant in grants if is_relative_to(path, grant.resolved_path)]
         if not matches:
             return None
         return max(matches, key=lambda grant: len(grant.resolved_path.parts))
 
-    def _save_runtime_config(self) -> None:
-        save_config(self._config, self._config_path)
+    def _update_runtime_config(
+        self, change: Callable[[BridgeConfig], BridgeConfig]
+    ) -> tuple[BridgeConfig, BridgeConfig]:
+        def checked_change(config: BridgeConfig) -> BridgeConfig:
+            self._require_local_grant_admin(config)
+            return change(config)
 
-    async def _run_rg(self, *, query: str, root: Path, remaining: int) -> list[JsonObject]:
+        try:
+            before, after = update_config(
+                self._config_path, checked_change, read=self._effective_task_config
+            )
+        except (OSError, ValueError):
+            raise BridgeError("Bridge configuration could not be updated") from None
+        self._has_config_file = True
+        self._config = self._config.model_copy(update={"grants": after.grants})
+        return before, after
+
+    async def _run_rg(
+        self, *, config: BridgeConfig, query: str, root: Path, remaining: int
+    ) -> list[JsonObject]:
         command = [
             "rg",
             "--no-config",
@@ -409,9 +449,9 @@ class LocalGateway(TaskService):
         ]
         for name in (".git", ".venv", "node_modules"):
             command.extend(["--glob", f"!{name}/**"])
-        if self._config.global_read:
-            private = read_exclusions(self._config) | set(self.private_state_paths())
-            private.update(g.resolved_path for g in self._config.grants if not g.read)
+        if config.global_read:
+            private = read_exclusions(config) | set(self.private_state_paths())
+            private.update(g.resolved_path for g in config.grants if not g.read)
             private.update(Path(pattern).expanduser() for pattern in PRIVATE_GLOBS)
             for path in private:
                 if path.is_relative_to(root) and path != root:
@@ -435,7 +475,7 @@ class LocalGateway(TaskService):
                 if len(parts) != 3 or not parts[0].isdigit() or not parts[1].isdigit():
                     continue
                 try:
-                    path = self._authorize(os.fsdecode(filename[:-1]), read=True)
+                    path = self._authorize(os.fsdecode(filename[:-1]), config, read=True)
                 except (BridgeError, OSError):
                     continue
                 if is_sensitive_path(path):

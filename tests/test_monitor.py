@@ -10,7 +10,7 @@ from codex_chatgpt_bridge.monitor import MONITOR_PATH, MONITOR_TOOL
 from codex_chatgpt_bridge.task_store import DEFAULT_OWNER, canonical
 
 
-def test_monitor_returns_only_currently_authorized_read_only_metadata(tmp_path):
+def test_monitor_returns_only_currently_authorized_read_only_metadata(tmp_path, monkeypatch):
     allowed, hidden = tmp_path / "project", tmp_path / "hidden"
     allowed.mkdir()
     hidden.mkdir()
@@ -109,6 +109,20 @@ def test_monitor_returns_only_currently_authorized_read_only_metadata(tmp_path):
     ):
         assert private not in response.text
 
+    with gateway.task_store.transaction() as db:
+        db.execute(
+            "INSERT INTO tasks(id,session,scope,prompt,state,created,updated,deadline,"
+            "request,key_hash) SELECT 'newer-task',session,scope,'Newer task',state,"
+            "created,?,deadline,request,'newer' "
+            "FROM tasks WHERE id='task-1'",
+            ("2026-12-02T00:00:00+00:00",),
+        )
+    monkeypatch.setattr("codex_chatgpt_bridge.monitor.VISIBLE_PER_STATE", 1)
+    snapshot = client.get(MONITOR_PATH, headers=headers).json()
+    assert [task["task_id"] for task in snapshot["tasks"]] == ["newer-task", "task-1"]
+    assert snapshot["tasks"][1]["status"] == "succeeded"
+    assert snapshot["active_jobs"][0]["parent_task_id"] == "task-1"
+
     # Revocation affects both tasks and their jobs on the next read.
     config.grants = []
     save_config(config, path)
@@ -116,7 +130,7 @@ def test_monitor_returns_only_currently_authorized_read_only_metadata(tmp_path):
     assert response.json()["tasks"] == response.json()["active_jobs"] == []
 
     with sqlite3.connect(gateway.task_store.path) as db:
-        assert db.execute("SELECT count(*) FROM tasks").fetchone() == (3,)
+        assert db.execute("SELECT count(*) FROM tasks").fetchone() == (4,)
         assert json.loads(
             db.execute("SELECT argv FROM project_jobs WHERE id='job-1'").fetchone()[0]
         ) == ["private argv"]

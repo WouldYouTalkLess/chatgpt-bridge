@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-from codex_chatgpt_bridge.config import BridgeConfig, BridgeGrant
+from codex_chatgpt_bridge.cli import main
+from codex_chatgpt_bridge.config import BridgeConfig, BridgeGrant, load_config, save_config
 from codex_chatgpt_bridge.gateway import LocalGateway
 from codex_chatgpt_bridge.mcp import create_app
 
@@ -272,13 +274,90 @@ def test_tools_call_read_file(tmp_path: Path) -> None:
     assert response.json()["result"]["structuredContent"]["text"] == "local text"
 
 
+@pytest.mark.parametrize("global_read", [False, True])
+def test_running_bridge_uses_saved_grant_changes(tmp_path: Path, monkeypatch, global_read) -> None:
+    config_path = tmp_path / "state" / "config.toml"
+    project = tmp_path / "project"
+    project.mkdir()
+    note = project / "note.txt"
+    note.write_text("initial text", encoding="utf-8")
+    config = BridgeConfig(auth_token="test-token", enable_codex_tasks=True, global_read=global_read)
+    save_config(config, config_path)
+    client = TestClient(create_app(LocalGateway(config, config_path=config_path)))
+
+    def call(name, **arguments):
+        response = client.post(
+            "/mcp",
+            headers={"Authorization": "Bearer test-token"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            },
+        )
+        assert response.status_code == 200
+        body = response.json()
+        return body.get("error") or body["result"]["structuredContent"]
+
+    session = {"cwd": str(project), "permission_level": "repo_edit"}
+    assert call("list_grants")["grants"] == []
+    assert call("write_file", path=str(note), content="denied")["code"] == -32000
+    assert call("codex_session_start", **session)["code"] == -32000
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "codex-chatgpt-bridge",
+            "--config",
+            str(config_path),
+            "grant",
+            str(project),
+            "--write",
+            "--execute",
+        ],
+    )
+    main()
+    assert call("bridge_status")["grant_count"] == 1
+    assert call("list_grants")["grants"] == [
+        {"name": None, "path": str(project), "read": True, "write": True, "execute": True}
+    ]
+    assert call("write_file", path=str(note), content="live grant")["bytes"] == 10
+    assert call("read_file", path=str(note))["text"] == "live grant"
+    assert [m["path"] for m in call("search_files", query="live grant")["matches"]] == [str(note)]
+    assert call("codex_session_start", **session)["bridge_session_id"]
+
+    config_path.write_text("[[grants]", encoding="utf-8")
+    assert call("read_file", path=str(note))["message"] == (
+        "Bridge configuration could not be loaded"
+    )
+    config_path.unlink()
+    assert call("list_grants")["message"] == "Bridge configuration is no longer available"
+
+    save_config(config, config_path)
+    assert call("bridge_status")["grant_count"] == 0
+    assert call("search_files", query="live grant")["matches"] == []
+    assert call("write_file", path=str(note), content="denied")["code"] == -32000
+    assert call("codex_session_start", **session)["code"] == -32000
+    if global_read:
+        assert call("read_file", path=str(note))["text"] == "live grant"
+    else:
+        assert call("read_file", path=str(note))["code"] == -32000
+    assert note.read_text(encoding="utf-8") == "live grant"
+
+
 def test_tools_call_set_bridge_mode_and_grant_path(tmp_path: Path) -> None:
     config_path = tmp_path / "bridge.toml"
     project = tmp_path / "project"
     project.mkdir()
     config = BridgeConfig(auth_token="test-token")
+    save_config(config, config_path)
     app = create_app(LocalGateway(config, config_path=config_path))
     client = TestClient(app)
+
+    local = tmp_path / "local-project"
+    save_config(config.model_copy(update={"grants": [BridgeGrant(path=local)]}), config_path)
 
     mode_response = client.post(
         "/mcp",
@@ -317,6 +396,7 @@ def test_tools_call_set_bridge_mode_and_grant_path(tmp_path: Path) -> None:
     assert grant_response.status_code == 200
     assert mode_response.json()["result"]["structuredContent"]["trust_mode"] == "full_delegate"
     assert grant_response.json()["result"]["structuredContent"]["grant"]["execute"] is True
+    assert {grant.path for grant in load_config(config_path).grants} == {local, project}
 
 
 def test_tools_call_grant_path_defaults_to_read_only(tmp_path: Path) -> None:

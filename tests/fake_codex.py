@@ -95,9 +95,19 @@ for line in sys.stdin:
             **common,
             item={"type": "agentMessage", "phase": "commentary", "text": "public progress"},
         )
+        if "plan-progress" in prompt:
+            plan = [
+                {"step": "Read fixture-connector", "status": "completed"},
+                {"step": "Run tests", "status": "inProgress"},
+            ]
+            note("turn/plan/updated", **common, plan=plan)
+            note("turn/plan/updated", threadId=native, turnId=str(uuid4()), plan=[])
         if "stall" in prompt:
             while not (trace / "release").exists():
                 time.sleep(0.015)
+        if "plan-progress" in prompt:
+            plan[1]["status"] = "completed"
+            note("turn/plan/updated", **common, plan=plan)
         if "crash" in prompt:
             sys.exit(7)
         text = "abc123" * 5200 if "large" in prompt else "done"

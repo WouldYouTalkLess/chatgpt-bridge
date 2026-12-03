@@ -156,6 +156,8 @@ codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write
 codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write --execute
 ```
 
+Grant changes in the running service's config file take effect on subsequent tool calls and task permission checks without a service restart. A previously launched process keeps the sandbox it started with.
+
 Each grant can allow:
 
 - `read`: search and read files.
@@ -405,6 +407,8 @@ codex-chatgpt-bridge grant ~/Projects/my-app --name my-app
 codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write
 codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write --execute
 ```
+
+更新运行中服务的配置文件后，后续工具调用和任务权限检查会读取最新的项目授权，无需重启服务。已经启动的进程沿用启动时的沙箱权限。
 
 每个授权可以包含：
 

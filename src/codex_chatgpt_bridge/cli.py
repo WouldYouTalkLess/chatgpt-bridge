@@ -22,6 +22,7 @@ from .config import (
     default_config_path,
     load_config,
     save_config,
+    update_config,
 )
 from .gateway import LocalGateway
 from .mcp import create_app
@@ -191,20 +192,21 @@ def _cmd_init(args: argparse.Namespace) -> None:
 
 
 def _cmd_grant(args: argparse.Namespace) -> None:
-    config = load_config(args.config)
-    updated = add_grant(
-        config,
-        path=args.path,
-        name=args.name,
-        read=not args.no_read,
-        write=bool(args.write),
-        execute=bool(args.execute),
-        review_write_paths=args.review_write_path,
-        review_git_changes=args.review_git_changes,
-        default_approval_mode=args.default_approval_mode,
-    )
-    path = save_config(updated, args.config)
-    print(f"Updated config: {path}")
+    def change(config: BridgeConfig) -> BridgeConfig:
+        return add_grant(
+            config,
+            path=args.path,
+            name=args.name,
+            read=not args.no_read,
+            write=bool(args.write),
+            execute=bool(args.execute),
+            review_write_paths=args.review_write_path,
+            review_git_changes=args.review_git_changes,
+            default_approval_mode=args.default_approval_mode,
+        )
+
+    update_config(args.config, change)
+    print(f"Updated config: {args.config}")
     print(f"Granted: {args.path.expanduser().resolve(strict=False)}")
 
 
@@ -246,18 +248,16 @@ def _cmd_doctor(args: argparse.Namespace) -> None:
 
 
 def _cmd_set_mode(args: argparse.Namespace) -> None:
-    config = load_config(args.config)
     mode: TrustMode = args.mode
-    save_config(config.model_copy(update={"trust_mode": mode}), args.config)
+    update_config(args.config, lambda config: config.model_copy(update={"trust_mode": mode}))
     print(f"Set bridge trust mode: {mode}")
     if mode == "full_delegate":
         print("full_delegate allows broad local read, write, and execute access via the bridge.")
 
 
 def _cmd_set_tool_profile(args: argparse.Namespace) -> None:
-    config = load_config(args.config)
     profile: ToolProfile = args.profile
-    save_config(config.model_copy(update={"tool_profile": profile}), args.config)
+    update_config(args.config, lambda config: config.model_copy(update={"tool_profile": profile}))
     print(f"Set ChatGPT tool profile: {profile}")
     if profile == "delegate":
         print("delegate exposes managed session, task and recovery tools.")
@@ -268,14 +268,16 @@ def _cmd_set_history_projects(args: argparse.Namespace) -> None:
     for project in projects:
         if not project.is_dir() or any(ord(c) < 32 for c in str(project)):
             raise SystemExit("Select an existing project directory with a printable path")
-    config = load_config(args.config)
-    save_config(config.model_copy(update={"history_projects": projects}), args.config)
+    update_config(
+        args.config, lambda config: config.model_copy(update={"history_projects": projects})
+    )
     print(f"Approved {len(projects)} history project(s). Restart the bridge to apply.")
 
 
 def _cmd_set_codex_tasks(args: argparse.Namespace, *, enabled: bool) -> None:
-    config = load_config(args.config)
-    save_config(config.model_copy(update={"enable_codex_tasks": enabled}), args.config)
+    update_config(
+        args.config, lambda config: config.model_copy(update={"enable_codex_tasks": enabled})
+    )
     if enabled:
         print("Enabled Codex delegation tools. Only executable grants may run local Codex.")
     else:

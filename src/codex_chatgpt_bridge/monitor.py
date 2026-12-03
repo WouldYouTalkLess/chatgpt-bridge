@@ -37,20 +37,22 @@ TASK_FIELDS = """
      WHERE e.task=t.id AND e.kind='task.metadata' AND json_valid(e.data)
      ORDER BY e.seq DESC LIMIT 1) AS title
 """
+TASK_FINISHED = f"""coalesce(a.finished,
+    CASE WHEN t.state IN ({",".join("?" for _ in TERMINAL)}) THEN t.updated END)"""
 TASKS = f"""
-    SELECT {TASK_FIELDS}, t.state, t.updated AS activity,
-           coalesce(a.finished, CASE WHEN t.state IN ({",".join("?" for _ in TERMINAL)})
-                                    THEN t.updated END) AS finished
+    SELECT {TASK_FIELDS}, t.state, t.updated AS activity, {TASK_FINISHED} AS finished
     FROM tasks t JOIN sessions s ON s.id=t.session
     LEFT JOIN attempts a ON a.id=t.attempt
     WHERE s.owner=? ORDER BY t.updated DESC, t.seq DESC
 """
 JOBS = f"""
     SELECT {TASK_FIELDS}, j.id AS job_id, j.state, j.finished,
+           t.state AS task_state, t.updated AS task_activity, {TASK_FINISHED} AS task_finished,
            max(j.created, coalesce(j.started,j.created), coalesce(j.finished,j.created),
                coalesce(j.log_updated,j.created)) AS activity
     FROM project_jobs j JOIN tasks t ON t.id=j.task AND t.session=j.session
     JOIN sessions s ON s.id=j.session
+    LEFT JOIN attempts a ON a.id=t.attempt
     WHERE s.owner=? ORDER BY activity DESC, j.id DESC
 """
 
@@ -86,6 +88,41 @@ def short_title(value, redact):
     return None
 
 
+def add_task_plans(db, snapshot, redact):
+    plans = []
+    for task in snapshot["tasks"]:
+        row = db.execute(
+            "SELECT data FROM events WHERE task=? AND kind='task.plan' ORDER BY seq DESC LIMIT 1",
+            (task["task_id"],),
+        ).fetchone()
+        if row is None or not (steps := json.loads(row["data"])["steps"]):
+            continue
+        plan = {
+            "completed": sum(step["status"] == "completed" for step in steps),
+            "total": len(steps),
+            "steps": [],
+        }
+        task["plan"] = plan
+        plans.append((plan, steps))
+    if not plans:
+        return
+
+    # Give each plan room in the existing snapshot limit. Keep current steps first
+    # when a long plan must be shortened, then restore their original order.
+    remaining = MAX_RESPONSE - len(canonical(snapshot).encode())
+    for i, (plan, steps) in enumerate(plans):
+        budget = remaining // (len(plans) - i)
+        ordered = sorted(enumerate(steps, 1), key=lambda pair: pair[1]["status"] != "inProgress")
+        for number, step in ordered:
+            item = {"number": number, "step": redact(step["step"]), "status": step["status"]}
+            cost = len(canonical(item).encode()) + 1
+            if cost <= budget:
+                plan["steps"].append(item)
+                budget -= cost
+                remaining -= cost
+        plan["steps"].sort(key=lambda step: step["number"])
+
+
 def monitor_overview(gateway, cfg):
     """Open a read-only SQLite snapshot and reapply the current task grants."""
     redact = HistoryText(
@@ -98,6 +135,7 @@ def monitor_overview(gateway, cfg):
     ).redact
     eligibility = {}
     task_labels = {}
+    job_parents = {}
     allowed_history = {str(p.resolve()) for p in cfg.history_projects}
 
     def allowed(raw):
@@ -136,6 +174,14 @@ def monitor_overview(gateway, cfg):
             title, project = labels(row, scope)
             common = {"task_title": title, "project_name": project, "status": row["state"]}
             if jobs:
+                job_parents[row["id"]] = {
+                    **common,
+                    "task_id": row["id"],
+                    "status": row["task_state"],
+                    "last_activity_at": row["task_activity"],
+                    "finished_at": row["task_finished"],
+                    "jobs": [],
+                }
                 dest.append(
                     {
                         **common,
@@ -170,17 +216,21 @@ def monitor_overview(gateway, cfg):
             db, TASKS, (*TERMINAL, DEFAULT_OWNER), TASK_ACTIVE
         )
         jobs, finished, job_count, jobs_omitted = select(
-            db, JOBS, (DEFAULT_OWNER,), JOB_ACTIVE, jobs=True
+            db, JOBS, (*TERMINAL, DEFAULT_OWNER), JOB_ACTIVE, jobs=True
         )
-    return {
-        "snapshot_at": timestamp,
-        "tasks": active + recent,
-        "active_jobs": jobs,
-        "recent_jobs": finished,
-        "active_tasks_count": task_count,
-        "active_jobs_count": job_count,
-        "truncated": tasks_omitted or jobs_omitted,
-    }
+        known = {row["task_id"] for row in active + recent}
+        parents = [row for key, row in job_parents.items() if key not in known]
+        snapshot = {
+            "snapshot_at": timestamp,
+            "tasks": active + recent + parents,
+            "active_jobs": jobs,
+            "recent_jobs": finished,
+            "active_tasks_count": task_count,
+            "active_jobs_count": job_count,
+            "truncated": tasks_omitted or jobs_omitted,
+        }
+        add_task_plans(db, snapshot, redact)
+    return snapshot
 
 
 def local_snapshot(config):

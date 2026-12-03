@@ -96,7 +96,7 @@ async def test_runtime_mode_and_grant_tools_persist_to_config(tmp_path: Path) ->
 async def test_grant_path_defaults_to_read_only(tmp_path: Path) -> None:
     grant_path = tmp_path / "project"
     grant_path.mkdir()
-    gateway = LocalGateway(BridgeConfig())
+    gateway = LocalGateway(BridgeConfig(), config_path=tmp_path / "config.toml")
 
     result = await gateway.grant_path(path=str(grant_path))
 
