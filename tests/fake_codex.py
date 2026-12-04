@@ -95,19 +95,31 @@ for line in sys.stdin:
             **common,
             item={"type": "agentMessage", "phase": "commentary", "text": "public progress"},
         )
-        if "plan-progress" in prompt:
-            plan = [
-                {"step": "Read fixture-connector", "status": "completed"},
-                {"step": "Run tests", "status": "inProgress"},
-            ]
-            note("turn/plan/updated", **common, plan=plan)
-            note("turn/plan/updated", threadId=native, turnId=str(uuid4()), plan=[])
+        if "activity-progress" in prompt:
+            note(
+                "item/completed",
+                **common,
+                item={
+                    "type": "agentMessage",
+                    "phase": "commentary",
+                    "text": "Read fixture-connector\nChecking results",
+                },
+            )
+            note(
+                "item/completed",
+                threadId=native,
+                turnId=str(uuid4()),
+                item={"type": "agentMessage", "phase": "commentary", "text": "wrong turn"},
+            )
         if "stall" in prompt:
             while not (trace / "release").exists():
                 time.sleep(0.015)
-        if "plan-progress" in prompt:
-            plan[1]["status"] = "completed"
-            note("turn/plan/updated", **common, plan=plan)
+        if "activity-progress" in prompt:
+            note(
+                "item/completed",
+                **common,
+                item={"type": "commandExecution", "output": "HIDDEN_FIXTURE"},
+            )
         if "crash" in prompt:
             sys.exit(7)
         text = "abc123" * 5200 if "large" in prompt else "done"

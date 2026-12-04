@@ -134,20 +134,6 @@ class AttemptSink:
         with self.store.transaction() as db:
             self.store.event(db, self.task, kind, data)
 
-    def plan_update(self, plan):
-        if not isinstance(plan, list):
-            return
-        steps = []
-        for item in plan:
-            if not isinstance(item, dict) or not isinstance(item.get("step"), str):
-                return
-            status = item.get("status")
-            if status not in ("pending", "inProgress", "completed"):
-                return
-            label = " ".join(self.redact(item["step"]).split())[:160]
-            steps.append({"step": label, "status": status})
-        self.output("task.plan", {"steps": steps})
-
 
 class TaskRuntime:
     def __init__(self, store, authorize, redact, *, worker_factory=AppWorker, start_job=None):

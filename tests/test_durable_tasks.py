@@ -89,30 +89,35 @@ async def running(g):
         await g.runtime.close()
 
 
-async def test_task_plan_progress_tracks_latest_matching_turn(site):
+async def test_overview_polls_current_public_message_and_tool_activity(site):
     project, trace, cfg, _, build = site
     g = build()
     async with running(g):
         submitted = await g.codex_delegate(
-            cwd=str(project), task="stall plan-progress", idempotency_key="task-plan"
+            cwd=str(project), task="stall activity-progress", idempotency_key="task-activity"
         )
 
-        async def plan():
+        async def progress():
             for task in monitor_overview(g, cfg)["tasks"]:
-                if task["task_id"] == submitted["task_id"]:
-                    return task.get("plan")
+                message = task.get("activity", {}).get("message", {})
+                if task["task_id"] == submitted["task_id"] and "Checking results" in message.get(
+                    "text", ""
+                ):
+                    return task
 
-        assert await eventually(plan) == {
-            "completed": 1,
-            "total": 2,
-            "steps": [
-                {"number": 1, "step": "Read [REDACTED]", "status": "completed"},
-                {"number": 2, "step": "Run tests", "status": "inProgress"},
-            ],
-        }
+        current = await eventually(progress)
+        message = current["activity"]["message"]
+        tool = current["activity"]["tool"]
+        assert message["text"] == "Read [REDACTED] Checking results"
+        assert tool == {"at": tool["at"], "type": "commandExecution", "phase": "started"}
+        assert current["last_activity_at"] == message["at"] >= tool["at"]
         (trace / "release").touch()
         await state(g, submitted["task_id"], "succeeded")
-        assert (await plan())["completed"] == 2
+        finished = await progress()
+        assert finished["activity"]["message"] == message
+        assert finished["activity"]["tool"]["phase"] == "completed"
+        assert finished["activity"]["tool"]["at"] >= tool["at"]
+        assert "HIDDEN_FIXTURE" not in str(finished)
 
 
 async def test_lost_http_response_replay_and_continue(site):

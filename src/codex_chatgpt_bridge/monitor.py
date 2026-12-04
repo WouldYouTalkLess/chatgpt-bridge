@@ -88,39 +88,50 @@ def short_title(value, redact):
     return None
 
 
-def add_task_plans(db, snapshot, redact):
-    plans = []
+def add_task_activity(db, snapshot, redact):
+    remaining = MAX_RESPONSE - len(canonical(snapshot).encode())
     for task in snapshot["tasks"]:
-        row = db.execute(
-            "SELECT data FROM events WHERE task=? AND kind='task.plan' ORDER BY seq DESC LIMIT 1",
+        if remaining <= 0:
+            break
+        tool = db.execute(
+            "SELECT at, json_extract(data, '$.type') AS type, "
+            "json_extract(data, '$.phase') AS phase FROM events "
+            "WHERE task=? AND kind='tool' AND json_valid(data) ORDER BY seq DESC LIMIT 1",
             (task["task_id"],),
         ).fetchone()
-        if row is None or not (steps := json.loads(row["data"])["steps"]):
+        # Keep the beginning of the newest public update when a message spans multiple events.
+        message = db.execute(
+            "SELECT at, json_extract(data, '$.text') AS text FROM events "
+            "WHERE task=? AND kind='message' AND json_valid(data) "
+            "AND coalesce(json_extract(data, '$.phase'), 'commentary')='commentary' "
+            "AND coalesce(json_extract(data, '$.offset'), 0)=0 "
+            "ORDER BY seq DESC LIMIT 1",
+            (task["task_id"],),
+        ).fetchone()
+        activity = {}
+        if tool and isinstance(tool["type"], str) and tool["phase"] in ("started", "completed"):
+            activity["tool"] = dict(tool)
+        if message and isinstance(message["text"], str):
+            text = " ".join(redact(message["text"]).split())
+            text = "".join(c for c in text if unicodedata.category(c) not in {"Cc", "Cf", "Cs"})
+            if text:
+                activity["message"] = {
+                    "at": message["at"],
+                    "text": text if len(text) <= 280 else text[:279].rstrip() + "…",
+                }
+        if not activity:
             continue
-        plan = {
-            "completed": sum(step["status"] == "completed" for step in steps),
-            "total": len(steps),
-            "steps": [],
-        }
-        task["plan"] = plan
-        plans.append((plan, steps))
-    if not plans:
-        return
 
-    # Give each plan room in the existing snapshot limit. Keep current steps first
-    # when a long plan must be shortened, then restore their original order.
-    remaining = MAX_RESPONSE - len(canonical(snapshot).encode())
-    for i, (plan, steps) in enumerate(plans):
-        budget = remaining // (len(plans) - i)
-        ordered = sorted(enumerate(steps, 1), key=lambda pair: pair[1]["status"] != "inProgress")
-        for number, step in ordered:
-            item = {"number": number, "step": redact(step["step"]), "status": step["status"]}
-            cost = len(canonical(item).encode()) + 1
-            if cost <= budget:
-                plan["steps"].append(item)
-                budget -= cost
-                remaining -= cost
-        plan["steps"].sort(key=lambda step: step["number"])
+        update = {
+            "activity": activity,
+            "last_activity_at": max(
+                task["last_activity_at"], *(item["at"] for item in activity.values())
+            ),
+        }
+        size = len(canonical(update).encode())
+        if size <= remaining:
+            task.update(update)
+            remaining -= size
 
 
 def monitor_overview(gateway, cfg):
@@ -229,7 +240,7 @@ def monitor_overview(gateway, cfg):
             "active_jobs_count": job_count,
             "truncated": tasks_omitted or jobs_omitted,
         }
-        add_task_plans(db, snapshot, redact)
+        add_task_activity(db, snapshot, redact)
     return snapshot
 
 

@@ -140,8 +140,6 @@ class AppWorker:
                         self.last_message = safe
                     if phase == "final_answer":
                         self.final = safe
-        elif method == "turn/plan/updated":
-            await asyncio.to_thread(sink.plan_update, params.get("plan"))
         elif method == "turn/completed":
             self.outcome = turn.get("status") or "unknown"
             error = turn.get("error") or {}

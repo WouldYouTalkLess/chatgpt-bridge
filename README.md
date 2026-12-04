@@ -15,6 +15,7 @@ This is an unofficial local-first bridge. It is not an OpenAI API wrapper, and i
 - Let ChatGPT web ask local Codex to run project-scoped edits, shell commands, and tests.
 - Let users choose between a safer restricted mode and a powerful full delegate mode.
 - Help installers detect broken tunnels, stale ChatGPT app URLs, and unstable quick tunnels without printing secrets.
+- Monitor Codex tasks and background jobs over SSH on macOS. [Terminal client](terminal/README.md)
 
 ## Core Idea
 
@@ -267,6 +268,7 @@ pytest
 - 让 ChatGPT 网页端把项目修改、命令或测试任务交给本地 Codex。
 - 让用户在安全的 restricted 模式和强力的 full delegate 模式之间选择。
 - 帮安装者诊断坏掉的 tunnel、ChatGPT app 旧 URL、以及不稳定 quick tunnel，同时不打印 secret。
+- 在 macOS 上通过 SSH 查看 Codex 任务和后台作业。 [终端客户端](terminal/README.md)
 
 ## 核心思路
 

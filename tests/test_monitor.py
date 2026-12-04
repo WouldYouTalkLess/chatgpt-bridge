@@ -70,6 +70,23 @@ def test_monitor_returns_only_currently_authorized_read_only_metadata(tmp_path, 
                     "private job output",
                 ),
             )
+            message = f"公开进展 {config.auth_token}" if number == 1 else "unauthorized progress"
+            db.executemany(
+                "INSERT INTO events(task,at,kind,data) VALUES(?,?,'message',?)",
+                [
+                    (task, stamp, canonical({"phase": "commentary", "offset": 0, "text": message})),
+                    (
+                        task,
+                        stamp,
+                        canonical({"phase": "commentary", "offset": 4000, "text": "tail"}),
+                    ),
+                    (
+                        task,
+                        stamp,
+                        canonical({"phase": "final_answer", "offset": 0, "text": "result"}),
+                    ),
+                ],
+            )
     client = TestClient(create_app(gateway))
     headers = {"Authorization": f"Bearer {config.auth_token}"}
     assert client.get(MONITOR_PATH).status_code == 401
@@ -100,12 +117,16 @@ def test_monitor_returns_only_currently_authorized_read_only_metadata(tmp_path, 
     assert snapshot["active_jobs"][0]["job_id"] == "job-1"
     assert snapshot["active_jobs"][0]["task_title"] == "核对 SAE 指标"
     assert snapshot["active_jobs"][0]["project_name"] == "Sionna"
+    assert snapshot["tasks"][0]["activity"] == {
+        "message": {"at": stamp, "text": "公开进展 [REDACTED]"}
+    }
     for private in (
         str(allowed),
         config.auth_token,
         "private task body",
         "private job output",
         "private argv",
+        "unauthorized progress",
     ):
         assert private not in response.text
 
