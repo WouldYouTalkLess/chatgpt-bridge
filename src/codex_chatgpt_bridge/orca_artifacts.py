@@ -43,8 +43,8 @@ def repository(root):
     top = Path(os.fsdecode(git(root, "rev-parse", "--show-toplevel").rstrip(b"\n")))
     if top.resolve() != root or root.resolve() != root:
         raise TaskError("Use the canonical root of the authorized Git checkout")
-    common = git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    return Path(os.fsdecode(common.rstrip(b"\n"))).resolve()
+    common = git(root, "rev-parse", "--git-common-dir")
+    return (root / os.fsdecode(common.rstrip(b"\n"))).resolve()
 
 
 def reviewable(path):
