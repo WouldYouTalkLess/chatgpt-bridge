@@ -194,17 +194,21 @@ codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write --execute
 
 Grant changes in the running service's config file take effect on subsequent tool calls and task permission checks without a service restart. A previously launched process keeps the sandbox it started with.
 
-To let the full-profile MCP connector authorize Git repositories from a chat,
-set the allowed directories in the Bridge TOML configuration:
+To let the full-profile MCP connector authorize existing directories from a chat,
+set the allowed roots in the Bridge TOML configuration:
 
 ```toml
-git_repo_grant_roots = ["/srv/projects"]
+directory_grant_roots = ["/srv/projects"]
 ```
 
-Then ask ChatGPT to authorize the absolute Git checkout root. The
-`grant_git_repo` tool grants read access. Request write and execute explicitly
-for Orca dispatch. The tool preserves existing project approvals, and the
-current `global_read` and `global_file_review` settings continue to apply.
+Then ask ChatGPT to authorize an existing absolute directory within those roots.
+The `grant_directory` tool grants read access. A Git repository is not required.
+Request write and execute explicitly (execute is needed for local Codex
+dispatch). The tool preserves existing project approvals, and the current
+`global_read` and `global_file_review` settings continue to apply. Private
+host paths, Git metadata, and directories outside the allowed roots remain protected.
+The former `git_repo_grant_roots` configuration key is accepted for compatibility
+when `directory_grant_roots` is absent; subsequent config saves use the new key.
 An empty list disables new grants through this tool. Refresh the plugin tool
 list to discover the tool after configuring a root.
 
@@ -243,6 +247,7 @@ codex-chatgpt-bridge disable-codex-tasks
 - `bridge_status`: check bridge health and available capabilities.
 - `set_bridge_mode`: switch between restricted grants and full delegate mode.
 - `grant_path`: add a persisted read, write, or execute grant from ChatGPT.
+- `grant_directory`: add a persistent grant for an existing directory within locally configured grant roots.
 - `revoke_grant`: remove a persisted grant from ChatGPT.
 - `list_grants`: show approved directories and permissions.
 - `search_files`: search readable grants with ripgrep.
@@ -461,6 +466,16 @@ codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write --execute
 
 更新运行中服务的配置文件后，后续工具调用和任务权限检查会读取最新的项目授权，无需重启服务。已经启动的进程沿用启动时的沙箱权限。
 
+要在 ChatGPT 对话中通过 MCP 授权普通文件夹或 Git 仓库，在 Bridge TOML 中设置允许授权的目录范围：
+
+```toml
+directory_grant_roots = ["/srv/projects"]
+```
+
+`grant_directory` 接收该范围内已存在目录的绝对路径，默认只读，写入与执行必须明确请求。
+原有授权和敏感路径保护保持不变。旧配置项 `git_repo_grant_roots` 在新配置项未设置时仍可读取，
+后续保存时自动使用新名称。空列表关闭该工具。
+
 每个授权可以包含：
 
 - `read`：搜索和读取文件。
@@ -496,6 +511,7 @@ codex-chatgpt-bridge disable-codex-tasks
 - `bridge_status`：查看 bridge 健康状态和可用能力。
 - `set_bridge_mode`：在 restricted 和 full delegate 之间切换。
 - `grant_path`：从 ChatGPT 添加持久化读、写或执行授权。
+- `grant_directory`：在本地配置允许的范围内，给已存在的普通文件夹或 Git 仓库添加持久化授权。
 - `revoke_grant`：从 ChatGPT 删除持久化授权。
 - `list_grants`：查看已授权目录和权限。
 - `search_files`：用 ripgrep 搜索可读授权目录。

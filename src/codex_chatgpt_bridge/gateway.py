@@ -118,11 +118,11 @@ class LocalGateway(TaskService):
             + (list(HISTORY_TOOLS) if self.history.projects else []),
         }
 
-    def git_repo_grants_enabled(self, config: BridgeConfig) -> bool:
+    def directory_grants_enabled(self, config: BridgeConfig) -> bool:
         return (
             self._config.trust_mode == config.trust_mode == "restricted"
             and self._config.tool_profile == config.tool_profile == "full"
-            and bool(config.git_repo_grant_roots)
+            and bool(config.directory_grant_roots)
         )
 
     def _visible_tool_names(self, config: BridgeConfig) -> list[str]:
@@ -141,8 +141,8 @@ class LocalGateway(TaskService):
                     "write_file",
                 ]
             )
-            if self.git_repo_grants_enabled(config):
-                names.append("grant_git_repo")
+            if self.directory_grants_enabled(config):
+                names.append("grant_directory")
         if self._config.enable_codex_tasks:
             names.extend(task_names(self._config.tool_profile, config.orca_configured))
         return names
@@ -232,52 +232,58 @@ class LocalGateway(TaskService):
         before, after = self._update_runtime_config(change)
         return {"path": str(resolved), "removed": len(after.grants) < len(before.grants)}
 
-    async def grant_git_repo(
+    async def grant_directory(
         self, *, path: str, write: bool = False, execute: bool = False
     ) -> JsonObject:
-        """Apply an additive grant to a Git checkout in the operator's approved directory."""
-        return await asyncio.to_thread(self._grant_git_repo, path, write, execute)
+        """Apply an additive grant to an existing directory within the approved roots."""
+        return await asyncio.to_thread(self._grant_directory, path, write, execute)
 
-    def _grant_git_repo(self, path: str, write: bool, execute: bool) -> JsonObject:
+    def _grant_directory(self, path: str, write: bool, execute: bool) -> JsonObject:
         try:
             raw = Path(path).expanduser()
         except RuntimeError:
-            raise BridgeError("Git repository path is unavailable") from None
+            raise BridgeError("Directory path is unavailable") from None
         if not raw.is_absolute():
-            raise BridgeError("Supply the absolute path of the Git checkout root")
+            raise BridgeError("Supply an absolute directory path")
         granted = None
 
         def change(config: BridgeConfig) -> BridgeConfig:
             nonlocal granted
-            if not self.git_repo_grants_enabled(config):
-                raise BridgeError("Git repository grants are managed locally")
+            if not self.directory_grants_enabled(config):
+                raise BridgeError("Directory grants are managed locally")
             try:
                 root = raw.resolve(strict=True)
             except (OSError, RuntimeError, ValueError):
-                raise BridgeError("Git repository path is unavailable") from None
-            if not any(root.is_relative_to(base) for base in config.git_repo_grant_roots):
-                raise BridgeError("Git repository is outside the approved project directories")
+                raise BridgeError("Directory path is unavailable") from None
+            if not any(root.is_relative_to(base) for base in config.directory_grant_roots):
+                raise BridgeError("Directory is outside the approved grant roots")
             state_paths = set(self.private_state_paths())
             excluded = read_exclusions(config) | state_paths
             if (
                 not root.is_dir()
                 or is_sensitive_path(root)
+                or any(part in {".git", ".codex", ".agents"} for part in root.parts)
                 or private_global_path(root, excluded)
                 or any(p.is_relative_to(root) for p in state_paths)
             ):
-                raise BridgeError("This path cannot receive a Git repository grant")
-            try:
-                common = repository(root)
-            except TaskError:
-                raise BridgeError("Supply the root directory of an existing Git checkout") from None
-            if private_global_path(common, excluded) or not any(
-                common.is_relative_to(base) for base in config.git_repo_grant_roots
-            ):
-                raise BridgeError("Git metadata is outside the approved project directories")
+                raise BridgeError("This path cannot receive a directory grant")
+
+            # Ordinary folders do not need Git. When granting an actual checkout,
+            # retain the existing protection for linked Git metadata.
+            marker = root / ".git"
+            if marker.exists() or marker.is_symlink():
+                try:
+                    common = repository(root)
+                except TaskError:
+                    raise BridgeError("Unable to validate the Git checkout metadata") from None
+                if private_global_path(common, excluded) or not any(
+                    common.is_relative_to(base) for base in config.directory_grant_roots
+                ):
+                    raise BridgeError("Git metadata is outside the approved grant roots")
 
             existing = self._matching_grant(root, config.grants)
             if existing and not existing.read:
-                raise BridgeError("The local policy denies access to this repository")
+                raise BridgeError("The local policy denies access to this directory")
             if existing and existing.resolved_path == root:
                 granted = existing.model_copy(
                     update={

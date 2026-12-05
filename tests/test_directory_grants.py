@@ -36,7 +36,7 @@ def site(tmp_path):
         global_read=True,
         global_file_review=True,
         enable_codex_tasks=True,
-        git_repo_grant_roots=[projects],
+        directory_grant_roots=[projects],
         grants=[
             BridgeGrant(
                 path=existing,
@@ -72,12 +72,12 @@ def site(tmp_path):
 def test_mcp_grant_retains_global_read_and_approval_settings(site):
     _, repo, existing, config_path, rpc, call = site
     tools = {tool["name"]: tool for tool in rpc("tools/list")["result"]["tools"]}
-    assert "grant_path" not in tools and "revoke_grant" not in tools
-    assert not tools["grant_git_repo"]["annotations"]["readOnlyHint"]
-    assert "grant_git_repo" in call("bridge_status")["tools"]
+    assert {"grant_path", "revoke_grant", "grant_git_repo"}.isdisjoint(tools)
+    assert not tools["grant_directory"]["annotations"]["readOnlyHint"]
+    assert "grant_directory" in call("bridge_status")["tools"]
 
     requested = {"path": str(existing), "write": True, "execute": True}
-    result = call("grant_git_repo", **requested)
+    result = call("grant_directory", **requested)
     assert result == {
         "changed": True,
         "grant": {
@@ -89,14 +89,14 @@ def test_mcp_grant_retains_global_read_and_approval_settings(site):
             "review_write_paths": ["review"],
         },
     }
-    assert call("grant_git_repo", path=str(existing)) == {**result, "changed": False}
+    assert call("grant_directory", path=str(existing)) == {**result, "changed": False}
     session = call("codex_session_start", cwd=str(existing), permission_level="repo_edit")
     assert session.get("approval_mode") == "auto_review", session
 
     assert (
         call("codex_session_start", cwd=str(repo), permission_level="repo_edit")["code"] == -32000
     )
-    new_grant = call("grant_git_repo", path=str(repo), write=True, execute=True)
+    new_grant = call("grant_directory", path=str(repo), write=True, execute=True)
     assert new_grant["grant"]["path"] == str(repo), new_grant
     assert call("codex_session_start", cwd=str(repo), permission_level="repo_edit")[
         "bridge_session_id"
@@ -107,36 +107,85 @@ def test_mcp_grant_retains_global_read_and_approval_settings(site):
     assert updated.grants[0].default_approval_mode == "auto_review"
 
 
-def test_mcp_rejects_paths_outside_allowed_git_checkouts(site):
+def test_mcp_grants_plain_directory_and_nested_folder(site):
+    _, repo, _, config_path, _, call = site
+    plain = repo.parent / "plain"
+    plain.mkdir()
+    file = plain / "notes.txt"
+    file.write_text("original", encoding="utf-8")
+    assert call("write_file", path=str(file), content="modified")["code"] == -32000
+
+    result = call("grant_directory", path=str(plain))
+    assert result["grant"]["read"] is True
+    assert result["grant"]["write"] is False
+    assert result["grant"]["execute"] is False
+    assert call("read_file", path=str(file))["text"] == "original"
+    assert call("write_file", path=str(file), content="modified")["code"] == -32000
+
+    result = call("grant_directory", path=str(plain), write=True)
+    assert result["grant"]["write"] is True
+    assert result["grant"]["execute"] is False
+    assert call("write_file", path=str(file), content="modified")["bytes"] == 8
+    assert file.read_text(encoding="utf-8") == "modified"
+    assert call("grant_directory", path=str(plain)) == {**result, "changed": False}
+    assert call("codex_session_start", cwd=str(plain))["code"] == -32000
+    call("grant_directory", path=str(plain), execute=True)
+    assert call("codex_session_start", cwd=str(plain), permission_level="local_file_write")[
+        "bridge_session_id"
+    ]
+
+    subdir = repo / "subdir"
+    subdir.mkdir()
+    assert call("grant_directory", path=str(subdir), write=True)["grant"]["path"] == str(subdir)
+    grants = {grant.resolved_path: grant for grant in load_config(config_path).grants}
+    assert grants[plain].read and grants[plain].write and grants[plain].execute
+    assert grants[subdir].write and not grants[subdir].execute
+
+
+def test_mcp_rejects_paths_outside_allowed_directories_and_protected_paths(site):
     root, repo, _, config_path, _, call = site
     outside = create_repo(root / "projects-other")
     symlink = repo.parent / "link"
     symlink.symlink_to(outside, target_is_directory=True)
-    subdir = repo / "subdir"
-    subdir.mkdir()
-    not_git = repo.parent / "plain"
-    not_git.mkdir()
     worktree = repo.parent / "worktree"
     git(outside, "worktree", "add", "--detach", str(worktree), "HEAD")
     excluded = create_repo(repo.parent / "excluded")
     denied = create_repo(repo.parent / "denied")
+    sensitive = repo.parent / ".ssh"
+    sensitive.mkdir()
+    agents = repo / ".agents"
+    agents.mkdir()
+    missing = repo.parent / "missing"
     config = load_config(config_path)
     config.global_read_exclude = [excluded]
     config.grants.append(BridgeGrant(path=denied, read=False))
     save_config(config, config_path)
 
-    for path in (outside, symlink, subdir, not_git, worktree, excluded, denied, Path("repo")):
-        result = call("grant_git_repo", path=str(path), write=True, execute=True)
+    for path in (
+        outside,
+        symlink,
+        repo / "main.py",
+        repo / ".git",
+        sensitive,
+        agents,
+        missing,
+        worktree,
+        excluded,
+        denied,
+        Path("repo"),
+    ):
+        result = call("grant_directory", path=str(path), write=True, execute=True)
         assert result["code"] == -32000, (path, result)
-    assert call("grant_git_repo", path=str(repo), write="true")["code"] == -32602
+    assert call("grant_directory", path=str(repo), write="true")["code"] == -32602
+    assert call("grant_git_repo", path=str(repo))["code"] == -32602
     assert load_config(config_path) == config
 
 
 def test_mcp_disables_chat_grants_when_operator_removes_roots(site):
     _, repo, _, config_path, rpc, call = site
     config = load_config(config_path)
-    config.git_repo_grant_roots = []
+    config.directory_grant_roots = []
     save_config(config, config_path)
-    assert "grant_git_repo" not in {tool["name"] for tool in rpc("tools/list")["result"]["tools"]}
-    assert call("grant_git_repo", path=str(repo))["code"] == -32602
+    assert "grant_directory" not in {tool["name"] for tool in rpc("tools/list")["result"]["tools"]}
+    assert call("grant_directory", path=str(repo))["code"] == -32602
     assert load_config(config_path) == config

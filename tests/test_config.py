@@ -70,6 +70,25 @@ def test_full_delegate_trust_mode_roundtrip(tmp_path: Path) -> None:
     assert loaded.tool_profile == "delegate"
 
 
+def test_legacy_git_repo_grant_roots_migrate_to_directory_grant_roots(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(f'git_repo_grant_roots = ["{tmp_path}"]\n', encoding="utf-8")
+    config = load_config(config_path)
+    assert config.directory_grant_roots == [tmp_path]
+    save_config(config, config_path)
+    persisted = config_path.read_text(encoding="utf-8")
+    assert "directory_grant_roots" in persisted
+    assert "git_repo_grant_roots" not in persisted
+    assert load_config(config_path) == config
+
+    # An explicit new setting wins over a legacy key, including when disabled.
+    config_path.write_text(
+        f'git_repo_grant_roots = ["{tmp_path}"]\ndirectory_grant_roots = []\n',
+        encoding="utf-8",
+    )
+    assert load_config(config_path).directory_grant_roots == []
+
+
 def test_failed_config_replace_preserves_current_grants(tmp_path: Path, monkeypatch) -> None:
     path = tmp_path / "config.toml"
     original = BridgeConfig()
