@@ -155,7 +155,7 @@ class OrcaNative:
         liveness = None
         if reply.get("ok") and types == "worker_done" and summary["status"] == "empty":
             show = await self.command(
-                "orchestration", "worker-show", "--dispatch", self.dispatch_id
+                "orchestration", "worker-show", "--dispatch", self.dispatch_id, "--full"
             )
             observation = (show.get("result") or {}).get("observation") or {}
             liveness = "active" if observation.get("status") == "live" else "unknown"

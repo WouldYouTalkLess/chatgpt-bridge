@@ -16,6 +16,7 @@ from .task_store import TaskError, canonical, digest, now
 from .task_worker import Uncertain
 
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
+WORKER_CAPABILITY = re.compile(r"\bdcap_[A-Za-z0-9_.-]+")
 POLL_SECONDS = 2
 
 
@@ -123,13 +124,19 @@ def output_text(value):
     if isinstance(value, list):
         return "\n".join(filter(None, map(output_text, value)))
     if isinstance(value, dict):
-        if value.get("type") in {"reasoning", "thinking", "analysis"}:
+        if value.get("role") in {"system", "developer", "user"} or value.get("type") in {
+            "reasoning",
+            "thinking",
+            "analysis",
+            "tool-call",
+        }:
             return ""
         for key in (
             "text",
             "lines",
             "tail",
             "messages",
+            "blocks",
             "output",
             "content",
             "body",
@@ -341,13 +348,18 @@ class OrcaWorker:
                     source = data.get("source")
                     if source not in {"terminal", "transcript", "archive"}:
                         source = default_source
-                    return text, source, bool(data.get("truncated") or data.get("limited"))
+                    clipped = bool(
+                        data.get("truncated")
+                        or data.get("limited")
+                        or data.get("contentComplete") is False
+                    )
+                    return text, source, clipped
         return None
 
     async def capture_output(self, task, sink):
         if output := await self.read_output():
             text, source, truncated = output
-            text = sink.redact(text)
+            text = sink.redact(WORKER_CAPABILITY.sub("[REDACTED]", text))
             bounded = text[-32000:]
             capture = {
                 "source": source,
