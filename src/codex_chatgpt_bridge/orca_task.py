@@ -10,6 +10,7 @@ import secrets
 from contextlib import suppress
 from pathlib import Path
 
+from . import __version__
 from .orca_artifacts import capture_snapshot, denied_paths, git, repository
 from .orca_native import OrcaNative
 from .task_store import TaskError, canonical, digest, now
@@ -53,7 +54,7 @@ class OrcaClient:
                 {
                     "protocolVersion": "2025-11-25",
                     "capabilities": {},
-                    "clientInfo": {"name": "codex-chatgpt-bridge", "version": "0.7.4"},
+                    "clientInfo": {"name": "codex-chatgpt-bridge", "version": __version__},
                 },
                 timeout=15,
             )

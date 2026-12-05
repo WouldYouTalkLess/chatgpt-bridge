@@ -194,6 +194,20 @@ codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write --execute
 
 Grant changes in the running service's config file take effect on subsequent tool calls and task permission checks without a service restart. A previously launched process keeps the sandbox it started with.
 
+To let the full-profile MCP connector authorize Git repositories from a chat,
+set the allowed directories in the Bridge TOML configuration:
+
+```toml
+git_repo_grant_roots = ["/srv/projects"]
+```
+
+Then ask ChatGPT to authorize the absolute Git checkout root. The
+`grant_git_repo` tool grants read access. Request write and execute explicitly
+for Orca dispatch. The tool preserves existing project approvals, and the
+current `global_read` and `global_file_review` settings continue to apply.
+An empty list disables new grants through this tool. Refresh the plugin tool
+list to discover the tool after configuring a root.
+
 Each grant can allow:
 
 - `read`: search and read files.

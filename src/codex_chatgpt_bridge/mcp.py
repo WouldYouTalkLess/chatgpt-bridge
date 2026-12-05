@@ -22,7 +22,7 @@ from .monitor import MAX_RESPONSE, MONITOR_PATH, monitor_overview
 from .task_http import RequestAudit
 from .task_service import REQUEST_ID
 from .task_store import TaskError, audit, digest
-from .task_tools import TOOLS, definitions, task_names
+from .task_tools import TOOLS, Inputs, PathArg, definitions, task_names
 
 JsonObject = dict[str, Any]
 
@@ -34,6 +34,12 @@ class JsonRpcRequest(BaseModel):
     id: int | str | None = None
     method: str
     params: JsonObject = Field(default_factory=dict)
+
+
+class GitRepoGrantArgs(Inputs):
+    path: PathArg
+    write: bool = False
+    execute: bool = False
 
 
 def create_app(gateway: LocalGateway) -> FastAPI:
@@ -110,6 +116,7 @@ async def call_tool(gateway: LocalGateway, params: JsonObject) -> JsonObject:
         "bridge_status": gateway.bridge_status,
         "set_bridge_mode": gateway.set_bridge_mode,
         "grant_path": gateway.grant_path,
+        "grant_git_repo": gateway.grant_git_repo,
         "revoke_grant": gateway.revoke_grant,
         "list_grants": gateway.list_grants,
         "search_files": gateway.search_files,
@@ -126,12 +133,14 @@ async def call_tool(gateway: LocalGateway, params: JsonObject) -> JsonObject:
                 "codex_history_search": gateway.history.search,
             }
         )
+    cfg = gateway.task_config()
     visible_names = visible_tool_names(
         gateway.config.enable_codex_tasks,
         tool_profile=gateway.config.tool_profile,
         history_enabled=bool(gateway.history.projects),
         local_grant_admin=gateway.config.global_read,
-        orca_enabled=gateway.task_config().orca_configured,
+        orca_enabled=cfg.orca_configured,
+        git_repo_grants_enabled=gateway.git_repo_grants_enabled(cfg),
     )
     handlers = {
         tool_name: handler for tool_name, handler in handlers.items() if tool_name in visible_names
@@ -140,9 +149,12 @@ async def call_tool(gateway: LocalGateway, params: JsonObject) -> JsonObject:
     if handler is None:
         raise ValueError(f"unknown tool: {name}")
     schema = TOOLS.get(name) or HISTORY_TOOLS.get(name)
+    input_model = GitRepoGrantArgs if name == "grant_git_repo" else None
     if schema:
+        input_model = schema[0]
+    if input_model:
         try:
-            arguments = schema[0].model_validate(arguments).model_dump()
+            arguments = input_model.model_validate(arguments).model_dump()
         except ValidationError:
             raise ValueError(f"Invalid arguments for {name}; see its input schema") from None
     structured = await handler(**arguments)
@@ -160,6 +172,7 @@ async def _handle_mcp_request(
 ) -> JSONResponse:
     try:
         if request.method == "tools/list":
+            cfg = gateway.task_config()
             result = {
                 "tools": tool_definitions(
                     gateway.config.enable_codex_tasks,
@@ -167,7 +180,8 @@ async def _handle_mcp_request(
                     tool_profile=gateway.config.tool_profile,
                     history_enabled=bool(gateway.history.projects),
                     local_grant_admin=gateway.config.global_read,
-                    orca_enabled=gateway.task_config().orca_configured,
+                    orca_enabled=cfg.orca_configured,
+                    git_repo_grants_enabled=gateway.git_repo_grants_enabled(cfg),
                 )
             }
         elif request.method == "tools/call":
@@ -176,7 +190,10 @@ async def _handle_mcp_request(
                 "rpc_received",
                 request_id=REQUEST_ID.get(),
                 rpc_id_hash=digest(str(request.id)),
-                tool=tool_name if isinstance(tool_name, str) and tool_name in TOOLS else "other",
+                tool=tool_name
+                if isinstance(tool_name, str)
+                and (tool_name in TOOLS or tool_name == "grant_git_repo")
+                else "other",
             )
             result = await call_tool(gateway, request.params)
         elif request.method == "initialize":
@@ -204,6 +221,7 @@ def tool_definitions(
     history_enabled: bool = False,
     local_grant_admin: bool = False,
     orca_enabled: bool = False,
+    git_repo_grants_enabled: bool = False,
 ) -> list[JsonObject]:
     """Return tool schemas visible to ChatGPT."""
 
@@ -269,6 +287,17 @@ def tool_definitions(
                 "required": ["path"],
                 "additionalProperties": False,
             },
+            "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
+        },
+        {
+            "name": "grant_git_repo",
+            "title": "Authorize a Git repository",
+            "description": (
+                "Grant persistent read access to an absolute Git checkout root in approved "
+                "project directories. Use only when the user explicitly asks to authorize that "
+                "repository. Set write or execute only when requested. Existing approvals remain."
+            ),
+            "inputSchema": GitRepoGrantArgs.model_json_schema(),
             "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
         },
         {
@@ -343,6 +372,7 @@ def tool_definitions(
         history_enabled=history_enabled,
         local_grant_admin=local_grant_admin,
         orca_enabled=orca_enabled,
+        git_repo_grants_enabled=git_repo_grants_enabled,
     )
     tools = [tool for tool in tools if tool["name"] in names]
     for tool in tools:
@@ -368,6 +398,7 @@ def visible_tool_names(
     history_enabled: bool = False,
     local_grant_admin: bool = False,
     orca_enabled: bool = False,
+    git_repo_grants_enabled: bool = False,
 ) -> set[str]:
     """Return the tool names visible to ChatGPT for the selected profile."""
 
@@ -384,6 +415,8 @@ def visible_tool_names(
                 "write_file",
             }
         )
+        if git_repo_grants_enabled:
+            names.add("grant_git_repo")
     if enable_codex_tasks:
         names.update(task_names(tool_profile, orca_enabled))
     if local_grant_admin:

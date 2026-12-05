@@ -13,7 +13,7 @@ from secrets import token_urlsafe
 from tempfile import NamedTemporaryFile
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 ApprovalMode = Literal["never", "auto_review"]
 TrustMode = Literal["restricted", "full_delegate"]
@@ -57,6 +57,7 @@ class BridgeConfig(BaseModel):
     global_read: bool = False
     global_file_review: bool = False
     global_read_exclude: list[Path] = Field(default_factory=list)
+    git_repo_grant_roots: list[Path] = Field(default_factory=list)
     enable_codex_tasks: bool = False
     conda_read_prefixes: list[Path] = Field(default_factory=list)
     history_projects: list[Path] = Field(default_factory=list)
@@ -67,6 +68,21 @@ class BridgeConfig(BaseModel):
     @property
     def orca_configured(self) -> bool:
         return bool(self.orca_cli_command or self.orca_mcp_command)
+
+    @field_validator("git_repo_grant_roots")
+    @classmethod
+    def validate_git_repo_grant_roots(cls, roots: list[Path]) -> list[Path]:
+        paths = []
+        for raw in roots:
+            try:
+                path = raw.expanduser()
+                canonical = path.resolve()
+            except (OSError, RuntimeError, ValueError) as error:
+                raise ValueError("git_repo_grant_roots contains an unavailable path") from error
+            if not path.is_absolute() or path == Path("/") or path != canonical:
+                raise ValueError("git_repo_grant_roots requires canonical absolute directories")
+            paths.append(path)
+        return paths
 
     @model_validator(mode="after")
     def validate_global_access(self):
@@ -245,6 +261,12 @@ def _to_toml(config: BridgeConfig) -> str:
         lines.append(f"orca_cli_command = {_quote(config.orca_cli_command)}")
     if not config.orca_accept_tasks:
         lines.append("orca_accept_tasks = false")
+    if config.git_repo_grant_roots:
+        lines.append(
+            "git_repo_grant_roots = ["
+            + ", ".join(_quote(str(path)) for path in config.git_repo_grant_roots)
+            + "]"
+        )
     for grant in config.grants:
         lines.append("[[grants]]")
         lines.append(f"path = {_quote(str(grant.resolved_path))}")
