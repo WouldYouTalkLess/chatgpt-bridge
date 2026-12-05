@@ -50,6 +50,7 @@ class BridgeConfig(BaseModel):
     tool_profile: ToolProfile = "full"
     codex_executable: str = "codex"
     orca_mcp_command: list[str] = Field(default_factory=list)
+    orca_cli_command: str | None = Field(None, min_length=1)
     orca_accept_tasks: bool = True
     task_network_access: bool = False
     task_private_network_access: bool = False
@@ -63,10 +64,16 @@ class BridgeConfig(BaseModel):
     max_write_chars: int = 400_000
     grants: list[BridgeGrant] = Field(default_factory=list)
 
+    @property
+    def orca_configured(self) -> bool:
+        return bool(self.orca_cli_command or self.orca_mcp_command)
+
     @model_validator(mode="after")
     def validate_global_access(self):
         if any(not argument or "\x00" in argument for argument in self.orca_mcp_command):
             raise ValueError("orca_mcp_command requires nonempty argv elements")
+        if self.orca_cli_command is not None and "\x00" in self.orca_cli_command:
+            raise ValueError("orca_cli_command must be an executable path")
         if self.global_file_review and not self.global_read:
             raise ValueError("global_file_review requires restricted global_read")
         if self.global_read:
@@ -234,6 +241,8 @@ def _to_toml(config: BridgeConfig) -> str:
         lines.append(
             "orca_mcp_command = [" + ", ".join(_quote(arg) for arg in config.orca_mcp_command) + "]"
         )
+    if config.orca_cli_command:
+        lines.append(f"orca_cli_command = {_quote(config.orca_cli_command)}")
     if not config.orca_accept_tasks:
         lines.append("orca_accept_tasks = false")
     for grant in config.grants:

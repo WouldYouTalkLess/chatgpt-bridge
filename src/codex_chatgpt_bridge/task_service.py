@@ -50,7 +50,7 @@ class TaskService:
 
         def orca_from_config():
             cfg = self.task_config()
-            return OrcaWorker(cfg.orca_mcp_command, self.task_store)
+            return OrcaWorker(cfg.orca_mcp_command, self.task_store, cli=cfg.orca_cli_command)
 
         self.project_jobs = ProjectJobs(self)
         self.runtime = TaskRuntime(
@@ -188,7 +188,7 @@ class TaskService:
             )
             if operation == "orca":
                 config = self.task_config()
-                if not config.orca_mcp_command or not config.orca_accept_tasks:
+                if not config.orca_configured or not config.orca_accept_tasks:
                     raise TaskError("Orca is not accepting new tasks")
                 return {**scope, "backend": "orca"}
             cfg = self.task_config()

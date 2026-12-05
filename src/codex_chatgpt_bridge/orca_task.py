@@ -11,6 +11,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from .orca_artifacts import capture_snapshot, denied_paths, git, repository
+from .orca_native import OrcaNative
 from .task_store import TaskError, canonical, digest, now
 from .task_worker import Uncertain
 
@@ -143,8 +144,10 @@ def output_text(value):
 
 
 class OrcaWorker:
-    def __init__(self, command, store):
-        self.client = OrcaClient(command)
+    def __init__(self, command, store, *, cli=None):
+        self.legacy = OrcaClient(command)
+        self.native = OrcaNative(cli) if cli else None
+        self.client = self.native or self.legacy
         self.store = store
         self.receipt = {}
         self.attached = False
@@ -172,6 +175,7 @@ class OrcaWorker:
             "name": name,
             "base_commit": base,
             "repository": str(common),
+            "transport": "cli" if self.client is self.native else "mcp",
         }
         with self.store.transaction() as db:
             db.execute(
@@ -193,11 +197,11 @@ class OrcaWorker:
                 setup="skip",
                 baseBranch=base,
             )
-        except TaskError:
+        except (TaskError, TimeoutError):
             raise Uncertain(
                 "Orca may have accepted the dispatch; inspect it before retrying"
             ) from None
-        for key in ("run_id", "task_id", "dispatch_id", "terminal_handle"):
+        for key in ("run_id", "task_id", "dispatch_id", "terminal_handle", "coordinator_handle"):
             value = response.get(key)
             if isinstance(value, str) and SAFE_ID.fullmatch(value):
                 self.receipt[key] = value
@@ -328,7 +332,7 @@ class OrcaWorker:
                     timeoutMs=15000,
                     timeout=20,
                 )
-            except TaskError:
+            except (TaskError, TimeoutError):
                 continue
             envelope = answer.get("envelope") or {}
             if envelope.get("ok") is True:
@@ -402,6 +406,14 @@ class OrcaWorker:
         row = self.recorded(task["id"])
         if row is not None:
             self.receipt = json.loads(row["receipt"])
+            if self.receipt.get("transport") == "cli":
+                if self.native is None:
+                    raise Uncertain("The original Orca CLI transport must be configured")
+                self.client = self.native
+                self.native.coordinator = self.receipt["coordinator_handle"]
+                self.native.dispatch_id = self.receipt["dispatch_id"]
+            else:
+                self.client = self.legacy
             self.dispatch_requested = True
             self.attached = bool(row["attached"])
             if not self.attached:
@@ -421,7 +433,7 @@ class OrcaWorker:
                     task, sink, await self.mailbox(types="status,question,escalation")
                 )
                 self.record_liveness(task, lifecycle.get("liveness"))
-            except TaskError:
+            except (TaskError, TimeoutError):
                 failures += 1
                 if failures == 3:
                     self.record_liveness(task, "unavailable")
@@ -432,17 +444,17 @@ class OrcaWorker:
                 await self.capture_output(task, sink)
             await asyncio.sleep(POLL_SECONDS)
 
-    async def release(self):
+    async def release(self, *, stop=False):
         try:
             reply = await self.client.call(
-                "release",
+                "stop" if stop and self.client is self.native else "release",
                 dispatchId=self.receipt["dispatch_id"],
                 terminalHandle=self.receipt["terminal_handle"],
                 taskId=self.receipt["task_id"],
                 timeout=100,
             )
             return reply.get("ok") is True
-        except TaskError:
+        except (TaskError, TimeoutError):
             return False
 
     async def stop(self, task, sink):
@@ -452,11 +464,11 @@ class OrcaWorker:
             self.stopped = not self.dispatch_requested
             return None
         finished = None
-        with suppress(TaskError):
+        with suppress(TaskError, TimeoutError):
             finished = self.completion(task, sink, await self.mailbox(types="worker_done"))
         if finished:
             return await self.collect(task, sink, finished)
-        self.stopped = await self.release()
+        self.stopped = await self.release(stop=True)
         return None
 
     async def close(self):

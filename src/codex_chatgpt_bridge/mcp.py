@@ -131,7 +131,7 @@ async def call_tool(gateway: LocalGateway, params: JsonObject) -> JsonObject:
         tool_profile=gateway.config.tool_profile,
         history_enabled=bool(gateway.history.projects),
         local_grant_admin=gateway.config.global_read,
-        orca_enabled=bool(gateway.task_config().orca_mcp_command),
+        orca_enabled=gateway.task_config().orca_configured,
     )
     handlers = {
         tool_name: handler for tool_name, handler in handlers.items() if tool_name in visible_names
@@ -167,7 +167,7 @@ async def _handle_mcp_request(
                     tool_profile=gateway.config.tool_profile,
                     history_enabled=bool(gateway.history.projects),
                     local_grant_admin=gateway.config.global_read,
-                    orca_enabled=bool(gateway.task_config().orca_mcp_command),
+                    orca_enabled=gateway.task_config().orca_configured,
                 )
             }
         elif request.method == "tools/call":

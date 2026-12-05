@@ -108,7 +108,7 @@ class LocalGateway(TaskService):
             "conda_read_prefixes": [str(p) for p in self._config.conda_read_prefixes],
             "auth_required": True,
             "codex_tasks_enabled": self._config.enable_codex_tasks,
-            "orca_tasks_enabled": self._config.enable_codex_tasks and bool(cfg.orca_mcp_command),
+            "orca_tasks_enabled": self._config.enable_codex_tasks and cfg.orca_configured,
             "task_network_access": cfg.task_network_access,
             "task_private_network_access": cfg.task_network_access
             and cfg.task_private_network_access,
@@ -134,9 +134,7 @@ class LocalGateway(TaskService):
                 ]
             )
         if self._config.enable_codex_tasks:
-            names.extend(
-                task_names(self._config.tool_profile, bool(self.task_config().orca_mcp_command))
-            )
+            names.extend(task_names(self._config.tool_profile, self.task_config().orca_configured))
         return names
 
     async def list_grants(self) -> JsonObject:

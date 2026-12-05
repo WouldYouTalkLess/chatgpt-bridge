@@ -147,13 +147,13 @@ For long jobs, save the task and session IDs returned by the submission. Poll ta
 
 ### Optional Orca dispatch
 
-On the Bridge host, run Orca with orchestration enabled, register the Git project
-in Orca, and configure Codex to launch in the terminal with your chosen Orca
-permissions. Set the local MCP command in the Bridge TOML configuration:
+On the Bridge host, run Orca with orchestration enabled and register the Git
+project in Orca. The Bridge connects directly to modern Orca through its CLI.
+Set the executable in the Bridge TOML configuration:
 
 ```toml
 enable_codex_tasks = true
-orca_mcp_command = ["/absolute/path/to/node", "/absolute/path/to/orca-mcp/server.mjs", "--stdio"]
+orca_cli_command = "/absolute/path/to/orca-ide"
 ```
 
 In restricted mode, grant the project root read, write, and execute access.
@@ -171,9 +171,14 @@ Refresh the MCP tool list in ChatGPT and explicitly use Orca for the task:
 starts a new worktree at the current Git HEAD. The worker uses Orca's permission
 settings. Snapshots report omitted, sensitive, oversized, or unreadable files
 and keep text within bounded pages. Set `orca_accept_tasks = false` to pause new
-Orca submissions while keeping task evidence readable. A restarted Bridge can
-reconnect to a recorded worker when orca-mcp can reload its existing sender and
-ownership state. Configure persistence using the orca-mcp deployment instructions.
+Orca submissions while keeping task evidence readable. Run the Bridge CLI calls
+under the same Orca profile as the daemon. For a custom profile, pass the same
+`ORCA_USER_DATA_PATH` to both processes. A restarted Bridge can reconnect using
+its recorded Orca run and coordinator while that profile is available.
+
+Existing deployments can use the legacy stdio transport through
+`orca_mcp_command`. New submissions use `orca_cli_command` when both are configured.
+Keep the old transport available while legacy tasks are still running.
 
 ## Modes
 
