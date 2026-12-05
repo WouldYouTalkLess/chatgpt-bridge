@@ -80,9 +80,14 @@ class OrcaNative:
             return {"ok": False, "stage": "run-create", "error": created.get("error")}
         sender = ("--from", self.coordinator)
         created = await self.command("orchestration", "run-create", "--objective", name, *sender)
-        run = ((created.get("result") or {}).get("run") or {}).get("id")
+        result = created.get("result") or {}
+        run = result.get("runId") or result.get("id") or (result.get("run") or {}).get("id")
         if not created.get("ok") or not run:
-            return {"ok": False, "stage": "run-create", "error": created.get("error")}
+            return {
+                "ok": False,
+                "stage": "run-create",
+                "error": created.get("error") or "Orca returned no run ID",
+            }
         reply = await self.command(
             "orchestration",
             "worker-start",
