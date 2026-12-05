@@ -114,6 +114,14 @@ CREATE TABLE IF NOT EXISTS project_jobs (
 );
 CREATE INDEX IF NOT EXISTS project_job_state ON project_jobs(state);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS orca_tasks (
+ task TEXT PRIMARY KEY REFERENCES tasks(id), receipt TEXT NOT NULL,
+ attached INTEGER NOT NULL DEFAULT 0, completion TEXT, output TEXT, snapshot TEXT
+);
+CREATE TABLE IF NOT EXISTS orca_messages (
+ task TEXT NOT NULL REFERENCES orca_tasks(task), message TEXT NOT NULL,
+ PRIMARY KEY(task,message)
+);
 """
 
 
@@ -211,7 +219,9 @@ class TaskStore:
     def session(self, db, identifier, owner):
         if identifier == "latest":
             row = db.execute(
-                "SELECT * FROM sessions WHERE owner=? ORDER BY updated DESC,rowid DESC LIMIT 1",
+                "SELECT * FROM sessions WHERE owner=? "
+                "AND coalesce(json_extract(scope,'$.backend'),'codex')='codex' "
+                "ORDER BY updated DESC,rowid DESC LIMIT 1",
                 (owner,),
             ).fetchone()
         else:
@@ -253,6 +263,32 @@ class TaskStore:
 
     def view(self, db, t):
         a = db.execute("SELECT * FROM attempts WHERE id=?", (t["attempt"],)).fetchone()
+        scope = json.loads(t["scope"])
+        orca = {}
+        if scope.get("backend") == "orca":
+            row = db.execute(
+                "SELECT receipt,completion,output IS NOT NULL AS has_output,"
+                "snapshot IS NOT NULL AS has_snapshot FROM orca_tasks WHERE task=?",
+                (t["id"],),
+            ).fetchone()
+            scope["sandbox_mode"] = None
+            orca = {
+                "permission_enforced_by": "orca",
+                "orca": json.loads(row["receipt"]) if row else None,
+                "worker_result": json.loads(row["completion"])
+                if row and row["completion"]
+                else None,
+                "output_available": bool(row and row["has_output"]),
+                "snapshot_available": bool(row and row["has_snapshot"]),
+            }
+            activity = db.execute(
+                "SELECT at,data FROM events WHERE task=? AND kind='orca_liveness' "
+                "ORDER BY seq DESC LIMIT 1",
+                (t["id"],),
+            ).fetchone()
+            if activity:
+                orca["worker_liveness"] = json.loads(activity["data"])["status"]
+                orca["worker_liveness_at"] = activity["at"]
         return {
             "task_id": t["id"],
             "bridge_session_id": t["session"],
@@ -274,7 +310,8 @@ class TaskStore:
             "finished_at": a["finished"] if a else t["updated"] if t["state"] in TERMINAL else None,
             "codex_turn_id": a["native_turn"] if a else None,
             "error": t["reason"],
-            **json.loads(t["scope"]),
+            **scope,
+            **orca,
         }
 
     def event(self, db, t, kind, data=None):
@@ -410,6 +447,11 @@ class TaskStore:
                 if any(conflicts(row, other) for other in [*active, *held, *waiting]):
                     waiting.append(row)
                     continue
+                if json.loads(row["scope"]).get("backend") == "orca" and any(
+                    a["state"] != "interrupted" and json.loads(a["scope"]).get("backend") == "orca"
+                    for a in active
+                ):
+                    continue
                 aid = str(uuid4())
                 when = now()
                 db.execute(
@@ -484,7 +526,8 @@ class TaskStore:
         db.execute("UPDATE sessions SET updated=? WHERE id=?", (when, t["session"]))
         self.event(db, t, state, {"reason": reason} if reason else {})
 
-    def recover(self):
+    def recover(self, *, resume_orca=False):
+        resumed = []
         with self.transaction() as db:
             ids = [
                 r[0]
@@ -494,6 +537,15 @@ class TaskStore:
             ]
             for tid in ids:
                 t = self.task(db, tid)
+                if (
+                    resume_orca
+                    and db.execute(
+                        "SELECT 1 FROM orca_tasks WHERE task=? AND attached=1", (tid,)
+                    ).fetchone()
+                ):
+                    self.event(db, t, "orca_monitor_resumed")
+                    resumed.append(t)
+                    continue
                 self.finish(
                     db,
                     t,
@@ -501,7 +553,7 @@ class TaskStore:
                     reason="Previous worker stopped without a durable outcome; review "
                     "attempt before releasing its lock",
                 )
-            return len(ids)
+        return resumed if resume_orca else len(ids)
 
 
 def conflicts(left, right):

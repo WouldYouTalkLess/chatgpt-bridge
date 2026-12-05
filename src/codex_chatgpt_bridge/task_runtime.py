@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import json
 import os
 import sqlite3
 from contextlib import suppress
+from datetime import UTC, datetime
 
 from .task_store import TaskError, audit, canonical, now
 from .task_worker import AppWorker, Uncertain, process_identity
@@ -136,12 +138,22 @@ class AttemptSink:
 
 
 class TaskRuntime:
-    def __init__(self, store, authorize, redact, *, worker_factory=AppWorker, start_job=None):
+    def __init__(
+        self,
+        store,
+        authorize,
+        redact,
+        *,
+        worker_factory=AppWorker,
+        orca_worker_factory=None,
+        start_job=None,
+    ):
         self.store = store
         self.authorize = authorize
         self.redact = redact
         self.start_job = start_job
         self.worker_factory = worker_factory
+        self.orca_worker_factory = orca_worker_factory
         self.dispatcher = None
         self.jobs = set()
         self.wake = asyncio.Event()
@@ -169,7 +181,11 @@ class TaskRuntime:
                     break
                 except BlockingIOError:
                     await asyncio.sleep(0.5)
-            self.store.recover()
+            if self.orca_worker_factory:
+                for task in self.store.recover(resume_orca=True):
+                    self.start_attempt(task)
+            else:
+                self.store.recover()
             while True:
                 self.wake.clear()
                 while len(self.jobs) < 2:
@@ -180,11 +196,7 @@ class TaskRuntime:
                         break
                     if not task:
                         break
-                    job = asyncio.create_task(
-                        self.execute(task), name="bridge-attempt-" + task["attempt"]
-                    )
-                    self.jobs.add(job)
-                    job.add_done_callback(self.retired)
+                    self.start_attempt(task)
                 with suppress(TimeoutError):
                     await asyncio.wait_for(self.wake.wait(), 0.25)
         finally:
@@ -194,6 +206,11 @@ class TaskRuntime:
                 await asyncio.gather(*self.jobs, return_exceptions=True)
             os.close(fd)
 
+    def start_attempt(self, task):
+        job = asyncio.create_task(self.execute(task), name="bridge-attempt-" + task["attempt"])
+        self.jobs.add(job)
+        job.add_done_callback(self.retired)
+
     def retired(self, job):
         self.jobs.discard(job)
         if not job.cancelled() and job.exception() is not None:
@@ -201,6 +218,9 @@ class TaskRuntime:
         self.wake.set()
 
     async def execute(self, t):
+        if json.loads(t["scope"]).get("backend") == "orca":
+            await self.execute_orca(t)
+            return
         sink = AttemptSink(self, t)
         worker = self.worker_factory()
         runner = None
@@ -260,3 +280,80 @@ class TaskRuntime:
             with self.store.transaction() as db:
                 current = self.store.task(db, t["id"])
                 self.store.finish(db, current, state, reason=reason, result=result)
+
+    async def execute_orca(self, task):
+        sink = AttemptSink(self, task)
+        worker = None
+        runner = None
+        state, reason, result = "interrupted", "Orca outcome is unconfirmed", None
+        keep_attached = False
+        stop_reason = None
+        try:
+            if self.orca_worker_factory is None:
+                raise TaskError("Orca dispatch is not configured")
+            worker = self.orca_worker_factory()
+            sink.filesystem()
+            with self.store.transaction(False) as db:
+                started = db.execute(
+                    "SELECT started FROM attempts WHERE id=?", (task["attempt"],)
+                ).fetchone()[0]
+            elapsed = (datetime.now(UTC) - datetime.fromisoformat(started)).total_seconds()
+            clock = asyncio.get_running_loop().time
+            deadline = clock() + max(0, task["deadline"] - elapsed)
+            runner = asyncio.create_task(worker.run(task, sink))
+            next_check = clock() + 1
+            while not runner.done():
+                await asyncio.wait({runner}, timeout=0.2)
+                if runner.done() or worker.completed:
+                    continue
+                with self.store.transaction(False) as db:
+                    current = self.store.task(db, task["id"])
+                if current["state"] == "cancelling":
+                    stop_reason = "Cancelled by caller"
+                    break
+                if clock() >= deadline:
+                    stop_reason = "Task execution deadline exceeded"
+                    break
+                if clock() >= next_check:
+                    next_check = clock() + 1
+                    try:
+                        sink.filesystem()
+                    except TaskError:
+                        stop_reason = "Project authorization changed"
+                        break
+            if stop_reason is None:
+                state, reason, result = runner.result()
+        except asyncio.CancelledError:
+            row = worker.recorded(task["id"]) if worker else None
+            keep_attached = bool(row and row["attached"])
+        except Uncertain as exc:
+            reason = str(exc)
+        except TaskError as exc:
+            state, reason = "failed", str(exc)
+        except Exception as exc:
+            state = "interrupted" if worker and worker.dispatch_requested else "failed"
+            reason = "Orca worker error: " + type(exc).__name__
+        finally:
+            if runner is not None and not runner.done():
+                runner.cancel()
+                await asyncio.gather(runner, return_exceptions=True)
+
+        try:
+            if stop_reason is not None and worker:
+                outcome = await worker.stop(task, sink)
+                if outcome is not None:
+                    state, reason, result = outcome
+                elif worker.stopped:
+                    state = "cancelled" if stop_reason == "Cancelled by caller" else "failed"
+                    reason = stop_reason
+                else:
+                    reason = "Orca worker stop is unconfirmed: " + stop_reason
+            if not keep_attached:
+                with self.store.transaction() as db:
+                    current = self.store.task(db, task["id"])
+                    self.store.finish(db, current, state, reason=reason, result=result)
+                if worker and worker.completed and not await worker.release():
+                    sink.output("orca_release_unconfirmed", {})
+        finally:
+            if worker:
+                await worker.close()

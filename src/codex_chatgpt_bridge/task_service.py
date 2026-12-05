@@ -10,6 +10,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from .config import config_write_directory
+from .orca_artifacts import denied_paths, read_snapshot
+from .orca_task import OrcaWorker
 from .project_jobs import ProjectJobs
 from .reviewed_file import FileChange
 from .reviewed_git import GitChange
@@ -46,12 +48,17 @@ class TaskService:
                 private_network_access=cfg.task_private_network_access,
             )
 
+        def orca_from_config():
+            cfg = self.task_config()
+            return OrcaWorker(cfg.orca_mcp_command, self.task_store)
+
         self.project_jobs = ProjectJobs(self)
         self.runtime = TaskRuntime(
             self.task_store,
             self.check_execution,
             self.history.text.redact,
             worker_factory=worker_from_config,
+            orca_worker_factory=orca_from_config,
             start_job=self.project_jobs.start,
         )
 
@@ -169,6 +176,8 @@ class TaskService:
             prompt += "\n\nExpected result:\n" + expected_result
 
         def make_scope(parent):
+            if parent and parent.get("backend") == "orca":
+                raise TaskError("Start a fresh Orca task with orca_task_submit")
             scope = scope_for(
                 parent,
                 cwd=cwd,
@@ -177,6 +186,11 @@ class TaskService:
                 sandbox_mode=sandbox_mode,
                 target_paths=target_paths,
             )
+            if operation == "orca":
+                config = self.task_config()
+                if not config.orca_mcp_command or not config.orca_accept_tasks:
+                    raise TaskError("Orca is not accepting new tasks")
+                return {**scope, "backend": "orca"}
             cfg = self.task_config()
             if (
                 parent is None
@@ -246,6 +260,77 @@ class TaskService:
     async def codex_task_run(self, *, prompt, cwd, sandbox_mode="read_only", **opts):
         return await self._submit(
             operation="run", cwd=cwd, raw_prompt=prompt, sandbox_mode=sandbox_mode, **opts
+        )
+
+    async def orca_task_submit(self, *, cwd, prompt, idempotency_key, execution_timeout_s=7200):
+        if not idempotency_key:
+            raise TaskError("Supply a stable idempotency key")
+        return await self._submit(
+            operation="orca",
+            cwd=cwd,
+            raw_prompt=prompt,
+            permission_level="repo_edit",
+            idempotency_key=idempotency_key,
+            execution_timeout_s=execution_timeout_s,
+        )
+
+    async def orca_task_output(self, *, task_id, cursor=None, limit=8000):
+        return await asyncio.to_thread(self._orca_evidence, task_id, "output", cursor, limit)
+
+    async def codex_task_diff(
+        self, *, task_id, path=None, snapshot_id=None, cursor=None, limit=8000
+    ):
+        return await asyncio.to_thread(
+            self._orca_evidence, task_id, "diff", cursor, limit, path, snapshot_id
+        )
+
+    async def codex_task_read_file(self, *, task_id, path, snapshot_id, cursor=None, limit=8000):
+        return await asyncio.to_thread(
+            self._orca_evidence, task_id, "file", cursor, limit, path, snapshot_id
+        )
+
+    def _orca_evidence(self, task_id, kind, cursor, limit, path=None, snapshot_id=None):
+        store = self.task_store
+        store.setup()
+        with store.transaction(False) as db:
+            task = store.task(db, task_id)
+            scope = json.loads(task["scope"])
+            policy = self.check_scope(scope, inspect=True)
+            if scope.get("backend") != "orca":
+                raise TaskError("This tool requires an Orca task")
+            row = db.execute(
+                "SELECT output,snapshot FROM orca_tasks WHERE task=?", (task_id,)
+            ).fetchone()
+        if kind == "output":
+            if not row or not row["output"]:
+                return {"task_id": task_id, "status": task["state"], "available": False}
+            capture = json.loads(row["output"])
+            text = capture.pop("text")
+            key = f"orca-output-{capture['capture_id']}"
+            start = bookmark(cursor, task_id, key)
+            return {
+                "task_id": task_id,
+                "status": task["state"],
+                "available": True,
+                **capture,
+                "text": text[start : start + limit],
+                "next_cursor": f"{key}.{task_id}.{start + limit}"
+                if start + limit < len(text)
+                else None,
+            }
+        if not row or not row["snapshot"]:
+            return {"task_id": task_id, "status": task["state"], "available": False}
+        snapshot = json.loads(row["snapshot"])
+        return read_snapshot(
+            task_id,
+            snapshot,
+            kind,
+            path,
+            snapshot_id,
+            cursor,
+            limit,
+            bookmark,
+            denied_paths(policy, scope["cwd"]),
         )
 
     async def codex_session_import(self, *, cwd, codex_session_id, idempotency_key, **opts):
@@ -347,7 +432,8 @@ class TaskService:
                     "has_more": len(rows) > limit,
                     "next_cursor": f"events.{task_id}.{end}",
                 }
-            if t["state"] != "succeeded":
+            has_orca_failure = status.get("worker_result") and t["state"] == "failed"
+            if t["state"] != "succeeded" and not has_orca_failure:
                 return {
                     **status,
                     "ready": t["state"] in TERMINAL and t["state"] != "interrupted",
@@ -377,6 +463,12 @@ class TaskService:
             status = store.view(db, task)
             if task["state"] != "interrupted":
                 return status
+            if status.get("backend") == "orca":
+                return {
+                    **status,
+                    "recovery_note": "Inspect the recorded Orca dispatch before retrying or "
+                    "releasing the task",
+                }
             if status.get("approval_mode") == "auto_review":
                 return {
                     **status,

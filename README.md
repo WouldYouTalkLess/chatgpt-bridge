@@ -145,6 +145,36 @@ Expected result: tests pass and the diff contains only the requested change.
 
 For long jobs, save the task and session IDs returned by the submission. Poll task status and read paginated events or results. [Task lifecycle and examples](docs/durable-tasks.md)
 
+### Optional Orca dispatch
+
+On the Bridge host, run Orca with orchestration enabled, register the Git project
+in Orca, and configure Codex to launch in the terminal with your chosen Orca
+permissions. Set the local MCP command in the Bridge TOML configuration:
+
+```toml
+enable_codex_tasks = true
+orca_mcp_command = ["/absolute/path/to/node", "/absolute/path/to/orca-mcp/server.mjs", "--stdio"]
+```
+
+In restricted mode, grant the project root read, write, and execute access.
+Refresh the MCP tool list in ChatGPT and explicitly use Orca for the task:
+
+1. Call `orca_task_submit` with the authorized Git root as `cwd`, a
+   `prompt`, and a stable `idempotency_key`. Save the returned task ID.
+2. Watch the worker in Orca, or use `codex_task_status`, `codex_task_events`,
+   and `orca_task_output`. Orca supplies a bounded transcript or terminal capture.
+3. Read `codex_task_result`, then call `codex_task_diff` without a path for the
+   changed-file list. Pass a relative path and the returned `snapshot_id` to page
+   a diff or read the same frozen source with `codex_task_read_file`.
+
+`codex_delegate` continues to select the built-in Codex executor. Orca dispatch
+starts a new worktree at the current Git HEAD. The worker uses Orca's permission
+settings. Snapshots report omitted, sensitive, oversized, or unreadable files
+and keep text within bounded pages. Set `orca_accept_tasks = false` to pause new
+Orca submissions while keeping task evidence readable. A restarted Bridge can
+reconnect to a recorded worker when orca-mcp can reload its existing sender and
+ownership state. Configure persistence using the orca-mcp deployment instructions.
+
 ## Modes
 
 ### Restricted Mode

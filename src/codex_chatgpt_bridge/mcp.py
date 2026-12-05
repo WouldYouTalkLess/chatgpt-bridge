@@ -131,6 +131,7 @@ async def call_tool(gateway: LocalGateway, params: JsonObject) -> JsonObject:
         tool_profile=gateway.config.tool_profile,
         history_enabled=bool(gateway.history.projects),
         local_grant_admin=gateway.config.global_read,
+        orca_enabled=bool(gateway.task_config().orca_mcp_command),
     )
     handlers = {
         tool_name: handler for tool_name, handler in handlers.items() if tool_name in visible_names
@@ -166,6 +167,7 @@ async def _handle_mcp_request(
                     tool_profile=gateway.config.tool_profile,
                     history_enabled=bool(gateway.history.projects),
                     local_grant_admin=gateway.config.global_read,
+                    orca_enabled=bool(gateway.task_config().orca_mcp_command),
                 )
             }
         elif request.method == "tools/call":
@@ -201,6 +203,7 @@ def tool_definitions(
     tool_profile: ToolProfile = "full",
     history_enabled: bool = False,
     local_grant_admin: bool = False,
+    orca_enabled: bool = False,
 ) -> list[JsonObject]:
     """Return tool schemas visible to ChatGPT."""
 
@@ -339,6 +342,7 @@ def tool_definitions(
         tool_profile=tool_profile,
         history_enabled=history_enabled,
         local_grant_admin=local_grant_admin,
+        orca_enabled=orca_enabled,
     )
     tools = [tool for tool in tools if tool["name"] in names]
     for tool in tools:
@@ -363,6 +367,7 @@ def visible_tool_names(
     tool_profile: ToolProfile = "full",
     history_enabled: bool = False,
     local_grant_admin: bool = False,
+    orca_enabled: bool = False,
 ) -> set[str]:
     """Return the tool names visible to ChatGPT for the selected profile."""
 
@@ -380,7 +385,7 @@ def visible_tool_names(
             }
         )
     if enable_codex_tasks:
-        names.update(task_names(tool_profile))
+        names.update(task_names(tool_profile, orca_enabled))
     if local_grant_admin:
         names.difference_update({"set_bridge_mode", "grant_path", "revoke_grant"})
     if history_enabled:

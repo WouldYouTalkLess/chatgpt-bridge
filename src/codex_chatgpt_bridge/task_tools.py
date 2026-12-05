@@ -114,6 +114,23 @@ class Result(Events):
     limit: int = Field(8000, ge=1, le=16000)
 
 
+class OrcaSubmit(Inputs):
+    cwd: PathArg
+    prompt: Prompt
+    idempotency_key: Key
+    execution_timeout_s: float = Field(7200, gt=0, le=86400)
+
+
+class OrcaDiff(Result):
+    path: PathArg | None = None
+    snapshot_id: ID | None = None
+
+
+class OrcaFile(Result):
+    path: PathArg
+    snapshot_id: ID
+
+
 class JobId(Inputs):
     job_id: ID
 
@@ -124,6 +141,29 @@ class JobLogs(JobId):
 
 
 TOOLS = {
+    "orca_task_submit": (
+        OrcaSubmit,
+        "Dispatch a Codex task through Orca",
+        "Use when the user explicitly chooses Orca. Starts a Codex worker in a new worktree "
+        "with the host's Orca permissions. Reuse the key on retries. Save task_id.",
+    ),
+    "orca_task_output": (
+        Result,
+        "Read Orca worker output",
+        "Read captured Orca output for a task. Use next_cursor to page the current capture; "
+        "omit cursor to inspect the latest output.",
+    ),
+    "codex_task_diff": (
+        OrcaDiff,
+        "Read task changes for review",
+        "Read a fixed Orca task snapshot and the list of changed files. Supply a relative "
+        "path to page that file's diff. Save snapshot_id for codex_task_read_file.",
+    ),
+    "codex_task_read_file": (
+        OrcaFile,
+        "Read a file from a task snapshot",
+        "Read source or tests by relative path and the snapshot_id from codex_task_diff.",
+    ),
     "project_job_status": (
         JobId,
         "Inspect experiment job",
@@ -220,6 +260,9 @@ TOOLS = {
     ),
 }
 READ_ONLY = {
+    "orca_task_output",
+    "codex_task_diff",
+    "codex_task_read_file",
     "project_job_status",
     "project_job_logs",
     "project_job_result",
@@ -231,8 +274,16 @@ READ_ONLY = {
 }
 
 
-def task_names(profile):
-    return [name for name in TOOLS if profile == "full" or name != "codex_task_run"]
+ORCA_TOOLS = {"orca_task_submit", "orca_task_output", "codex_task_diff", "codex_task_read_file"}
+
+
+def task_names(profile, orca_enabled=False):
+    return [
+        name
+        for name in TOOLS
+        if (profile == "full" or name != "codex_task_run")
+        and (orca_enabled or name not in ORCA_TOOLS)
+    ]
 
 
 def definitions():
@@ -252,6 +303,7 @@ def definitions():
                     "codex_session_start",
                     "codex_delegate",
                     "codex_task_run",
+                    "orca_task_submit",
                 },
             },
         }

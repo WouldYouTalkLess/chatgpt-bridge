@@ -49,6 +49,8 @@ class BridgeConfig(BaseModel):
     trust_mode: TrustMode = "restricted"
     tool_profile: ToolProfile = "full"
     codex_executable: str = "codex"
+    orca_mcp_command: list[str] = Field(default_factory=list)
+    orca_accept_tasks: bool = True
     task_network_access: bool = False
     task_private_network_access: bool = False
     global_read: bool = False
@@ -63,6 +65,8 @@ class BridgeConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_global_access(self):
+        if any(not argument or "\x00" in argument for argument in self.orca_mcp_command):
+            raise ValueError("orca_mcp_command requires nonempty argv elements")
         if self.global_file_review and not self.global_read:
             raise ValueError("global_file_review requires restricted global_read")
         if self.global_read:
@@ -226,6 +230,12 @@ def _to_toml(config: BridgeConfig) -> str:
             + ", ".join(_quote(str(p)) for p in config.conda_read_prefixes)
             + "]"
         )
+    if config.orca_mcp_command:
+        lines.append(
+            "orca_mcp_command = [" + ", ".join(_quote(arg) for arg in config.orca_mcp_command) + "]"
+        )
+    if not config.orca_accept_tasks:
+        lines.append("orca_accept_tasks = false")
     for grant in config.grants:
         lines.append("[[grants]]")
         lines.append(f"path = {_quote(str(grant.resolved_path))}")
