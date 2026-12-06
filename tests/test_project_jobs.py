@@ -1,20 +1,27 @@
 import asyncio
+import json
+import shutil
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
-from codex_chatgpt_bridge import project_job_worker
+from codex_chatgpt_bridge import project_job_worker, review_mcp
 from codex_chatgpt_bridge.config import BridgeConfig, BridgeGrant, save_config
 from codex_chatgpt_bridge.gateway import LocalGateway
 from codex_chatgpt_bridge.project_job_worker import JobOutput, supervise
 from codex_chatgpt_bridge.project_jobs import LOG_LIMIT
+from codex_chatgpt_bridge.security import private_global_path
+from codex_chatgpt_bridge.task_review import ProjectTurn
 from codex_chatgpt_bridge.task_runtime import AttemptSink
 from codex_chatgpt_bridge.task_store import TaskError
 
 
 @pytest.fixture
-async def site(tmp_path, monkeypatch):
+async def site(tmp_path, monkeypatch, request):
+    if getattr(request, "param", None) == "local_file_write":
+        return await ordinary_site(tmp_path, monkeypatch)
     project, state = tmp_path / "project", tmp_path / "state/config.toml"
     project.mkdir()
     (project / "review").mkdir()
@@ -43,12 +50,41 @@ async def site(tmp_path, monkeypatch):
     return g, task, launched
 
 
+async def ordinary_site(
+    tmp_path, monkeypatch, *, level="local_file_write", mode=None, executable=None
+):
+    project, state = tmp_path / "project", tmp_path / "state/config.toml"
+    (project / "results").mkdir(parents=True)
+    (project / "source").mkdir()
+    cfg = BridgeConfig(
+        enable_codex_tasks=True,
+        codex_executable=executable or "/bin/true",
+        grants=[BridgeGrant(path=project, read=True, write=True, execute=True)],
+    )
+    save_config(cfg, state)
+    g = LocalGateway(cfg, config_path=state)
+    await g.codex_delegate(
+        cwd=str(project),
+        task="experiment without review grants",
+        permission_level=level,
+        sandbox_mode=mode,
+        target_paths=[str(project / "results")],
+        execution_timeout_s=300,
+    )
+    task = g.task_store.claim()
+    AttemptSink(g.runtime, task).running("turn")
+    launched = []
+    monkeypatch.setattr(g.project_jobs, "launch", lambda job, budget: launched.append(job))
+    return g, task, launched
+
+
 def start(site, **extra):
     g, task, _ = site
     args = {"argv": ["/bin/true"], "timeout_s": 600, "idempotency_key": "experiment"} | extra
     return g.project_jobs.start(task, args, g.project_jobs.permissions(task))
 
 
+@pytest.mark.parametrize("site", ["auto_review", "local_file_write"], indirect=True)
 async def test_retry_deadline_lock_and_interruption(site):
     g, task, launches = site
     first = start(site)
@@ -99,6 +135,144 @@ async def test_submission_checks_and_grants(site):
         start(site)
 
 
+@pytest.mark.parametrize(
+    ("level", "mode"), [("read_only", None), ("local_file_write", "read_only")]
+)
+async def test_read_only_task_cannot_register_background_job(tmp_path, monkeypatch, level, mode):
+    site = await ordinary_site(tmp_path, monkeypatch, level=level, mode=mode)
+    g, task, launched = site
+    with pytest.raises(TaskError, match="workspace-write"):
+        start(site)
+    assert not launched
+    assert (await g.codex_task_status(task_id=task["id"]))["project_job_ids"] == []
+
+
+async def test_ordinary_job_tool_requires_exact_single_use_native_call(tmp_path, monkeypatch):
+    g, task, launched = await ordinary_site(tmp_path, monkeypatch)
+    turn = ProjectTurn(json.loads(task["scope"]), AttemptSink(g.runtime, task), "/bin/true")
+    args = {"argv": ["/bin/true"], "idempotency_key": "correlated", "timeout_s": 30}
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(turn.claim(review_mcp.JOB, args), 0.02)
+    with pytest.raises(TaskError, match="Unknown project operation"):
+        await turn.claim(review_mcp.REVIEW, {})
+    with pytest.raises(TaskError, match="Unknown project operation"):
+        await turn.execute(review_mcp.REVIEW, {})
+    turn.notice(
+        "item/started",
+        {
+            "item": {
+                "id": "job",
+                "type": "mcpToolCall",
+                "tool": review_mcp.JOB,
+                "server": review_mcp.SERVER,
+                "arguments": args,
+            }
+        },
+    )
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(turn.claim(review_mcp.JOB, {**args, "timeout_s": 31}), 0.02)
+    assert await turn.claim(review_mcp.JOB, args) is None
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(turn.claim(review_mcp.JOB, args), 0.02)
+    assert not launched
+
+
+async def test_ordinary_job_socket_is_private_and_rejects_review_tools(tmp_path, monkeypatch):
+    g, task, launched = await ordinary_site(tmp_path, monkeypatch)
+    turn = ProjectTurn(json.loads(task["scope"]), AttemptSink(g.runtime, task), "/bin/true")
+    try:
+        config = await turn.start()
+        address = config["args"][2]
+        assert private_global_path(Path(address), set())
+        reader, writer = await asyncio.open_unix_connection(address)
+        try:
+            writer.write(json.dumps({"name": review_mcp.REVIEW, "arguments": {}}).encode() + b"\n")
+            await writer.drain()
+            reply = json.loads(await asyncio.wait_for(reader.readline(), 2))
+            assert reply["isError"]
+            assert reply["content"][0]["text"] == "Unknown project operation"
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        assert not launched
+    finally:
+        await turn.close()
+
+
+@pytest.mark.parametrize("level", ["local_file_write", "repo_edit", "shell_command"])
+async def test_ordinary_job_preserves_scope_and_lifecycle(tmp_path, monkeypatch, level):
+    site = await ordinary_site(tmp_path, monkeypatch, level=level)
+    g, task, launched = site
+    project = tmp_path / "project"
+    permissions = g.project_jobs.permissions(task)
+    assert {p for p, mode in permissions["policy"].items() if mode == "write"} == {
+        str(project / "results")
+    }
+    with pytest.raises(TaskError, match="changed"):
+        g.project_jobs.start(
+            task,
+            {"argv": ["/bin/true"], "idempotency_key": "fixture", "timeout_s": 30},
+            permissions | {"policy": {**permissions["policy"], str(project / "source"): "write"}},
+        )
+    with pytest.raises(TaskError, match="Unexpected project job arguments"):
+        start(site, write_path=str(project / "source"))
+    with pytest.raises(TaskError, match="Git mutations"):
+        start(site, argv=["git", "commit", "-m", "not a job"])
+    with pytest.raises(TaskError, match="owning running"):
+        g.project_jobs.start(
+            {**task, "attempt": "stale"},
+            {"argv": ["/bin/true"], "idempotency_key": "fixture", "timeout_s": 30},
+            permissions,
+        )
+    receipt = start(site)
+    assert start(site) == receipt
+    job = receipt["job_id"]
+    assert launched == [job]
+
+    async def fixture_spawn(**kwargs):
+        assert kwargs == {"root": project, "argv": ["/bin/true"], **permissions}
+        return await asyncio.create_subprocess_exec(
+            "/bin/echo", "ordinary job", stdout=asyncio.subprocess.PIPE, start_new_session=True
+        )
+
+    monkeypatch.setattr(project_job_worker, "spawn_project_command", fixture_spawn)
+    with g.task_store.transaction() as db:
+        g.task_store.finish(db, task, "succeeded", result="submitted")
+    await supervise(g, job)
+    assert (await g.project_job_status(job_id=job))["status"] == "succeeded"
+    result = await g.project_job_result(job_id=job)
+    assert result["ready"] and result["exit_code"] == 0
+    assert (await g.project_job_logs(job_id=job))["text"] == "ordinary job\n"
+
+
+@pytest.mark.skipif(not shutil.which("codex"), reason="needs native Codex sandbox")
+async def test_local_file_write_job_enforces_native_sandbox(tmp_path, monkeypatch):
+    site = await ordinary_site(tmp_path, monkeypatch, executable=shutil.which("codex"))
+    g, _, _ = site
+    project = tmp_path / "project"
+    result = project / "results" / "output"
+    sentinel = project / "source" / "sentinel"
+    sentinel.write_text("keep")
+    job = start(
+        site,
+        argv=[
+            "/bin/sh",
+            "-c",
+            'printf allowed > "$1" && ! printf blocked > "$2"',
+            "scope",
+            str(result),
+            str(sentinel),
+        ],
+        timeout_s=30,
+    )["job_id"]
+    await supervise(g, job)
+    final = await g.project_job_result(job_id=job)
+    assert final["status"] == "succeeded", final
+    assert result.read_text() == "allowed"
+    assert sentinel.read_text() == "keep"
+
+
+@pytest.mark.parametrize("site", ["auto_review", "local_file_write"], indirect=True)
 @pytest.mark.parametrize("outcome", ["succeeded", "failed", "cancelled", "timed_out", "revoked"])
 async def test_worker_lifecycle(site, monkeypatch, outcome):
     g, task, _ = site

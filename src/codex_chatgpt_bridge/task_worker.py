@@ -14,8 +14,8 @@ from uuid import UUID
 
 from . import review_mcp
 from .task_mounts import PRIVATE_MOUNT_NAMES, MountTargets
-from .task_policy import network_args
-from .task_review import ReviewedTurn
+from .task_policy import can_start_project_job, network_args
+from .task_review import ProjectTurn, ReviewedTurn
 from .task_store import TaskError
 from .task_store import process_identity as process_identity
 
@@ -29,6 +29,12 @@ TOOL_KINDS = {
     "imageView",
 }
 FRAME_LIMIT = 32 * 1024 * 1024
+JOB_INSTRUCTIONS = (
+    "For a long foreground command, use bridge_project.project_job_start with a stable "
+    "idempotency_key and authorized timeout_s. Preserve per-seat budgets and any shared "
+    "absolute deadline_at. Return its job_id as submitted; the caller can poll "
+    "project_job_result. The job uses the ordinary task permissions. "
+)
 
 
 class Uncertain(TaskError):
@@ -79,6 +85,7 @@ class AppWorker:
         self.sent_turn = False
         self.profile = None
         self.review = None
+        self.project_tools = None
 
     async def send(self, frame):
         self.proc.stdin.write(json.dumps(frame).encode() + b"\n")
@@ -124,8 +131,8 @@ class AppWorker:
             sink.running(turn_id)
         if self.turn != turn_id:
             return
-        if self.review:
-            self.review.notice(method, params)
+        if self.project_tools:
+            self.project_tools.notice(method, params)
         if method in {"item/started", "item/completed"}:
             item = params.get("item", {})
             kind = item.get("type")
@@ -221,6 +228,7 @@ class AppWorker:
                 network_access=self.network_access,
                 private_network_access=self.private_network_access,
             )
+            self.project_tools = self.review
             for feature in (
                 "hooks",
                 "plugin_hooks",
@@ -232,6 +240,14 @@ class AppWorker:
                 "request_permissions_tool",
             ):
                 args.extend(["-c", "features." + feature + "=false"])
+        elif can_start_project_job(scope):
+            self.project_tools = ProjectTurn(
+                scope,
+                sink,
+                executable,
+                network_access=self.network_access,
+                private_network_access=self.private_network_access,
+            )
         self.mount_targets.prepare(filesystem)
         self.proc = await asyncio.create_subprocess_exec(
             *args,
@@ -263,8 +279,8 @@ class AppWorker:
             for name in servers
         ):
             raise TaskError("Could not isolate a configured MCP server name")
-        if self.review and review_mcp.SERVER in servers:
-            raise TaskError("Reserved project review server name already configured")
+        if self.project_tools and review_mcp.SERVER in servers:
+            raise TaskError("Reserved project server name already configured")
         overrides = {f"mcp_servers.{name}.enabled": False for name in servers}
         for feature in (
             "apps",
@@ -292,11 +308,13 @@ class AppWorker:
         if effort is not None:
             overrides["model_reasoning_effort"] = effort
         review_turn = {}
+        if self.project_tools:
+            overrides["mcp_servers." + review_mcp.SERVER] = await self.project_tools.start()
+            opts["developerInstructions"] = JOB_INSTRUCTIONS
         if self.review:
             # The reviewer has no local execution environment. Every project command
             # uses the broker's independent named permission profile.
             review_turn = {"approvalsReviewer": "auto_review", "environments": []}
-            overrides["mcp_servers." + review_mcp.SERVER] = await self.review.start()
             local = [
                 k
                 for k, v in filesystem.items()
@@ -315,11 +333,8 @@ class AppWorker:
                     "For either, optional affected_paths must match that same list. "
                     "Supply explicit HTTPS destinations for remote "
                     "requests. Report the review and execution outcomes. "
-                    "For a foreground command that may exceed 115 seconds, use "
-                    "bridge_project.project_job_start with a stable idempotency_key and authorized "
-                    "timeout_s. Preserve per-seat budgets and any shared absolute deadline_at. "
-                    "Return its job_id as submitted; the caller can poll project_job_result. "
-                    "Use bridge_project.project_exec for short project commands, including "
+                    + JOB_INSTRUCTIONS
+                    + "Use bridge_project.project_exec for short project commands, including "
                     'reads and file patches. Use project_exec argv ["apply_patch", "<patch>"] '
                     "for ordinary edits, including nested worktrees, using paths relative to the "
                     "task cwd or absolute paths. The built-in apply_patch tool has no execution "
@@ -421,8 +436,8 @@ class AppWorker:
 
     async def stop(self):
         """Reap this worker's group before reporting cancellation or releasing a write lock."""
-        if self.review:
-            await self.review.close()
+        if self.project_tools:
+            await self.project_tools.close()
         proc = self.proc
         if proc is None:
             self.mount_targets.close()

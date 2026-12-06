@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -26,6 +27,50 @@ def note(method, **params):
 
 def response(req, **result):
     emit({"id": req["id"], "result": result})
+
+
+def project_job_fixture(config, common):
+    assert config is not None, "Project Job tool was not registered"
+    assert config["tools"]["project_job_start"]["approval_mode"] == "approve"
+    with subprocess.Popen(
+        [config["command"], *config["args"]],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as adapter:
+
+        def rpc(method, **params):
+            adapter.stdin.write(json.dumps({"id": 1, "method": method, "params": params}) + "\n")
+            adapter.stdin.flush()
+            return json.loads(adapter.stdout.readline())["result"]
+
+        tools = [t["name"] for t in rpc("tools/list")["tools"]]
+        args = {"argv": ["/bin/true"], "idempotency_key": "fixture-job", "timeout_s": 60}
+        item = {
+            "type": "mcpToolCall",
+            "server": "bridge_project",
+            "id": "fixture-job-call",
+            "tool": "project_job_start",
+            "arguments": args,
+        }
+        try:
+            note("item/started", **common, item=item)
+            result = rpc("tools/call", name=item["tool"], arguments=args)
+            note("item/completed", **common, item=item)
+            assert not result["isError"], result
+            write(
+                "project_job",
+                tools=tools,
+                enabled_tools=config["enabled_tools"],
+                receipt=json.loads(result["content"][0]["text"]),
+                approval=approval,
+                reviewer=reviewer,
+            )
+            if approval == "never":
+                forbidden = rpc("tools/call", name="reviewed_project_exec", arguments={})
+                assert forbidden["isError"], forbidden
+        finally:
+            adapter.stdin.close()
 
 
 write("process")
@@ -57,6 +102,9 @@ for line in sys.stdin:
         response(req, thread={"id": p["threadId"], "cwd": cwd})
     elif m in {"thread/start", "thread/resume"}:
         assert p["config"]["mcp_servers.fixture.enabled"] is False
+        project_tools = p["config"].get("mcp_servers.bridge_project")
+        approval = p["approvalPolicy"]
+        reviewer = p.get("approvalsReviewer")
         if (trace / "delay-binding").exists():
             while not (trace / "allow-binding").exists():
                 time.sleep(0.015)
@@ -64,7 +112,15 @@ for line in sys.stdin:
         native = p.get("threadId", str(uuid4()))
         model = p.get("model", "fixture-default")
         effort = p["config"].get("model_reasoning_effort", "low")
-        write(m, native=native, profile=profile, cwd=cwd, model=model, effort=effort)
+        write(
+            m,
+            native=native,
+            profile=profile,
+            cwd=cwd,
+            model=model,
+            effort=effort,
+            project_job_available=project_tools is not None,
+        )
         response(
             req,
             cwd=cwd,
@@ -72,13 +128,14 @@ for line in sys.stdin:
             model=model,
             reasoningEffort=effort,
             activePermissionProfile={"id": profile},
-            approvalPolicy="never",
+            approvalPolicy=approval,
+            **({"approvalsReviewer": reviewer} if reviewer else {}),
         )
     elif m == "turn/start":
         assert (
             p["threadId"] == native
             and p["permissions"] == profile
-            and p["approvalPolicy"] == "never"
+            and p["approvalPolicy"] == approval
         )
         prompt = p["input"][0]["text"]
         turn = str(uuid4())
@@ -86,6 +143,8 @@ for line in sys.stdin:
         write("turn", native=native, prompt=prompt, model=p.get("model"), effort=p.get("effort"))
         note("turn/started", threadId=native, turn={"id": turn})
         response(req, turn={"id": turn})
+        if "project-job-fixture" in prompt:
+            project_job_fixture(project_tools, common)
         note("item/completed", **common, item={"type": "reasoning", "text": "HIDDEN_FIXTURE"})
         note(
             "item/started", **common, item={"type": "commandExecution", "command": "HIDDEN_FIXTURE"}

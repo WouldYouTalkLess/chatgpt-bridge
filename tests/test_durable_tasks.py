@@ -120,6 +120,94 @@ async def test_overview_polls_current_public_message_and_tool_activity(site):
         assert "HIDDEN_FIXTURE" not in str(finished)
 
 
+@pytest.mark.parametrize("reviewed", [False, True])
+async def test_workspace_write_project_job_from_native_turn(site, monkeypatch, reviewed):
+    project, trace, cfg, path, build = site
+    results = project / "results"
+    results.mkdir()
+    (results / "review").mkdir()
+    (project / "source").mkdir()
+    cfg.codex_executable = str(project.parent / "codex")
+    if reviewed:
+        cfg.grants[0].review_write_paths = ["results/review"]
+    save_config(cfg, path)
+    g = build()
+    launched = []
+    monkeypatch.setattr(g.project_jobs, "launch", lambda job, budget: launched.append(job))
+    async with running(g):
+        submitted = await g.codex_delegate(
+            cwd=str(project),
+            task="project-job-fixture",
+            permission_level="repo_edit" if reviewed else "local_file_write",
+            approval_mode="auto_review" if reviewed else "never",
+            target_paths=[str(results)],
+            idempotency_key="job-fixture",
+        )
+        finished = await state(g, submitted["task_id"], "succeeded", "failed", "interrupted")
+        assert finished["status"] == "succeeded"
+        (job,) = finished["project_job_ids"]
+        assert launched == [job]
+        (call,) = calls(trace, "project_job")
+        assert call["receipt"]["job_id"] == job
+        assert call["approval"] == ("on-request" if reviewed else "never")
+        assert call["reviewer"] == ("auto_review" if reviewed else None)
+        expected = {"project_job_start"}
+        if reviewed:
+            expected.update({"project_exec", "reviewed_project_exec", "reviewed_git"})
+        assert set(call["tools"]) == set(call["enabled_tools"]) == expected
+        assert (await g.project_job_status(job_id=job))["status"] == "queued"
+        assert not (await g.project_job_result(job_id=job))["ready"]
+
+
+async def test_local_file_write_continuation_registers_background_job_tool(site, monkeypatch):
+    project, trace, cfg, path, build = site
+    cfg.codex_executable = str(project.parent / "codex")
+    save_config(cfg, path)
+    g = build()
+    launched = []
+    monkeypatch.setattr(g.project_jobs, "launch", lambda job, budget: launched.append(job))
+    async with running(g):
+        original = await g.codex_delegate(
+            cwd=str(project),
+            task="prepare only",
+            permission_level="local_file_write",
+            idempotency_key="prepare",
+        )
+        previous = await state(g, original["task_id"], "succeeded")
+        assert previous["project_job_ids"] == []
+        continued = await g.codex_task_submit(
+            bridge_session_id=original["bridge_session_id"],
+            prompt="project-job-fixture",
+            idempotency_key="background",
+        )
+        finished = await state(g, continued["task_id"], "succeeded", "failed", "interrupted")
+        assert finished["status"] == "succeeded"
+        assert finished["codex_session_id"] == previous["codex_session_id"]
+        assert launched == finished["project_job_ids"] and len(launched) == 1
+        (resume,) = calls(trace, "thread/resume")
+        assert resume["project_job_available"]
+        (call,) = calls(trace, "project_job")
+        assert call["approval"] == "never" and call["reviewer"] is None
+
+
+@pytest.mark.parametrize("level", ["read_only", "local_file_write"])
+async def test_readonly_native_turn_has_no_background_job_tool(site, level):
+    project, trace, _, _, build = site
+    g = build()
+    async with running(g):
+        submitted = await g.codex_delegate(
+            cwd=str(project),
+            task="read only",
+            permission_level=level,
+            sandbox_mode="read_only",
+        )
+        finished = await state(g, submitted["task_id"], "succeeded", "failed", "interrupted")
+        assert finished["status"] == "succeeded"
+        assert finished["project_job_ids"] == []
+        (call,) = calls(trace, "thread/start")
+        assert not call["project_job_available"]
+
+
 async def test_lost_http_response_replay_and_continue(site):
     project, trace, _, _, build = site
     g = build()

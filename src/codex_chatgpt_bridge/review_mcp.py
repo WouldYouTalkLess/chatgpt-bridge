@@ -1,4 +1,4 @@
-"""Private stdio adapter for a single reviewed Codex turn. No shell or file operations."""
+"""Private stdio adapter for a single managed Codex turn. No shell or file operations."""
 
 import json
 import socket
@@ -14,7 +14,13 @@ REVIEWED = (REVIEW, FILE, GIT)
 ARGV = {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 128}
 
 
-def definitions(global_files=False):
+def tool_names(global_files=False, *, job_only=False):
+    if job_only:
+        return (JOB,)
+    return (BASE, JOB, REVIEW, GIT) + ((FILE,) if global_files else ())
+
+
+def definitions(global_files=False, *, job_only=False):
     tools = []
     for name, description in (
         (
@@ -140,10 +146,13 @@ def definitions(global_files=False):
                 },
             }
         )
-    return tools
+    allowed = tool_names(global_files, job_only=job_only)
+    return [tool for tool in tools if tool["name"] in allowed]
 
 
-def main(address, global_files=False):
+def main(address, global_files=False, *, job_only=False):
+    tools = definitions(global_files, job_only=job_only)
+    allowed = {tool["name"] for tool in tools}
     for line in sys.stdin:
         q = json.loads(line)
         if "id" not in q:
@@ -156,14 +165,20 @@ def main(address, global_files=False):
                 "capabilities": {"tools": {}},
             }
         elif method == "tools/list":
-            result = {"tools": definitions(global_files)}
+            result = {"tools": tools}
         elif method == "tools/call":
-            with socket.socket(socket.AF_UNIX) as conn:
-                conn.settimeout(130)
-                conn.connect(address)
-                conn.sendall(json.dumps(q["params"]).encode() + b"\n")
-                data = conn.makefile("rb").readline(256_000)
-            result = json.loads(data)
+            if q["params"].get("name") not in allowed:
+                result = {
+                    "content": [{"type": "text", "text": "Unknown project operation"}],
+                    "isError": True,
+                }
+            else:
+                with socket.socket(socket.AF_UNIX) as conn:
+                    conn.settimeout(130)
+                    conn.connect(address)
+                    conn.sendall(json.dumps(q["params"]).encode() + b"\n")
+                    data = conn.makefile("rb").readline(256_000)
+                result = json.loads(data)
         elif method == "ping":
             result = {}
         else:
@@ -182,4 +197,8 @@ def main(address, global_files=False):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], "--global-files" in sys.argv[2:])
+    main(
+        sys.argv[1],
+        "--global-files" in sys.argv[2:],
+        job_only="--job-only" in sys.argv[2:],
+    )

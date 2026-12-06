@@ -1,4 +1,4 @@
-"""Per-turn official approval receipts and bounded local execution for reviewed sessions."""
+"""Per-turn project tools, with optional official approval receipts for reviewed sessions."""
 
 import asyncio
 import json
@@ -21,13 +21,23 @@ OUTCOMES = {"approved", "denied", "timedOut", "aborted"}
 SAFE_ID = re.compile(r"[a-zA-Z0-9_:.\-]{1,180}")
 
 
-class ReviewedTurn:
+class ProjectTurn:
     def __init__(
-        self, scope, sink, executable, *, network_access=False, private_network_access=False
+        self,
+        scope,
+        sink,
+        executable,
+        *,
+        network_access=False,
+        private_network_access=False,
+        reviewed=False,
     ):
         self.network_access = network_access
         self.private_network_access = private_network_access
         self.scope = scope
+        self.reviewed = reviewed
+        self.global_files = reviewed and bool(scope.get("global_file_review"))
+        self.tools = review_mcp.tool_names(self.global_files, job_only=not reviewed)
         self.sink = sink
         self.executable = str(Path(executable).resolve())
         self.calls = {}
@@ -39,44 +49,37 @@ class ReviewedTurn:
         self.error = None
 
     async def start(self):
+        # Keep both broker modes under the existing protected /tmp/bridge-review-* glob.
         self.temp = tempfile.TemporaryDirectory(prefix="bridge-review-", dir="/tmp")
         address = str(Path(self.temp.name) / "rpc")
         self.server = await asyncio.start_unix_server(
-            self.handle, address, limit=2_000_000 if self.scope.get("global_file_review") else 65000
+            self.handle, address, limit=2_000_000 if self.global_files else 65000
         )
-        global_files = bool(self.scope.get("global_file_review"))
-        file_tool = {review_mcp.FILE: {"approval_mode": "prompt"}} if global_files else {}
         return {
             "command": sys.executable,
             "args": [
                 "-I",
                 str(Path(review_mcp.__file__).resolve()),
                 address,
-                *(["--global-files"] if global_files else []),
+                *(["--global-files"] if self.global_files else []),
+                *(["--job-only"] if not self.reviewed else []),
             ],
             "required": True,
             "enabled": True,
-            "enabled_tools": [
-                review_mcp.BASE,
-                review_mcp.JOB,
-                review_mcp.REVIEW,
-                review_mcp.GIT,
-                *file_tool,
-            ],
+            "enabled_tools": list(self.tools),
             "default_tools_approval_mode": "prompt",
             "tool_timeout_sec": 135,
             "tools": {
-                review_mcp.BASE: {"approval_mode": "approve"},
-                review_mcp.JOB: {"approval_mode": "approve"},
-                review_mcp.REVIEW: {"approval_mode": "prompt"},
-                review_mcp.GIT: {"approval_mode": "prompt"},
-                **file_tool,
+                name: {"approval_mode": "prompt" if name in review_mcp.REVIEWED else "approve"}
+                for name in self.tools
             },
         }
 
     def notice(self, method, p):
         item = p.get("item", {})
         if item.get("type") == "mcpToolCall" and item.get("server") == review_mcp.SERVER:
+            if item.get("tool") not in self.tools:
+                return
             key = item["id"]
             if method == "item/started":
                 if key in self.calls:
@@ -146,7 +149,10 @@ class ReviewedTurn:
                         or "Reviewed command did not receive a matching execution receipt"
                     )
             self.changed.set()
-        if method not in {"item/autoApprovalReview/started", "item/autoApprovalReview/completed"}:
+        if not self.reviewed or method not in {
+            "item/autoApprovalReview/started",
+            "item/autoApprovalReview/completed",
+        }:
             return
         rid, target = p.get("reviewId"), p.get("targetItemId")
         if not isinstance(rid, str) or not SAFE_ID.fullmatch(rid):
@@ -212,6 +218,8 @@ class ReviewedTurn:
     async def claim(self, name, args):
         # Native stdio notifications and MCP requests use independent channels.
         # Match one pending item in this thread/turn, once, including the arguments.
+        if name not in self.tools:
+            raise TaskError("Unknown project operation")
         signature = canonical(args)
         async with asyncio.timeout(8):
             while True:
@@ -240,12 +248,7 @@ class ReviewedTurn:
             async with asyncio.timeout(4):
                 payload = json.loads(await reader.readline())
             name, args = payload["name"], payload["arguments"]
-            if (
-                name not in (review_mcp.BASE, review_mcp.JOB, *review_mcp.REVIEWED)
-                or not isinstance(args, dict)
-                or name == review_mcp.FILE
-                and not self.scope.get("global_file_review")
-            ):
+            if name not in self.tools or not isinstance(args, dict):
                 raise TaskError("Unknown project operation")
             rid = await self.claim(name, args)
             matched = True
@@ -373,6 +376,8 @@ class ReviewedTurn:
             raise TaskError("Invalid project command arguments")
 
     async def execute(self, name, args):
+        if name not in self.tools or name not in (review_mcp.BASE, review_mcp.REVIEW):
+            raise TaskError("Unknown project operation")
         argv = args.get("argv")
         self._validate_argv(argv)
         root = Path(self.scope["cwd"])
@@ -464,3 +469,8 @@ class ReviewedTurn:
             await asyncio.gather(*jobs, return_exceptions=True)
         if self.temp:
             self.temp.cleanup()
+
+
+class ReviewedTurn(ProjectTurn):
+    def __init__(self, scope, sink, executable, **kwargs):
+        super().__init__(scope, sink, executable, reviewed=True, **kwargs)

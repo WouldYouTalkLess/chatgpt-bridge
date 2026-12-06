@@ -11,6 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .git_operation import direct_git
+from .task_policy import can_start_project_job
 from .task_store import TaskError, canonical, conflicts, digest, reconcile_jobs
 
 ACTIVE = ("queued", "running")
@@ -132,12 +133,10 @@ class ProjectJobs:
         with self.store.transaction() as db:
             reconcile_jobs(db)
             task = self.store.task(db, bound_task["id"])
-            if (
-                task["state"] != "running"
-                or task["attempt"] != bound_task["attempt"]
-                or json.loads(task["scope"]).get("approval_mode") != "auto_review"
-            ):
-                raise TaskError("Job submission requires the owning running Auto-review turn")
+            if task["state"] != "running" or task["attempt"] != bound_task["attempt"]:
+                raise TaskError("Job submission requires the owning running project turn")
+            if not can_start_project_job(json.loads(task["scope"])):
+                raise TaskError("Job submission requires a local workspace-write project turn")
             permissions = self.permissions(task)
             if permissions != expected_permissions:
                 raise TaskError("Project command permissions changed during the turn")

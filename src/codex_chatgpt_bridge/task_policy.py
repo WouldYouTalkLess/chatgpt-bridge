@@ -142,6 +142,15 @@ def project_approval_default(cfg, scope):
     return "never"
 
 
+def can_start_project_job(scope):
+    """Durable jobs use the ordinary permissions of a managed local workspace-write turn."""
+    return (
+        scope.get("backend", "codex") == "codex"
+        and scope.get("sandbox_mode") == "workspace_write"
+        and scope.get("permission_level") in {"local_file_write", "repo_edit", "shell_command"}
+    )
+
+
 def authorize(cfg, scope, *, inspect=False, review_path=None):
     if not cfg.enable_codex_tasks:
         raise TaskError("Local Codex tasks are disabled")
