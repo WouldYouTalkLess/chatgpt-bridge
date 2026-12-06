@@ -60,6 +60,7 @@ class TaskService:
             worker_factory=worker_from_config,
             orca_worker_factory=orca_from_config,
             start_job=self.project_jobs.start,
+            query_job=self.project_jobs.query_for_turn,
         )
 
     def private_state_paths(self):

@@ -199,6 +199,130 @@ async def test_ordinary_job_socket_is_private_and_rejects_review_tools(tmp_path,
         await turn.close()
 
 
+async def private_call(turn, address, name, args, item_id):
+    item = {
+        "id": item_id,
+        "type": "mcpToolCall",
+        "server": review_mcp.SERVER,
+        "tool": name,
+        "arguments": args,
+    }
+    turn.notice("item/started", {"item": item})
+    reader, writer = await asyncio.open_unix_connection(address)
+    try:
+        writer.write(json.dumps({"name": name, "arguments": args}).encode() + b"\n")
+        await writer.drain()
+        return json.loads(await asyncio.wait_for(reader.readline(), 2))
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        turn.notice("item/completed", {"item": item})
+
+
+async def test_private_job_queries_bound_to_session_and_running_attempt(tmp_path, monkeypatch):
+    site = await ordinary_site(tmp_path, monkeypatch)
+    g, task, _ = site
+    first = AttemptSink(g.runtime, task)
+    job = start(site)["job_id"]
+    args = {"job_id": job}
+    assert (await first.query_project_job("status", args))["status"] == "queued"
+    assert not (await first.query_project_job("result", args))["ready"]
+    with pytest.raises(TaskError, match="only query jobs"):
+        await first.query_project_job("cancel", args)
+    with pytest.raises(TaskError, match="owning running"):
+        g.project_jobs.query_for_turn(
+            {**task, "attempt": "stale"}, "status", args, g.check_execution(task)
+        )
+    for operation, invalid in (
+        ("status", {**args, "bridge_session_id": task["session"]}),
+        ("result", {**args, "cursor": 0}),
+        ("logs", {**args, "cursor": True}),
+        ("logs", {**args, "limit": 16001}),
+        ("logs", {**args, "cursor": -1}),
+    ):
+        with pytest.raises(TaskError, match="Invalid project job query arguments"):
+            await first.query_project_job(operation, invalid)
+
+    async def fixture_spawn(**kwargs):
+        return await asyncio.create_subprocess_exec(
+            "/bin/echo", "previous result", stdout=asyncio.subprocess.PIPE, start_new_session=True
+        )
+
+    monkeypatch.setattr(project_job_worker, "spawn_project_command", fixture_spawn)
+    with g.task_store.transaction() as db:
+        g.task_store.finish(db, task, "succeeded", result="submitted")
+    await supervise(g, job)
+    with pytest.raises(TaskError, match="owning running"):
+        await first.query_project_job("result", args)
+    project = tmp_path / "project"
+    await g.codex_delegate(
+        cwd=str(project), task="different session", permission_level="local_file_write"
+    )
+    foreign = g.task_store.claim()
+    assert foreign["session"] != task["session"]
+    foreign_sink = AttemptSink(g.runtime, foreign)
+    foreign_sink.running("other-turn")
+    turn = ProjectTurn(json.loads(foreign["scope"]), foreign_sink, "/bin/true")
+    try:
+        config = await turn.start()
+        address = config["args"][2]
+        for name in review_mcp.JOB_QUERIES:
+            for candidate in (job, "nonexistent-job"):
+                reply = await private_call(
+                    turn, address, name, {"job_id": candidate}, name + candidate
+                )
+                assert reply["isError"]
+                assert reply["content"][0]["text"] == "Project job unavailable"
+        # The authenticated coordinating API can still retrieve this job.
+        assert (await g.project_job_result(job_id=job))["ready"]
+    finally:
+        await turn.close()
+    with g.task_store.transaction() as db:
+        g.task_store.finish(db, foreign, "succeeded", result="isolated")
+
+    narrowed = project / "results" / "continuation"
+    narrowed.mkdir()
+    await g.codex_task_submit(
+        bridge_session_id=task["session"],
+        prompt="query earlier result in same session",
+        permission_level="read_only",
+        target_paths=[str(narrowed)],
+        idempotency_key="previous-session-job",
+    )
+    current = g.task_store.claim()
+    current_sink = AttemptSink(g.runtime, current)
+    current_sink.running("continuation-turn")
+    assert current["session"] == task["session"] and current["id"] != task["id"]
+    result = await current_sink.query_project_job("result", args)
+    assert result["ready"] and result["exit_code"] == 0
+    first_page = await current_sink.query_project_job("logs", {**args, "limit": 8})
+    assert first_page["text"] == "previous" and first_page["has_more"]
+    last_page = await current_sink.query_project_job(
+        "logs", {**args, "cursor": first_page["next_cursor"]}
+    )
+    assert last_page["text"] == " result\n" and not last_page["has_more"]
+    with pytest.raises(TaskError, match="Invalid log cursor"):
+        await current_sink.query_project_job(
+            "logs", {**args, "cursor": last_page["next_cursor"] + 1}
+        )
+
+    # Revoking the historical job's grant prevents retrieval even though the current narrow
+    # task still has its own read/execute grant and remains in the same session.
+    cfg = g.task_config()
+    cfg.grants += [
+        BridgeGrant(path=project / "results", read=False),
+        BridgeGrant(path=narrowed, read=True, execute=True),
+    ]
+    save_config(cfg, g._config_path)
+    assert g.check_execution(current) == current_sink.profile_snapshot
+    with pytest.raises(TaskError, match="Current grant denies"):
+        await current_sink.query_project_job("result", args)
+    cfg.grants[0].execute = False
+    save_config(cfg, g._config_path)
+    with pytest.raises(TaskError, match="Current grant denies"):
+        await current_sink.query_project_job("status", args)
+
+
 @pytest.mark.parametrize("level", ["local_file_write", "repo_edit", "shell_command"])
 async def test_ordinary_job_preserves_scope_and_lifecycle(tmp_path, monkeypatch, level):
     site = await ordinary_site(tmp_path, monkeypatch, level=level)
@@ -310,6 +434,12 @@ async def test_worker_lifecycle(site, monkeypatch, outcome):
     result = await g.project_job_result(job_id=job)
     assert result["ready"] and result["output_tail"] == "ready\n"
     assert result["status"] == ("failed" if outcome == "revoked" else outcome)
+    sink = AttemptSink(g.runtime, task)
+    if outcome == "revoked":
+        with pytest.raises(TaskError, match="Current grant denies"):
+            await sink.query_project_job("result", {"job_id": job})
+    else:
+        assert await sink.query_project_job("result", {"job_id": job}) == result
     if outcome == "failed":
         assert result["exit_code"] == 7
     elif outcome == "succeeded":
@@ -317,7 +447,7 @@ async def test_worker_lifecycle(site, monkeypatch, outcome):
 
 
 async def test_output_redaction_and_cursor(site):
-    g, _, _ = site
+    g, task, _ = site
     job = start(site)["job_id"]
     dest = JobOutput(g.task_store, job)
     assert dest.feed(b"token=sk-") == ""
@@ -327,5 +457,8 @@ async def test_output_redaction_and_cursor(site):
     dest.append("a" * LOG_LIMIT + "123")
     page = await g.project_job_logs(job_id=job, cursor=0, limit=3)
     assert page["text"] == "aaa" and page["truncated"] and page["next_cursor"] == 6
+    sink = AttemptSink(g.runtime, task)
+    assert await sink.query_project_job("logs", {"job_id": job, "cursor": 0, "limit": 3}) == page
     page = await g.project_job_logs(job_id=job, cursor=LOG_LIMIT)
     assert page["text"] == "123" and not page["has_more"]
+    assert await sink.query_project_job("logs", {"job_id": job, "cursor": LOG_LIMIT}) == page

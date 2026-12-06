@@ -45,11 +45,13 @@ def process_identity(pid):
         return None
 
 
-def reconcile_jobs(db):
+def reconcile_jobs(db, job_id=None):
     # Claim-before-exec and the conditional update fence off a late unit start.
     # Never replay an unknown outcome. PID identity includes the Linux boot ID.
     for row in db.execute(
-        "SELECT id,state,created,pid,identity FROM project_jobs WHERE state IN ('queued','running')"
+        "SELECT id,state,created,pid,identity FROM project_jobs "
+        "WHERE state IN ('queued','running') AND (? IS NULL OR id=?)",
+        (job_id, job_id),
     ):
         current = process_identity(row["pid"]) if row["pid"] else None
         lost = (row["state"] == "queued" and time.time() - row["created"] > 45) or (

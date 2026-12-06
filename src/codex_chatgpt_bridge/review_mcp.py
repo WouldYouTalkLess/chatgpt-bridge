@@ -7,6 +7,10 @@ import sys
 SERVER = "bridge_project"
 BASE = "project_exec"
 JOB = "project_job_start"
+JOB_STATUS = "project_job_status"
+JOB_RESULT = "project_job_result"
+JOB_LOGS = "project_job_logs"
+JOB_QUERIES = {JOB_STATUS: "status", JOB_RESULT: "result", JOB_LOGS: "logs"}
 REVIEW = "reviewed_project_exec"
 FILE = "reviewed_file_change"
 GIT = "reviewed_git"
@@ -14,13 +18,15 @@ REVIEWED = (REVIEW, FILE, GIT)
 ARGV = {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 128}
 
 
-def tool_names(global_files=False, *, job_only=False):
+def tool_names(global_files=False, *, job_only=False, query_only=False):
+    if query_only:
+        return tuple(JOB_QUERIES)
     if job_only:
-        return (JOB,)
-    return (BASE, JOB, REVIEW, GIT) + ((FILE,) if global_files else ())
+        return (JOB, *JOB_QUERIES)
+    return (BASE, JOB, *JOB_QUERIES, REVIEW, GIT) + ((FILE,) if global_files else ())
 
 
-def definitions(global_files=False, *, job_only=False):
+def definitions(global_files=False, *, job_only=False, query_only=False):
     tools = []
     for name, description in (
         (
@@ -76,6 +82,35 @@ def definitions(global_files=False, *, job_only=False):
             "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True},
         }
     )
+    for name, description in (
+        (JOB_STATUS, "Read current job status and absolute deadline."),
+        (JOB_RESULT, "Read ready, terminal exit code and bounded output; poll until ready."),
+        (JOB_LOGS, "Read bounded redacted job output; continue using next_cursor."),
+    ):
+        fields = {"job_id": {"type": "string", "minLength": 1, "maxLength": 96}}
+        if name == JOB_LOGS:
+            fields.update(
+                cursor={"type": "integer", "minimum": 0, "maximum": 2**53 - 1, "default": 0},
+                limit={"type": "integer", "minimum": 1, "maximum": 16000, "default": 4000},
+            )
+        tools.append(
+            {
+                "name": name,
+                "description": description
+                + " Only jobs owned by the current Bridge session are accessible.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": fields,
+                    "required": ["job_id"],
+                    "additionalProperties": False,
+                },
+                "annotations": {
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "openWorldHint": False,
+                },
+            }
+        )
     tools.append(
         {
             "name": GIT,
@@ -146,12 +181,12 @@ def definitions(global_files=False, *, job_only=False):
                 },
             }
         )
-    allowed = tool_names(global_files, job_only=job_only)
+    allowed = tool_names(global_files, job_only=job_only, query_only=query_only)
     return [tool for tool in tools if tool["name"] in allowed]
 
 
-def main(address, global_files=False, *, job_only=False):
-    tools = definitions(global_files, job_only=job_only)
+def main(address, global_files=False, *, job_only=False, query_only=False):
+    tools = definitions(global_files, job_only=job_only, query_only=query_only)
     allowed = {tool["name"] for tool in tools}
     for line in sys.stdin:
         q = json.loads(line)
@@ -201,4 +236,5 @@ if __name__ == "__main__":
         sys.argv[1],
         "--global-files" in sys.argv[2:],
         job_only="--job-only" in sys.argv[2:],
+        query_only="--query-only" in sys.argv[2:],
     )

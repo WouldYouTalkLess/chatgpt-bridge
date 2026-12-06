@@ -208,9 +208,9 @@ Bridge 和 Codex 的私有状态、常见登录凭据目录和主机控制接口
 
 ## 长时间实验作业
 
-Linux 上的本机托管 `workspace_write` 委托回合（`local_file_write`、`repo_edit` 或 `shell_command`）可以用私有工具 `bridge_project.project_job_start` 启动一个前台命令。适合长时间实验，例如超过 Auto-review 普通项目命令 115 秒上限的运行。需要安装的 Bridge Python 环境和可用的 systemd 用户管理器。每个作业有单独的临时 systemd 服务，沿用该回合普通命令的 Codex 文件及网络权限。无需启用 Auto-review，也无需扩大 `target_paths`。普通回合只注册 `project_job_start`，仍使用原来的前台执行环境；Auto-review 回合继续提供原有审核工具，额外路径的单次审核只覆盖原命令，不可用于后台作业。只读回合和 Orca 工作流不提供本机 Project Job 提交工具。
+Linux 上的本机托管 `workspace_write` 委托回合（`local_file_write`、`repo_edit` 或 `shell_command`）可以用私有工具 `bridge_project.project_job_start` 启动一个前台命令。适合长时间实验，例如超过 Auto-review 普通项目命令 115 秒上限的运行。需要安装的 Bridge Python 环境和可用的 systemd 用户管理器。每个作业有单独的临时 systemd 服务，沿用该回合普通命令的 Codex 文件及网络权限。无需启用 Auto-review，也无需扩大 `target_paths`。普通回合注册启动和三个只读查询工具，仍使用原来的前台执行环境；Auto-review 回合继续提供原有审核工具，额外路径的单次审核只覆盖原命令，不可用于后台作业。只读回合仅提供三个查询工具；Orca 工作流不提供本机 Project Job 工具。
 
-例如，只允许写入项目中的实验结果目录，可用 `permission_level=local_file_write`、`sandbox_mode=workspace_write`、`target_paths=["/path/to/project/results"]` 提交委托，无需额外的审核 grant。启动后仍需在协调端使用下面的查询工具核实真实作业结果。
+例如，只允许写入项目中的实验结果目录，可用 `permission_level=local_file_write`、`sandbox_mode=workspace_write`、`target_paths=["/path/to/project/results"]` 提交委托，无需额外的审核 grant。Worker 可直接使用 `bridge_project.project_job_status`、`bridge_project.project_job_result`、`bridge_project.project_job_logs` 轮询当前作业：保留 `job_id`，日志用 `next_cursor` 增量读取，等待 `ready=true` 并核对终态和退出码，再启动下一串行作业。查询绑定当前有效运行回合与其 Bridge 会话，允许已获准的同会话历史作业（包括续接的只读回合）；其他会话或不存在的 ID 均返回相同的不可用错误。每次重新验证当前任务与原作业的本机授权，Worker 不提供作业取消接口。
 
 提交参数为 `argv`、同一 Bridge 会话内稳定的 `idempotency_key`、秒数 `timeout_s` 和可选的带时区绝对截止时间 `deadline_at`。命令应在前台运行，并及时刷新标准输出。不要在参数中放密钥。相同键和参数始终返回同一作业；换命令、权限或预算需要新键。截止时间取命令预算、原任务剩余时间和指定绝对截止时间中的最早值。多阶段实验可以共享一个绝对截止时间；单个协调程序内部各阶段的预算由该程序执行。每个冲突项目范围一次只运行一个作业，整套安装最多两个。
 

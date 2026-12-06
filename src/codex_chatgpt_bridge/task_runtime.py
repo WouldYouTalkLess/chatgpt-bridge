@@ -39,6 +39,12 @@ class AttemptSink:
             raise TaskError("Durable project jobs are unavailable")
         return await asyncio.to_thread(self.runtime.start_job, self.task, args, permissions)
 
+    async def query_project_job(self, operation, args):
+        policy = self.filesystem()
+        if self.runtime.query_job is None:
+            raise TaskError("Durable project job queries are unavailable")
+        return await asyncio.to_thread(self.runtime.query_job, self.task, operation, args, policy)
+
     def reviewed_filesystem(self, path):
         self.filesystem()
         return self.runtime.authorize(self.task, review_path=path)
@@ -147,11 +153,13 @@ class TaskRuntime:
         worker_factory=AppWorker,
         orca_worker_factory=None,
         start_job=None,
+        query_job=None,
     ):
         self.store = store
         self.authorize = authorize
         self.redact = redact
         self.start_job = start_job
+        self.query_job = query_job
         self.worker_factory = worker_factory
         self.orca_worker_factory = orca_worker_factory
         self.dispatcher = None

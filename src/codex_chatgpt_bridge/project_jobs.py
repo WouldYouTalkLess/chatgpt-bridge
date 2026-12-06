@@ -10,9 +10,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from pydantic import ValidationError
+
 from .git_operation import direct_git
 from .task_policy import can_start_project_job
 from .task_store import TaskError, canonical, conflicts, digest, reconcile_jobs
+from .task_tools import JobId, JobLogs
 
 ACTIVE = ("queued", "running")
 LOG_LIMIT = 64 * 1024
@@ -206,13 +209,55 @@ class ProjectJobs:
         with self.store.transaction(False) as db:
             return receipt(lookup(db, job_id))
 
-    def query(self, job_id, operation, cursor=0, limit=4000):
+    def query_for_turn(self, bound_task, operation, args, expected_policy):
+        """Read a job through the running worker's own server-side session binding."""
+        if operation not in {"status", "result", "logs"}:
+            raise TaskError("Project workers can only query jobs")
+        try:
+            model = JobLogs if operation == "logs" else JobId
+            params = model.model_validate(args).model_dump()
+        except ValidationError:
+            raise TaskError("Invalid project job query arguments") from None
+        return self.query(
+            operation=operation,
+            bound_task=bound_task,
+            expected_policy=expected_policy,
+            **params,
+        )
+
+    def query(
+        self, job_id, operation, cursor=0, limit=4000, *, bound_task=None, expected_policy=None
+    ):
         self.store.setup()
         with self.store.transaction() as db:
-            reconcile_jobs(db)
-            row = lookup(db, job_id)
+            if bound_task is not None:
+                if operation not in {"status", "result", "logs"}:
+                    raise TaskError("Project workers can only query jobs")
+                current = self.store.task(db, bound_task["id"])
+                if (
+                    current["state"] != "running"
+                    or current["attempt"] != bound_task["attempt"]
+                    or current["session"] != bound_task["session"]
+                    or json.loads(current["scope"]).get("backend", "codex") != "codex"
+                ):
+                    raise TaskError("Job query requires the owning running project turn")
+                if self.gateway.check_execution(current) != expected_policy:
+                    raise TaskError("Project command permissions changed during the turn")
+                # Do not look up an arbitrary job before enforcing the session boundary.
+                row = db.execute(
+                    "SELECT * FROM project_jobs WHERE id=? AND session=?",
+                    (job_id, current["session"]),
+                ).fetchone()
+                if row is None:
+                    raise TaskError("Project job unavailable")
+            else:
+                row = lookup(db, job_id)
             task = self.store.task(db, row["task"])
+            if bound_task is not None and task["session"] != current["session"]:
+                raise TaskError("Project job unavailable")
             self.gateway.check_scope(json.loads(task["scope"]), inspect=True)
+            reconcile_jobs(db, job_id if bound_task is not None else None)
+            row = lookup(db, job_id)
             if operation == "cancel" and row["state"] in ACTIVE:
                 db.execute("UPDATE project_jobs SET cancel=1 WHERE id=?", (job_id,))
                 row = lookup(db, job_id)

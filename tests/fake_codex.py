@@ -29,9 +29,8 @@ def response(req, **result):
     emit({"id": req["id"], "result": result})
 
 
-def project_job_fixture(config, common):
-    assert config is not None, "Project Job tool was not registered"
-    assert config["tools"]["project_job_start"]["approval_mode"] == "approve"
+def project_job_fixture(config, common, existing_job=None):
+    assert config is not None, "Project Job tools were not registered"
     with subprocess.Popen(
         [config["command"], *config["args"]],
         stdin=subprocess.PIPE,
@@ -44,28 +43,54 @@ def project_job_fixture(config, common):
             adapter.stdin.flush()
             return json.loads(adapter.stdout.readline())["result"]
 
-        tools = [t["name"] for t in rpc("tools/list")["tools"]]
-        args = {"argv": ["/bin/true"], "idempotency_key": "fixture-job", "timeout_s": 60}
-        item = {
-            "type": "mcpToolCall",
-            "server": "bridge_project",
-            "id": "fixture-job-call",
-            "tool": "project_job_start",
-            "arguments": args,
-        }
-        try:
+        def call(name, args):
+            item = {
+                "type": "mcpToolCall",
+                "server": "bridge_project",
+                "id": str(uuid4()),
+                "tool": name,
+                "arguments": args,
+            }
             note("item/started", **common, item=item)
-            result = rpc("tools/call", name=item["tool"], arguments=args)
+            result = rpc("tools/call", name=name, arguments=args)
             note("item/completed", **common, item=item)
             assert not result["isError"], result
+            return json.loads(result["content"][0]["text"])
+
+        try:
+            definitions = {t["name"]: t for t in rpc("tools/list")["tools"]}
+            receipt = None
+            if existing_job is None:
+                assert config["tools"]["project_job_start"]["approval_mode"] == "approve"
+                receipt = call(
+                    "project_job_start",
+                    {"argv": ["/bin/true"], "idempotency_key": "fixture-job", "timeout_s": 60},
+                )
+                job_id = receipt["job_id"]
+            else:
+                assert "project_job_start" not in definitions
+                job_id = existing_job
+            views = {}
+            for name in ("project_job_status", "project_job_result", "project_job_logs"):
+                assert config["tools"][name]["approval_mode"] == "approve"
+                assert definitions[name]["annotations"]["readOnlyHint"] is True
+                assert definitions[name]["annotations"]["destructiveHint"] is False
+                views[name] = call(name, {"job_id": job_id})
+                assert views[name]["job_id"] == job_id
             write(
-                "project_job",
-                tools=tools,
+                "project_job" if existing_job is None else "project_job_query",
+                tools=list(definitions),
                 enabled_tools=config["enabled_tools"],
-                receipt=json.loads(result["content"][0]["text"]),
+                receipt=receipt,
+                views=views,
                 approval=approval,
                 reviewer=reviewer,
             )
+            forbidden = rpc("tools/call", name="project_job_cancel", arguments={"job_id": job_id})
+            assert forbidden["isError"], forbidden
+            if existing_job is not None:
+                forbidden = rpc("tools/call", name="project_job_start", arguments={})
+                assert forbidden["isError"], forbidden
             if approval == "never":
                 forbidden = rpc("tools/call", name="reviewed_project_exec", arguments={})
                 assert forbidden["isError"], forbidden
@@ -119,7 +144,10 @@ for line in sys.stdin:
             cwd=cwd,
             model=model,
             effort=effort,
-            project_job_available=project_tools is not None,
+            project_job_available=bool(
+                project_tools and "project_job_start" in project_tools["enabled_tools"]
+            ),
+            project_tools=project_tools["enabled_tools"] if project_tools else [],
         )
         response(
             req,
@@ -145,6 +173,8 @@ for line in sys.stdin:
         response(req, turn={"id": turn})
         if "project-job-fixture" in prompt:
             project_job_fixture(project_tools, common)
+        elif prompt.startswith("project-job-query-fixture "):
+            project_job_fixture(project_tools, common, existing_job=prompt.split()[1])
         note("item/completed", **common, item={"type": "reasoning", "text": "HIDDEN_FIXTURE"})
         note(
             "item/started", **common, item={"type": "commandExecution", "command": "HIDDEN_FIXTURE"}

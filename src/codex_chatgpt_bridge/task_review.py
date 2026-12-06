@@ -14,6 +14,7 @@ from pathlib import Path
 from . import review_mcp
 from .git_operation import direct_git
 from .project_command import spawn_project_command
+from .task_policy import can_start_project_job
 from .task_store import TaskError, canonical
 from .task_worktree import CommandFailure, WorktreeAdd
 
@@ -37,7 +38,10 @@ class ProjectTurn:
         self.scope = scope
         self.reviewed = reviewed
         self.global_files = reviewed and bool(scope.get("global_file_review"))
-        self.tools = review_mcp.tool_names(self.global_files, job_only=not reviewed)
+        self.query_only = not reviewed and not can_start_project_job(scope)
+        self.tools = review_mcp.tool_names(
+            self.global_files, job_only=not reviewed, query_only=self.query_only
+        )
         self.sink = sink
         self.executable = str(Path(executable).resolve())
         self.calls = {}
@@ -63,6 +67,7 @@ class ProjectTurn:
                 address,
                 *(["--global-files"] if self.global_files else []),
                 *(["--job-only"] if not self.reviewed else []),
+                *(["--query-only"] if self.query_only else []),
             ],
             "required": True,
             "enabled": True,
@@ -229,7 +234,7 @@ class ProjectTurn:
                         not call["used"]
                         and call["name"] == name
                         and call["args"] == signature
-                        and (name in (review_mcp.BASE, review_mcp.JOB) or call["approved"])
+                        and (name not in review_mcp.REVIEWED or call["approved"])
                     ):
                         call["used"] = True
                         return call.get("review_id")
@@ -267,6 +272,10 @@ class ProjectTurn:
                     receipt["status"] not in {"failed", "interrupted"},
                     canonical(receipt),
                 )
+            elif name in review_mcp.JOB_QUERIES:
+                view = await self.sink.query_project_job(review_mcp.JOB_QUERIES[name], args)
+                details = {"operation": name, "job_id": view["job_id"]}
+                success, output = True, canonical(view)
             elif name == review_mcp.GIT:
                 if not rid:
                     raise TaskError("Missing official Git review")

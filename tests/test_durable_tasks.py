@@ -11,6 +11,7 @@ import httpx
 import pytest
 import uvicorn
 
+from codex_chatgpt_bridge import project_job_worker, review_mcp
 from codex_chatgpt_bridge.config import BridgeConfig, BridgeGrant, save_config
 from codex_chatgpt_bridge.gateway import LocalGateway
 from codex_chatgpt_bridge.history_rpc import HistoryError
@@ -151,10 +152,13 @@ async def test_workspace_write_project_job_from_native_turn(site, monkeypatch, r
         assert call["receipt"]["job_id"] == job
         assert call["approval"] == ("on-request" if reviewed else "never")
         assert call["reviewer"] == ("auto_review" if reviewed else None)
-        expected = {"project_job_start"}
+        expected = {"project_job_start", *review_mcp.JOB_QUERIES}
         if reviewed:
             expected.update({"project_exec", "reviewed_project_exec", "reviewed_git"})
         assert set(call["tools"]) == set(call["enabled_tools"]) == expected
+        assert call["views"][review_mcp.JOB_STATUS]["status"] == "queued"
+        assert not call["views"][review_mcp.JOB_RESULT]["ready"]
+        assert call["views"][review_mcp.JOB_LOGS]["next_cursor"] == 0
         assert (await g.project_job_status(job_id=job))["status"] == "queued"
         assert not (await g.project_job_result(job_id=job))["ready"]
 
@@ -191,7 +195,7 @@ async def test_local_file_write_continuation_registers_background_job_tool(site,
 
 
 @pytest.mark.parametrize("level", ["read_only", "local_file_write"])
-async def test_readonly_native_turn_has_no_background_job_tool(site, level):
+async def test_readonly_native_turn_has_only_background_query_tools(site, level):
     project, trace, _, _, build = site
     g = build()
     async with running(g):
@@ -206,6 +210,44 @@ async def test_readonly_native_turn_has_no_background_job_tool(site, level):
         assert finished["project_job_ids"] == []
         (call,) = calls(trace, "thread/start")
         assert not call["project_job_available"]
+        assert set(call["project_tools"]) == set(review_mcp.JOB_QUERIES)
+
+
+async def test_readonly_continuation_can_query_previous_session_job(site, monkeypatch):
+    project, trace, cfg, path, build = site
+    cfg.codex_executable = str(project.parent / "codex")
+    save_config(cfg, path)
+    g = build()
+    monkeypatch.setattr(g.project_jobs, "launch", lambda job, budget: None)
+
+    async def fixture_spawn(**kwargs):
+        return await asyncio.create_subprocess_exec(
+            "/bin/echo", "finished", stdout=asyncio.subprocess.PIPE, start_new_session=True
+        )
+
+    monkeypatch.setattr(project_job_worker, "spawn_project_command", fixture_spawn)
+    async with running(g):
+        original = await g.codex_delegate(
+            cwd=str(project), task="project-job-fixture", permission_level="local_file_write"
+        )
+        previous = await state(g, original["task_id"], "succeeded", "failed", "interrupted")
+        assert previous["status"] == "succeeded"
+        (job,) = previous["project_job_ids"]
+        await project_job_worker.supervise(g, job)
+        continued = await g.codex_task_submit(
+            bridge_session_id=original["bridge_session_id"],
+            prompt=f"project-job-query-fixture {job}",
+            permission_level="read_only",
+            idempotency_key="query-previous-job",
+        )
+        finished = await state(g, continued["task_id"], "succeeded", "failed", "interrupted")
+        assert finished["status"] == "succeeded" and finished["project_job_ids"] == []
+        assert finished["codex_session_id"] == previous["codex_session_id"]
+        (call,) = calls(trace, "project_job_query")
+        assert set(call["tools"]) == set(review_mcp.JOB_QUERIES)
+        assert call["views"][review_mcp.JOB_RESULT]["ready"]
+        assert call["views"][review_mcp.JOB_RESULT]["exit_code"] == 0
+        assert call["views"][review_mcp.JOB_LOGS]["text"] == "finished\n"
 
 
 async def test_lost_http_response_replay_and_continue(site):

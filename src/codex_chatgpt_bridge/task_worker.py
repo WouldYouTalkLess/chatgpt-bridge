@@ -29,11 +29,17 @@ TOOL_KINDS = {
     "imageView",
 }
 FRAME_LIMIT = 32 * 1024 * 1024
-JOB_INSTRUCTIONS = (
+JOB_START_INSTRUCTIONS = (
     "For a long foreground command, use bridge_project.project_job_start with a stable "
     "idempotency_key and authorized timeout_s. Preserve per-seat budgets and any shared "
-    "absolute deadline_at. Return its job_id as submitted; the caller can poll "
-    "project_job_result. The job uses the ordinary task permissions. "
+    "absolute deadline_at. Save and report its job_id as submitted. The job uses the ordinary "
+    "task permissions. "
+)
+JOB_QUERY_INSTRUCTIONS = (
+    "Use bridge_project.project_job_status, project_job_logs and project_job_result to inspect "
+    "jobs in this Bridge session. Use next_cursor for incremental logs and wait for ready=true "
+    "before treating an experiment as finished or starting the next serial job. Check exit_code "
+    "and status; avoid rapid polling. The caller can also query these job IDs. "
 )
 
 
@@ -240,7 +246,7 @@ class AppWorker:
                 "request_permissions_tool",
             ):
                 args.extend(["-c", "features." + feature + "=false"])
-        elif can_start_project_job(scope):
+        elif scope.get("backend", "codex") == "codex":
             self.project_tools = ProjectTurn(
                 scope,
                 sink,
@@ -310,7 +316,9 @@ class AppWorker:
         review_turn = {}
         if self.project_tools:
             overrides["mcp_servers." + review_mcp.SERVER] = await self.project_tools.start()
-            opts["developerInstructions"] = JOB_INSTRUCTIONS
+            opts["developerInstructions"] = (
+                JOB_START_INSTRUCTIONS if can_start_project_job(scope) else ""
+            ) + JOB_QUERY_INSTRUCTIONS
         if self.review:
             # The reviewer has no local execution environment. Every project command
             # uses the broker's independent named permission profile.
@@ -333,7 +341,8 @@ class AppWorker:
                     "For either, optional affected_paths must match that same list. "
                     "Supply explicit HTTPS destinations for remote "
                     "requests. Report the review and execution outcomes. "
-                    + JOB_INSTRUCTIONS
+                    + JOB_START_INSTRUCTIONS
+                    + JOB_QUERY_INSTRUCTIONS
                     + "Use bridge_project.project_exec for short project commands, including "
                     'reads and file patches. Use project_exec argv ["apply_patch", "<patch>"] '
                     "for ordinary edits, including nested worktrees, using paths relative to the "
