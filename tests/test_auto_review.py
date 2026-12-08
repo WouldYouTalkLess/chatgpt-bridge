@@ -420,3 +420,29 @@ async def test_network_policy_shared_by_worker_and_project_commands(
             assert "allow_upstream_proxy=false" in policy
         else:
             assert policy.endswith(".network.enabled=false")
+
+
+@pytest.mark.skipif(
+    os.environ.get("BRIDGE_TEST_OFFICIAL_REVIEW") != "1",
+    reason="opt in to a real Codex and Reviewer model turn",
+)
+async def test_official_init_receipt(site):
+    root, cfg, path = site
+    cfg.directory_grant_roots = [root.parent]
+    cfg.codex_executable = os.environ.get("BRIDGE_TEST_CODEX", cfg.codex_executable)
+    save_config(cfg, path)
+    gateway = LocalGateway(cfg, config_path=path)
+    await gateway.runtime.start()
+    try:
+        receipt = await gateway.git_init(path=str(root))
+        if not receipt.get("initialized"):
+            async with asyncio.timeout(200):
+                while not receipt.get("initialized"):
+                    receipt = await gateway.codex_task_status(task_id=receipt["task_id"])
+                    assert receipt["status"] not in {"failed", "cancelled", "interrupted"}, (
+                        receipt.get("error")
+                    )
+                    await asyncio.sleep(0.5)
+        assert (root / ".git/HEAD").read_text() == "ref: refs/heads/main\n"
+    finally:
+        await gateway.runtime.close()

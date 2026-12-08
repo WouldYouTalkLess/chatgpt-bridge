@@ -38,7 +38,8 @@ GIT = [
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
-    "core.fsmonitor=false",
+    # An empty override disables both the old hook-path form and newer booleans.
+    "core.fsmonitor=",
     "-c",
     "gc.auto=0",
     "-c",
@@ -161,6 +162,72 @@ def git_lock(directory_fd, name):
                     os.stat(name, dir_fd=directory_fd, follow_symlinks=False), os.fstat(f.fileno())
                 ):
                     os.unlink(name, dir_fd=directory_fd)
+
+
+async def publish_ref(
+    run, temp, readonly, common, worktree, name, old, commit, reason, *, head_admin=None
+):
+    ref = common / name
+    log = common / "logs" / name
+    for path in (ref, log, common / "packed-refs"):
+        safe_path(common.parent, path)
+    # Git's ref transaction also needs HEAD.lock even when advancing a named
+    # branch. Keep the real HEAD pinned; let Git lock a private copy of HEAD
+    # and use the common repository for the atomic old-OID -> new-OID update.
+    with ExitStack() as stack:
+        if old is None:
+            # Fresh repositories have no reflog directories (and a branch may
+            # have a new namespace). Prepare only the reviewed ref/log parents.
+            for parent in (ref.parent, log.parent):
+                stack.enter_context(directory(common, parent, rollback=True))
+        transaction = temp / ("ref-rollback" if commit is None else "ref-transaction")
+        transaction.mkdir()
+        (transaction / "HEAD").write_text(("ref: " + name if head_admin else commit or old) + "\n")
+        if commit is None:
+            # The caller holds the shared packed-refs lock. Only this freshly
+            # created loose ref and its reflog can need removal. Let Git take
+            # its additional packed-refs.lock in a private files backend.
+            if packed_oid(common, name) is not None:
+                invalid("Cannot roll back a packed branch")
+            (transaction / "objects").symlink_to(common / "objects", target_is_directory=True)
+            (transaction / "refs").mkdir()
+            for prefix in ("refs/heads", "logs/refs/heads"):
+                path = transaction / prefix
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.symlink_to(common / prefix, target_is_directory=True)
+            if len(old) == 64:
+                (transaction / "config").write_text(
+                    "[core]\nrepositoryformatversion=1\n[extensions]\nobjectformat=sha256\n"
+                )
+        else:
+            (transaction / "commondir").write_text(str(common) + "\n")
+        updates = {**readonly, str(transaction): "write", str(ref.parent): "write"}
+        if log.parent.is_dir():
+            updates[str(log.parent)] = "write"
+        if head_admin is not None and (head_admin / "logs").is_dir():
+            headlogs = head_admin / "logs"
+            (transaction / "logs").symlink_to(headlogs, target_is_directory=True)
+            updates[str(headlogs)] = "write"
+            if head_admin == common and (headlogs / "refs").is_dir():
+                updates[str(headlogs / "refs")] = "read"
+        await run(
+            [
+                *GIT,
+                "--git-dir=" + str(transaction),
+                "--work-tree=" + str(worktree),
+                "update-ref",
+                "--no-deref",
+                "-m",
+                reason,
+                *(
+                    ["-d", name, old]
+                    if commit is None
+                    else [name, commit, old or "0" * len(commit)]
+                ),
+            ],
+            "publish reviewed ref",
+            updates,
+        )
 
 
 @dataclass(frozen=True)
@@ -408,8 +475,11 @@ class GitChange:
             ):
                 invalid("affected_paths must list distinct worktree-relative paths")
             if command:
-                from .git_operation import asset
+                from .git_operation import REMOTE, asset, readonly_argv
+                from .git_transaction import verify_affected_paths
 
+                if readonly_argv(command) or command[1] in REMOTE - {"pull"}:
+                    verify_affected_paths(affected, ())
                 for name in affected:
                     path = wt / name
                     if Path(name).is_absolute() or Path(name).as_posix() != name:
@@ -835,87 +905,57 @@ class GitChange:
             return await transaction.execute(run, [*git, *self.argv[1:]], self.argv[1])
 
     async def update_branch(self, run, temp, readonly, commit, reason):
-        await self.publish_ref(
-            run, temp, readonly, "refs/heads/" + self.branch, self.head, commit, reason
+        await publish_ref(
+            run,
+            temp,
+            readonly,
+            self.common,
+            self.worktree,
+            "refs/heads/" + self.branch,
+            self.head,
+            commit,
+            reason,
+            head_admin=self.admin,
         )
 
-    async def publish_ref(self, run, temp, readonly, name, old, commit, reason):
-        branch_ref = "refs/heads/" + self.branch
-        ref = self.common / name
-        log = self.common / "logs" / name
-        # Git's ref transaction also needs HEAD.lock even when advancing a named
-        # branch. Keep the real HEAD pinned; let Git lock a private copy of HEAD
-        # and use the common repository for the atomic old-OID -> new-OID update.
-        with ExitStack() as stack:
-            if old is None:
-                # Fresh repositories have no reflog directories (and a branch may
-                # have a new namespace). Prepare only the reviewed ref/log parents.
-                for parent in (ref.parent, log.parent):
-                    stack.enter_context(directory(self.common, parent))
-            transaction = temp / "ref-transaction"
-            transaction.mkdir()
-            (transaction / "HEAD").write_text("ref: " + branch_ref + "\n")
-            (transaction / "commondir").write_text(str(self.common) + "\n")
-            (transaction / "logs").symlink_to(self.admin / "logs", target_is_directory=True)
-            updates = {**readonly, str(transaction): "write", str(ref.parent): "write"}
-            if log.parent.is_dir():
-                updates[str(log.parent)] = "write"
-            headlogs = self.admin / "logs"
-            if name == branch_ref and headlogs.is_dir():
-                updates[str(headlogs)] = "write"
-                if self.admin == self.common and (headlogs / "refs").is_dir():
-                    updates[str(headlogs / "refs")] = "read"
-            await run(
-                [
-                    *GIT,
-                    "--git-dir=" + str(transaction),
-                    "--work-tree=" + str(self.worktree),
-                    "update-ref",
-                    "--no-deref",
-                    "-m",
-                    reason,
-                    name,
-                    commit,
-                    old if old is not None else "0" * len(commit),
-                ],
-                "advance current branch",
-                updates,
-            )
-
     def runner(self, readonly, executable, redact):
-        async def run(argv, phase, rules=readonly, *, allowed=(0,), network=False, cwd=None):
-            proc = await spawn_project_command(
-                cwd or self.worktree,
-                rules,
-                argv,
-                executable,
-                network,
-                network and self.private_network,
-                merge_stderr=False,
+        return git_runner(self.worktree, readonly, executable, redact, self.private_network)
+
+
+def git_runner(worktree, readonly, executable, redact, private_network=False):
+    async def run(argv, phase, rules=readonly, *, allowed=(0,), network=False, cwd=None):
+        proc = await spawn_project_command(
+            cwd or worktree,
+            rules,
+            argv,
+            executable,
+            network,
+            network and private_network,
+            merge_stderr=False,
+        )
+
+        async def capture(stream):
+            data = bytearray()
+            while block := await stream.read(65536):
+                data.extend(block)
+                if len(data) > 1024 * 1024:
+                    raise CommandFailure("execution", f"Git {phase} output exceeds 1 MiB")
+            return bytes(data)
+
+        readers = [asyncio.create_task(capture(s)) for s in (proc.stdout, proc.stderr)]
+        try:
+            stdout, stderr = await asyncio.gather(*readers)
+            code = await proc.wait()
+        finally:
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            await asyncio.gather(*readers, return_exceptions=True)
+            await proc.wait()
+        if code not in allowed:
+            reason = redact(stderr.decode(errors="replace").strip())[:800]
+            raise CommandFailure(
+                "execution", f"Git {phase} exited {code}: {reason}", exit_code=code
             )
+        return stdout
 
-            async def capture(stream):
-                data = bytearray()
-                while block := await stream.read(65536):
-                    data.extend(block)
-                    if len(data) > 1024 * 1024:
-                        raise CommandFailure("execution", f"Git {phase} output exceeds 1 MiB")
-                return bytes(data)
-
-            readers = [asyncio.create_task(capture(s)) for s in (proc.stdout, proc.stderr)]
-            try:
-                stdout, stderr = await asyncio.gather(*readers)
-                code = await proc.wait()
-            finally:
-                with suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                await asyncio.gather(*readers, return_exceptions=True)
-                await proc.wait()
-            if code not in allowed:
-                reason = redact(stderr.decode(errors="replace").strip())[:800]
-                raise CommandFailure(
-                    "execution", f"Git {phase} exited {code}: {reason}", exit_code=code
-                )
-            return stdout
-
-        return run
+    return run

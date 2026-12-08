@@ -267,6 +267,16 @@ class TaskStore:
         a = db.execute("SELECT * FROM attempts WHERE id=?", (t["attempt"],)).fetchone()
         scope = json.loads(t["scope"])
         orca = {}
+        if "git_init_branch" in scope:
+            receipt = db.execute(
+                "SELECT 1 FROM events WHERE task=? AND kind='project_command' "
+                "AND json_extract(data,'$.operation')='git_init' "
+                "AND json_extract(data,'$.reviewed')=1 "
+                "AND json_extract(data,'$.review_id') IS NOT NULL "
+                "AND json_extract(data,'$.succeeded')=1 LIMIT 1",
+                (t["id"],),
+            ).fetchone()
+            scope["initialized"] = bool(receipt)
         if scope.get("backend") == "orca":
             row = db.execute(
                 "SELECT receipt,completion,output IS NOT NULL AS has_output,"

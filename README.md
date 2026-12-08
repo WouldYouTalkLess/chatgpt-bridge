@@ -261,7 +261,7 @@ codex-chatgpt-bridge disable-codex-tasks
 - `set_bridge_mode`: switch between restricted grants and full delegate mode.
 - `grant_path`: add a persisted read, write, or execute grant from ChatGPT.
 - `grant_directory`: add a persistent grant for an existing directory within locally configured grant roots.
-- `git_init`: initialize an empty Git repository in an explicitly granted directory with read, write and execute permissions.
+- `git_init` submits an officially reviewed initialization in an explicitly granted directory. A pending review returns a task ID. Poll `codex_task_status` for the initialization receipt.
 - `revoke_grant`: remove a persisted grant from ChatGPT.
 - `list_grants`: show approved directories and permissions.
 - `search_files`: search readable grants with ripgrep.
@@ -494,7 +494,7 @@ directory_grant_roots = ["/srv/projects"]
 后续保存时自动使用新名称。空列表关闭该工具。
 
 要从 ChatGPT 初始化本地 Git 仓库，先给目标目录明确授予读、写和执行权限，
-再通过 `git_init` 传入绝对路径和可选的 `initial_branch`（默认 `main`）。
+再通过 `git_init` 传入绝对路径和可选的 `initial_branch`（默认 `main`）。初始化使用专用 Auto-review 任务。若返回 `task_id`，请用 `codex_task_status` 查询 `initialized`。
 该工具仅在 restricted 模式、full 工具配置且设置了 Grant Root 时提供，
 只创建新的 `.git` 元数据，不重新初始化已有仓库，也不会暂存文件、创建提交或修改授权。
 普通任务对 Git 元数据的只读限制和已有 Git 审批机制保持不变。

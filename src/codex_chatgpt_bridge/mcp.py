@@ -48,6 +48,7 @@ class DirectoryGrantArgs(Inputs):
 
 
 class GitInitArgs(Inputs):
+    idempotency_key: str | None = Field(None, min_length=1, max_length=160)
     path: PathArg
     initial_branch: str = Field("main", min_length=1, max_length=128)
 
@@ -323,8 +324,8 @@ def tool_definitions(
                 "Initialize an empty Git repository in an existing canonical directory within "
                 "approved grant roots, with explicit read, write and execute grants. Use only "
                 "when the user explicitly requests repository initialization. Existing Git "
-                "metadata is never replaced. No files are staged or committed, and no permissions "
-                "are changed."
+                "metadata is never replaced. Runs as a dedicated official Auto-review task. "
+                "If pending, poll codex_task_status with the task_id for initialized=true."
             ),
             "inputSchema": GitInitArgs.model_json_schema(),
             "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
@@ -445,7 +446,9 @@ def visible_tool_names(
             }
         )
         if directory_grants_enabled:
-            names.update({"grant_directory", "git_init"})
+            names.add("grant_directory")
+            if enable_codex_tasks:
+                names.add("git_init")
     if enable_codex_tasks:
         names.update(task_names(tool_profile, orca_enabled))
     if local_grant_admin:

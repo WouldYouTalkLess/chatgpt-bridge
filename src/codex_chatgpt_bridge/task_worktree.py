@@ -1,5 +1,6 @@
 """The single Git metadata operation available through the official review gate."""
 
+import errno
 import os
 import re
 import stat
@@ -124,36 +125,53 @@ def check_write(policy, path, *, gitdir=None):
         invalid(f"Task targets or a restricted grant deny writes to {path}")
 
 
-@contextmanager
-def directory(root, path, *, exclusive=False):
-    """Create missing components beneath pinned real directories, never following symlinks."""
-    fd = os.open(root, os.O_NOFOLLOW | os.O_DIRECTORY)
-    current = root
+def remove_empty_directory(parent, name, identity, *, best_effort=False):
     try:
-        for part in path.relative_to(root).parts:
-            if os.readlink(f"/proc/self/fd/{fd}") != str(current):
-                invalid("Project directory moved during worktree preparation")
-            current = current / part
-            try:
-                child = os.open(part, os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=fd)
-            except FileNotFoundError:
+        if os.path.samestat(identity, os.stat(name, dir_fd=parent, follow_symlinks=False)):
+            os.rmdir(name, dir_fd=parent)
+    except OSError as exc:
+        if not best_effort and exc.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+            raise
+
+
+@contextmanager
+def directory(root, path, *, exclusive=False, rollback=False, mode=0o700):
+    """Pin real directories. Optionally remove our still-empty new components on failure."""
+    with ExitStack() as handles, ExitStack() as undo:
+        fd = os.open(root, os.O_NOFOLLOW | os.O_DIRECTORY)
+        current = root
+        try:
+            for part in path.relative_to(root).parts:
+                if os.readlink(f"/proc/self/fd/{fd}") != str(current):
+                    invalid("Project directory moved during worktree preparation")
+                current = current / part
                 try:
-                    os.mkdir(part, 0o700, dir_fd=fd)
-                except FileExistsError:
+                    child = os.open(part, os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=fd)
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(part, mode, dir_fd=fd)
+                    except FileExistsError:
+                        if exclusive and current == path:
+                            invalid("Worktree destination already exists")
+                    else:
+                        if rollback:
+                            pinned = os.dup(fd)
+                            handles.callback(os.close, pinned)
+                            identity = os.stat(part, dir_fd=fd, follow_symlinks=False)
+                            undo.callback(remove_empty_directory, pinned, part, identity)
+                    child = os.open(part, os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=fd)
+                else:
                     if exclusive and current == path:
+                        os.close(child)
                         invalid("Worktree destination already exists")
-                child = os.open(part, os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=fd)
-            else:
-                if exclusive and current == path:
-                    os.close(child)
-                    invalid("Worktree destination already exists")
+                os.close(fd)
+                fd = child
+            if os.readlink(f"/proc/self/fd/{fd}") != str(path):
+                invalid("Project directory moved during worktree preparation")
+            yield fd
+            undo.pop_all()
+        finally:
             os.close(fd)
-            fd = child
-        if os.readlink(f"/proc/self/fd/{fd}") != str(path):
-            invalid("Project directory moved during worktree preparation")
-        yield fd
-    finally:
-        os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -163,9 +181,11 @@ class WorktreeAdd:
     branch: str | None
     checkout: bool
     argv: tuple[str, ...]
+    pinned_start: str
+    affected_paths: tuple[str, ...] | None = None
 
     @classmethod
-    def parse(cls, root, argv, policy):
+    def parse(cls, root, argv, policy, *, affected_paths=None):
         if argv[:3] != ["git", "worktree", "add"]:
             invalid("The Git review grant permits only git worktree add")
         options = iter(argv[3:])
@@ -230,7 +250,20 @@ class WorktreeAdd:
         safe_path(root, meta / "HEAD")
         if os.path.lexists(meta / "commondir") or not (meta / "HEAD").is_file():
             invalid("Worktree creation requires a primary Git checkout")
-        plan = cls(dest, start, branch, checkout is not False, tuple(argv))
+        from .reviewed_git import OID, one_line, packed_oid
+
+        pinned = start.lower()
+        if start == "HEAD":
+            pinned = one_line(meta / "HEAD")
+            if pinned.startswith("ref: "):
+                name = pinned.removeprefix("ref: ")
+                if not name.startswith("refs/heads/"):
+                    invalid("Worktree start must resolve to a local HEAD")
+                safe_path(root, meta / name)
+                pinned = one_line(meta / name) if (meta / name).exists() else packed_oid(meta, name)
+            if not pinned or not OID.fullmatch(pinned):
+                invalid("Worktree HEAD must point to an existing commit")
+        plan = cls(dest, start, branch, checkout is not False, tuple(argv), pinned, affected_paths)
         for ref in plan.ref_paths(meta):
             safe_path(root, ref)
             if os.path.lexists(ref):

@@ -43,6 +43,9 @@ class ProjectTurn:
         self.tools = review_mcp.tool_names(
             self.global_files, job_only=not reviewed, query_only=self.query_only
         )
+        if "git_init_branch" in scope:
+            self.tools = (review_mcp.GIT,) if reviewed else ()
+        self.initialized = False
         self.sink = sink
         self.executable = str(Path(executable).resolve())
         self.calls = {}
@@ -91,6 +94,7 @@ class ProjectTurn:
                 if key in self.calls:
                     raise TaskError("Duplicate project tool call")
                 args = item["arguments"]
+                registration = None
                 root = Path(self.scope["cwd"])
                 if (
                     item["tool"] == review_mcp.REVIEW
@@ -100,7 +104,7 @@ class ProjectTurn:
                     try:
                         self._validate_argv(args.get("argv"))
                         policy = self.sink.reviewed_filesystem(args["write_path"])
-                        WorktreeAdd.parse(root, args["argv"], policy)
+                        registration = WorktreeAdd.parse(root, args["argv"], policy)
                     except (TaskError, OSError, ValueError) as exc:
                         reason = self.sink.redact(str(exc))[:1200]
                         self.sink.output(
@@ -142,6 +146,7 @@ class ProjectTurn:
                         raise CommandFailure("preflight", reason) from exc
                 self.calls[key] = {
                     "git_plan": git_plan,
+                    "registration": registration,
                     "name": item["tool"],
                     "args": canonical(item["arguments"]),
                     "used": False,
@@ -299,6 +304,7 @@ class ProjectTurn:
                                 "write_path": str(operation.worktree / ".git/worktrees"),
                             },
                             git_authorized=lambda: refresh() == operation,
+                            affected_paths=operation.affected,
                         )
                         if not success:
                             raise CommandFailure("execution", output)
@@ -307,6 +313,8 @@ class ProjectTurn:
                             self.sink.filesystem(), self.executable, self.sink.redact, refresh
                         )
                 success = True
+                if operation.operation == "git_init":
+                    self.initialized = True
             elif name == review_mcp.FILE:
                 if not rid:
                     raise TaskError("Missing official file review")
@@ -320,7 +328,12 @@ class ProjectTurn:
                     ) from exc
                 success, output = True, "Applied reviewed file change"
             else:
-                success, output = await self.execute(name, args)
+                registration = None
+                if rid and name == review_mcp.REVIEW:
+                    registration = next(
+                        c["registration"] for c in self.calls.values() if c.get("review_id") == rid
+                    )
+                success, output = await self.execute(name, args, registration=registration)
                 if name == review_mcp.BASE and Path(args["argv"][0]).name == "git":
                     details = {"operation": "git_read"}
             if name in review_mcp.REVIEWED and not success:
@@ -386,7 +399,9 @@ class ProjectTurn:
         ):
             raise TaskError("Invalid project command arguments")
 
-    async def execute(self, name, args, *, git_authorized=None):
+    async def execute(
+        self, name, args, *, git_authorized=None, affected_paths=None, registration=None
+    ):
         if name not in self.tools or name not in (review_mcp.BASE, review_mcp.REVIEW):
             raise TaskError("Unknown project operation")
         argv = args.get("argv")
@@ -403,7 +418,9 @@ class ProjectTurn:
             path = args["write_path"]
             policy = self.sink.reviewed_filesystem(path)
             if path == str(root / ".git/worktrees"):
-                operation = WorktreeAdd.parse(root, argv, policy)
+                operation = WorktreeAdd.parse(root, argv, policy, affected_paths=affected_paths)
+                if registration is not None and registration != operation:
+                    raise CommandFailure("preflight", "Worktree start changed during Auto-review")
 
                 def refresh_worktree():
                     if git_authorized is not None and not git_authorized():
@@ -432,11 +449,11 @@ class ProjectTurn:
             if set(args) != {"argv"}:
                 raise TaskError("Unexpected project command arguments")
             policy = self.sink.filesystem()
-            direct = direct_git(argv, policy)
-            if direct:
-                command, readonly = direct
-                code, output = await self._run(readonly, command, network=False)
-                return code == 0, output
+        direct = direct_git(argv, policy)
+        if direct:
+            command, readonly = direct
+            code, output = await self._run(readonly, command, network=False)
+            return code == 0, output
         code, output = await self._run(policy, argv)
         return code == 0, output
 

@@ -12,7 +12,7 @@ from pathlib import Path
 from .git_compat import RefCreation
 from .git_operation import SAFE_GIT, broker_rules, validate_https
 from .git_transaction import NativeGitTransaction
-from .reviewed_git import OID, config_snapshot, git_lock, validate_branch
+from .reviewed_git import OID, config_snapshot, git_lock, publish_ref, validate_branch
 from .task_worktree import invalid, safe_path
 
 REMOTE_KEY = re.compile(r"remote\.([A-Za-z0-9_][A-Za-z0-9_-]{0,79})\.(url|pushurl|fetch)")
@@ -146,7 +146,19 @@ async def execute_metadata(plan, policy, executable, redact, refresh):
     if refresh() != plan or hashlib.sha256(original).hexdigest() != plan.config_hash:
         invalid("Git authorization or repository configuration changed after review")
     creation = plan.ref_creation
+
+    async def check_tag_policy():
+        if creation and creation.namespace == "tags":
+            signed = await run(
+                [*real, "config", "--bool", "--get", "tag.gpgSign"],
+                "inspect tag signing policy",
+                allowed=(0, 1),
+            )
+            if signed.strip() == b"true":
+                invalid("Repository requires signed tags; use its local signing workflow")
+
     if creation:
+        await check_tag_policy()
         hooks = await run(
             ["/usr/bin/git", "--git-dir=" + str(plan.common), "rev-parse", "--git-path", "hooks"],
             "inspect repository hooks",
@@ -272,10 +284,13 @@ async def execute_metadata(plan, policy, executable, redact, refresh):
                 if await run(refs_query, "recheck refs") != refs or refresh(locked=True) != plan:
                     invalid("Git state or authorization changed before metadata publication")
                 if creation:
-                    await plan.publish_ref(
+                    await check_tag_policy()
+                    await publish_ref(
                         run,
                         temp,
                         readonly,
+                        plan.common,
+                        plan.worktree,
                         creation.ref,
                         None,
                         creation.target,

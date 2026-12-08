@@ -373,6 +373,11 @@ class AppWorker:
                     else ""
                 ),
             )
+        if "git_init_branch" in scope:
+            opts["developerInstructions"] = (
+                "Use only bridge_project.reviewed_git with the exact arguments in the prompt. "
+                "Report the result of the official review and tool execution."
+            )
         existing = task["native"]
         if existing:
             saved = (
@@ -446,6 +451,8 @@ class AppWorker:
             await self.frame(sink)
         if self.review and (self.review.error or self.review.reviews):
             raise TaskError(self.review.error or "Official review did not finish")
+        if "git_init_branch" in scope and not self.review.initialized:
+            raise TaskError("No successful reviewed initialization receipt")
         if self.outcome == "completed":
             return self.final or self.last_message
         if self.outcome in {"failed", "interrupted"}:

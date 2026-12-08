@@ -1,6 +1,7 @@
 """Run reviewed Git in a disposable checkout and publish only scoped Git effects."""
 
 import asyncio
+import hashlib
 import os
 import re
 import stat
@@ -10,9 +11,18 @@ from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .git_transaction import NativeGitTransaction
+from .git_checkout import checkout_options, install_checkout, rename_entry
+from .git_index import index_version
+from .git_transaction import NativeGitTransaction, verify_affected_paths
 from .reviewed_git import BUSY, GIT, OID, git_lock, index_bytes
-from .task_worktree import check_write, directory, has_nested_git_repository, invalid, safe_path
+from .task_worktree import (
+    CommandFailure,
+    check_write,
+    directory,
+    has_nested_git_repository,
+    invalid,
+    safe_path,
+)
 
 READ = frozenset(
     [
@@ -213,6 +223,30 @@ def visible_untracked(root, data, policy):
     )
 
 
+def auxiliary_metadata(meta):
+    # Index, refs and configuration have their own validators. Record other
+    # durable files as well so an unsupported metadata-only write cannot be
+    # reported as an unchanged checkout.
+    result = {}
+    for top in meta.iterdir():
+        if top.name in {"config", "HEAD", "index", "refs", "packed-refs", "objects"}:
+            continue
+        for path in top.rglob("*") if top.is_dir() else (top,):
+            if path.is_file():
+                with path.open("rb") as stream:
+                    result[str(path.relative_to(meta))] = hashlib.file_digest(
+                        stream, "sha256"
+                    ).digest()
+    return result
+
+
+def ordinary_index_paths(flags):
+    entries = flags.split(b"\0")
+    if entries.pop() or any(not row.startswith(b"H ") for row in entries):
+        invalid("Unsupported Git index flags or unmerged entries require the local workflow")
+    return {row[2:] for row in entries}
+
+
 async def check_workflow(plan, run, verb, ff, real):
     # Ask Git without the broker's hooksPath override to respect local workflows.
     query = ["/usr/bin/git", "--git-dir=" + str(plan.admin), "--work-tree=" + str(plan.worktree)]
@@ -250,12 +284,6 @@ async def check_workflow(plan, run, verb, ff, real):
         )
         if verify.strip() == b"true":
             invalid("Repository requires local signature verification")
-    if verb not in REMOTE:
-        flags = await run([*real, "ls-files", "-v", "-z"], "inspect index flags")
-        if any(row[:1] != b"H" for row in flags.split(b"\0") if row):
-            invalid("A sparse, unmerged or assume-unchanged index requires its local workflow")
-        if (await run([*real, "rev-parse", "--shared-index-path"], "inspect split index")).strip():
-            invalid("A split Git index requires its local workflow")
 
 
 def broker_rules(policy, tmp):
@@ -295,7 +323,7 @@ async def transfer(run, src, dst, objects, roots, control, rules, *, local=False
     )
 
 
-async def transport(run, repo, verb, url, ref):
+async def transport(run, repo, verb, url, ref, *, lease=None):
     transport = [
         "/usr/bin/env",
         "GIT_ALLOW_PROTOCOL=https",
@@ -315,6 +343,8 @@ async def transport(run, repo, verb, url, ref):
         "fetch.writeCommitGraph=false",
     ]
     extra = ["--no-tags", "--no-recurse-submodules"] if verb == "fetch" else []
+    if lease is not None:
+        extra = ["--force-with-lease=" + lease]
     isolated = {":minimal": "read", str(repo): "write", "/etc/ssl/certs": "read"}
     return await run([*transport, verb, *extra, url, ref], verb, isolated, network=True, cwd=repo)
 
@@ -346,27 +376,136 @@ async def remote_git(plan, run, real, readonly, refresh, redact):
             or oid(await run([*real, "rev-parse", "HEAD"], "remote HEAD")) != plan.head
         ):
             invalid("Remote Git authorization or HEAD changed before transport")
-        output = await transport(run, repo, verb, url, ref)
-        if verb != "fetch":
-            return redact(output.decode(errors="replace")) or f"git {verb} completed"
-        fetched = oid(
-            await run([*git, "rev-parse", "--verify", "FETCH_HEAD^{commit}"], "fetch result", rules)
-        )
-        if refresh() != plan:
-            invalid("Git grant changed during fetch")
-        importer = control / "import"
-        await run([*SAFE_GIT, "init", "--bare", "-q", *fmt, str(importer)], "init importer", rules)
-        await transfer(
-            run,
-            git,
-            [*SAFE_GIT, "--git-dir=" + str(importer)],
-            plan.common / "objects",
-            [fetched],
-            control,
+        if verb == "ls-remote":
+            output = await transport(run, repo, verb, url, ref)
+            return redact(output.decode(errors="replace")) or "git ls-remote completed"
+
+        def authorized():
+            return refresh() == plan
+
+        if verb == "fetch":
+
+            async def snapshot_fetch():
+                if not (repo / "FETCH_HEAD").exists():
+                    return None
+                return oid(
+                    await run(
+                        [*git, "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+                        "fetch result",
+                        rules,
+                    )
+                )
+
+            async def validate_fetch(before, after):
+                if before is not None or after is None:
+                    invalid("Fetch did not produce a new private commit")
+                return after
+
+            async def publish_fetch(fetched):
+                importer = control / "import"
+                await run(
+                    [*SAFE_GIT, "init", "--bare", "-q", *fmt, str(importer)], "init importer", rules
+                )
+                if not authorized():
+                    invalid("Git grant changed during fetch")
+                await transfer(
+                    run,
+                    git,
+                    [*SAFE_GIT, "--git-dir=" + str(importer)],
+                    plan.common / "objects",
+                    [fetched],
+                    control,
+                    rules,
+                )
+                await run([*real, "cat-file", "-e", fetched + "^{commit}"], "verify fetched commit")
+                return "Fetched " + fetched + " (use this full commit ID to merge)"
+
+            transaction = NativeGitTransaction(
+                repo, repo, (), snapshot_fetch, validate_fetch, publish_fetch, authorized
+            )
+            return await transaction.apply(lambda: transport(run, repo, verb, url, ref))
+
+        dest = ref.removeprefix("HEAD:")
+
+        async def remote_tip():
+            raw = await transport(run, repo, "ls-remote", url, dest)
+            if not raw:
+                return None
+            parts = raw.rstrip(b"\n").split(b"\t")
+            if len(parts) != 2 or parts[1] != dest.encode():
+                invalid("Remote returned an unexpected ref")
+            return oid(parts[0])
+
+        old = await remote_tip()
+        peer = tmp / "peer"
+        await run(
+            [*SAFE_GIT, "init", "--bare", "-q", "--template=", *fmt, str(peer)],
+            "prepare push destination",
             rules,
         )
-        await run([*real, "cat-file", "-e", fetched + "^{commit}"], "verify fetched commit")
-        return "Fetched " + fetched + " (use this full commit ID to merge)"
+        (peer / "objects/info/alternates").write_text(str(repo / "objects") + "\n")
+        local_peer = [*SAFE_GIT, "--git-dir=" + str(peer)]
+        if old is not None:
+            # Only a fast-forward may use the conditional remote write below.
+            await run(
+                [*git, "merge-base", "--is-ancestor", old, plan.head],
+                "require fast-forward push",
+                rules,
+            )
+            await run([*local_peer, "update-ref", dest, old], "pin destination ref", rules)
+
+        async def snapshot_push():
+            return await run(
+                [*local_peer, "for-each-ref", "--format=%(objectname) %(refname)"],
+                "inspect push effects",
+                rules,
+            )
+
+        async def validate_push(before, after):
+            def record(value):
+                return (value + " " + dest + "\n").encode() if value else b""
+
+            if before != record(old) or after != record(plan.head):
+                invalid("Native push effects differ from the approved ref update")
+            return plan.head
+
+        async def publish_push(target):
+            try:
+                async with asyncio.timeout(45):
+                    await transport(run, repo, "push", url, ref, lease=dest + ":" + (old or ""))
+            except (CommandFailure, TimeoutError, OSError):
+                # A peer can commit the update before its acknowledgement is lost.
+                pass
+            try:
+                async with asyncio.timeout(20):
+                    if not authorized():
+                        invalid("Remote verification grant changed")
+                    observed = await remote_tip()
+            except (CommandFailure, TimeoutError, OSError):
+                observed = None
+            if observed != target:
+                raise CommandFailure(
+                    "verification",
+                    "Push outcome unconfirmed; inspect the remote ref before retrying",
+                    publication_outcome="unconfirmed",
+                    retry_safe=False,
+                )
+            return f"Verified {dest} at {target}"
+
+        preview = [
+            "/usr/bin/env",
+            "GIT_ALLOW_PROTOCOL=file",
+            *git,
+            "-c",
+            "protocol.file.allow=always",
+            "-c",
+            f"url.{peer}.insteadOf={url}",
+            *plan.command[1:],
+        ]
+        transaction = NativeGitTransaction(
+            tmp, repo, (), snapshot_push, validate_push, publish_push, authorized
+        )
+        return await transaction.execute(run, preview, "preview native push")
 
 
 async def execute_git(plan, policy, executable, redact, refresh):
@@ -423,7 +562,24 @@ async def execute_git(plan, policy, executable, redact, refresh):
         refs = await run([*real, "for-each-ref", ref_format], "read refs")
         project_refs(meta, refs)
         cfgfile = meta / "config"
-        shadow = [*SAFE_GIT, "--git-dir=" + str(meta), "--work-tree=" + str(tree)]
+
+        async def setting(key, default):
+            data = await run(
+                [
+                    "/usr/bin/git",
+                    "--git-dir=" + str(plan.admin),
+                    "config",
+                    "--default",
+                    default,
+                    "--get",
+                    key,
+                ],
+                "read checkout setting",
+            )
+            return data.decode()
+
+        options = await checkout_options(setting, plan.common)
+        shadow = [*SAFE_GIT, *options, "--git-dir=" + str(meta), "--work-tree=" + str(tree)]
 
         async def git(*argv, phase=None, net=False, allowed=(0,)):
             return await run(
@@ -443,6 +599,16 @@ async def execute_git(plan, policy, executable, redact, refresh):
             [*real, "diff", "--cached", "--quiet", "--no-ext-diff", "HEAD"],
             "require clean index",
         )
+        tracked = ordinary_index_paths(
+            await run([*real, "ls-files", "-v", "-f", "-z"], "inspect index flags")
+        )
+        committed = await run(
+            [*real, "ls-tree", "-rz", "--name-only", plan.head], "inspect tracked paths"
+        )
+        if tracked != set(committed.split(b"\0")[:-1]):
+            invalid("Intent-to-add index entries require the local workflow")
+        if (await run([*real, "rev-parse", "--shared-index-path"], "inspect split index")).strip():
+            invalid("A split Git index requires its local workflow")
         if not ff:
             await run([*real, "diff", "--quiet", "--no-ext-diff"], "require clean tracked files")
             untracked = await run(
@@ -451,7 +617,11 @@ async def execute_git(plan, policy, executable, redact, refresh):
             )
             if visible_untracked(plan.worktree, untracked, policy):
                 invalid("This Git operation needs a clean starting worktree")
+        base_version = index_version(
+            index_bytes(plan.admin / "index"), len(plan.head) // 2, allow_monitor_cache=True
+        )
         await git("read-tree", "--reset", "-u", plan.head)
+        await git("update-index", "--index-version=" + str(base_version))
 
         native_argv = [*shadow, verb, *args]
         reads = [plan.common / "objects"]
@@ -518,7 +688,14 @@ async def execute_git(plan, policy, executable, redact, refresh):
             head_ref = (await git("symbolic-ref", "-q", "HEAD")).decode().strip()
             all_refs = await git("for-each-ref", ref_format)
             tip = oid(await git("rev-parse", "--verify", "HEAD^{commit}"))
+            tracked = ordinary_index_paths(await git("ls-files", "-v", "-f", "-z"))
+            if (await git("rev-parse", "--shared-index-path")).strip():
+                invalid("A split Git index requires its local workflow")
+            version = index_version(index_bytes(meta / "index"), len(plan.head) // 2)
             index_tree = oid(await git("write-tree"))
+            recorded = await git("ls-tree", "-rz", "--name-only", index_tree)
+            if tracked != set(recorded.split(b"\0")[:-1]):
+                invalid("Intent-to-add index entries require the local workflow")
             if await git("ls-files", "--others", "--ignored", "--exclude-standard", "-z"):
                 invalid("Ignored workspace output is outside this Git transaction")
             # Capture uncommitted worktree effects in a second index. Git cannot
@@ -533,10 +710,21 @@ async def execute_git(plan, policy, executable, redact, refresh):
             work_tree = oid(
                 await run([*capture, "write-tree"], "capture tree", capture_rules, cwd=tree)
             )
-            return head_ref, all_refs, tip, index_tree, work_tree
+            objects = frozenset(
+                p.relative_to(meta / "objects")
+                for p in (meta / "objects").rglob("*")
+                if p.is_file()
+            )
+            return (
+                (head_ref, all_refs, tip, index_tree, work_tree, version),
+                auxiliary_metadata(meta),
+                objects,
+            )
 
         async def validate(before, after):
-            after_ref, updated_refs, tip, index_tree, work_tree = after
+            initial, old_metadata, old_objects = before
+            final, metadata, objects = after
+            after_ref, updated_refs, tip, index_tree, work_tree, version = final
             switching = after_ref != ref
             if switching and not (
                 plan.target_head
@@ -548,16 +736,41 @@ async def execute_git(plan, policy, executable, redact, refresh):
             def others(blob):
                 return {row for row in blob.splitlines() if row.split(b" ")[1] != ref.encode()}
 
-            if before[0] != ref or before[1] != refs or before[2] != plan.head:
+            if initial[:3] != (ref, refs, plan.head):
                 invalid("Starting checkout differs from the reviewed branch")
             if others(refs) != others(updated_refs) or switching and refs != updated_refs:
                 invalid("This command would change a ref outside the reviewed current branch")
-            return None if before == after else (after_ref, tip, index_tree, work_tree)
+            changed = {
+                p
+                for p in old_metadata.keys() | metadata.keys()
+                if old_metadata.get(p) != metadata.get(p)
+            }
+            # These are disposable records generated by native integration. Other
+            # commands cannot use them as a standalone, unpublishable effect.
+            transient = {
+                "ORIG_HEAD",
+                "FETCH_HEAD",
+                "MERGE_MSG",
+                "COMMIT_EDITMSG",
+                "AUTO_MERGE",
+                "SQUASH_MSG",
+            }
+            allowed = {"logs/HEAD", "logs/" + after_ref, "logs/" + ref}
+            if workflow in {"merge", "rebase", "cherry-pick", "revert", "reset"}:
+                allowed.update(transient)
+            if changed - allowed:
+                invalid("Git produced repository metadata outside the reviewed effects")
+            if initial == final:
+                if objects != old_objects or changed - transient:
+                    invalid("Standalone objects or reflog changes require the local workflow")
+                verify_affected_paths(plan.affected, ())
+                return None
+            return after_ref, tip, index_tree, work_tree, version
 
         async def publish_checkout(effect):
             if effect is None:
                 return "No current branch, index or worktree changes"
-            after_ref, tip, index_tree, work_tree = effect
+            after_ref, tip, index_tree, work_tree, version = effect
             switching = after_ref != ref
             # Build a trusted, config-free gitdir for object import and checkout. Only
             # trusted Git plumbing receives temporary access to the real object store.
@@ -565,7 +778,12 @@ async def execute_git(plan, policy, executable, redact, refresh):
             await run(
                 [*SAFE_GIT, "init", "-q", "--bare", *fmt, str(stage)], "init publisher", preparer
             )
-            gitdir = [*SAFE_GIT, "--git-dir=" + str(stage), "--work-tree=" + str(plan.worktree)]
+            gitdir = [
+                *SAFE_GIT,
+                *options,
+                "--git-dir=" + str(stage),
+                "--work-tree=" + str(plan.worktree),
+            ]
             (stage / "objects/info/alternates").write_text(str(meta / "objects") + "\n")
             (stage / "HEAD").write_text(plan.head + "\n")
             old_index = index_bytes(plan.admin / "index")
@@ -586,6 +804,8 @@ async def execute_git(plan, policy, executable, redact, refresh):
                     for obj in {tip, index_tree, work_tree}:
                         await run([*real, "cat-file", "-e", obj], "verify published object")
 
+            if await checkout_options(setting, plan.common) != options:
+                invalid("Checkout settings changed before publication")
             await publish(
                 plan,
                 policy,
@@ -601,6 +821,7 @@ async def execute_git(plan, policy, executable, redact, refresh):
                 refresh,
                 import_objects,
                 after_ref if switching else None,
+                version,
             )
             return f"Applied git {verb} on {after_ref.removeprefix('refs/heads/')}; HEAD {tip}"
 
@@ -625,7 +846,7 @@ async def changed_paths(plan, policy, preparer, run, gitdir, after, *, check_col
     items = raw.split(b"\0")
     if items.pop() != b"" or len(items) % 2:
         invalid("Incomplete changed-path manifest")
-    paths = []
+    paths = {}
     for header, name in zip(items[::2], items[1::2], strict=True):
         modes = header.lstrip(b":").split()[:2]
         if len(modes) != 2 or any(m not in {b"000000", b"100644", b"100755"} for m in modes):
@@ -634,7 +855,7 @@ async def changed_paths(plan, policy, preparer, run, gitdir, after, *, check_col
         asset(path, plan.worktree, policy)
         if check_collisions and modes[0] == b"000000" and os.path.lexists(path):
             invalid("Incoming path already exists in worktree: " + os.fsdecode(name))
-        paths.append(os.fsdecode(name))
+        paths[os.fsdecode(name)] = tuple(modes)
     return paths
 
 
@@ -653,11 +874,13 @@ async def publish(
     refresh,
     import_objects,
     switch_ref,
+    version,
 ):
     """Validate commit, index and checkout effects before acquiring Git's publication locks."""
-    paths = set(
-        await changed_paths(plan, policy, preparer, run, gitdir, work_tree, check_collisions=True)
+    work_changes = await changed_paths(
+        plan, policy, preparer, run, gitdir, work_tree, check_collisions=True
     )
+    paths = set(work_changes)
     tip_tree = oid(
         await run([*gitdir, "rev-parse", tip + "^{tree}"], "inspect commit tree", preparer)
     )
@@ -665,8 +888,11 @@ async def publish(
         paths.update(
             await changed_paths(plan, policy, preparer, run, gitdir, tree, check_collisions=False)
         )
-    if plan.affected is not None and set(plan.affected) != paths:
-        invalid("Git effects do not match the reviewed affected_paths")
+    verify_affected_paths(plan.affected, paths)
+    originals = {
+        name: (plan.worktree / name).lstat() if old != b"000000" else None
+        for name, (old, _) in work_changes.items()
+    }
     if paths:
         attrs = await run(
             [*real, "check-attr", "-z", "--all", "--", *paths], "check path attributes"
@@ -678,13 +904,36 @@ async def publish(
             [*real, "diff", "--quiet", "--no-ext-diff", "--", *paths], "check for local changes"
         )
     await import_objects()
-    stage = control / "repo"
-    writing = {
-        **broker_rules(policy, control.parent),
-        str(control.parent): "write",
-        str(plan.common): "read",
-        str(plan.worktree / ".git"): "read",
-    }
+    # Only fixed plumbing writes to this private checkout. The real worktree
+    # receives the approved files individually with a reversible inode swap.
+    prepared = control / "checkout"
+    prepared.mkdir()
+    incoming = [name for name, (_, new) in work_changes.items() if new != b"000000"]
+    candidate_index = control / "result-index"
+    candidate_index.write_bytes(index_bytes(control / "repo/index"))
+    candidate_git = ["/usr/bin/env", "GIT_INDEX_FILE=" + str(candidate_index), *gitdir]
+    if incoming:
+        await run([*candidate_git, "read-tree", work_tree], "prepare checkout index", preparer)
+        selection = control / "checkout-paths"
+        selection.write_bytes(b"".join(os.fsencode(name) + b"\0" for name in incoming))
+        await run(
+            with_input(
+                selection,
+                [
+                    *candidate_git,
+                    "--work-tree=" + str(prepared),
+                    "checkout-index",
+                    "--prefix=" + str(prepared) + "/",
+                    "-z",
+                    "--stdin",
+                ],
+            ),
+            "prepare checkout files",
+            preparer,
+            cwd=prepared,
+        )
+    if not incoming or index_tree != work_tree:
+        await run([*candidate_git, "read-tree", index_tree], "prepare reviewed index", preparer)
 
     async def finish():
         with ExitStack() as stack:
@@ -721,48 +970,38 @@ async def publish(
                 head_lock.write(("ref: " + switch_ref + "\n").encode())
                 head_lock.flush()
                 os.fsync(head_lock.fileno())
-            # read-tree refuses conflicting local changes. All object data and the
-            # candidate index belong to the private publisher until the ref CAS succeeds.
             await run(
-                [*gitdir, "read-tree", "-m", "-u", plan.head, work_tree],
-                "checkout reviewed tree",
-                writing,
+                [*gitdir, "read-tree", "--dry-run", "-m", "-u", plan.head, work_tree],
+                "check checkout conflicts",
+                preparer,
             )
-            installed = False
-            try:
-                candidate = index_bytes(stage / "index")
-                if index_tree != work_tree:
-                    clean_index = control / "result-index"
-                    await run(
-                        [
-                            "/usr/bin/env",
-                            "GIT_INDEX_FILE=" + str(clean_index),
-                            *gitdir,
-                            "read-tree",
-                            index_tree,
-                        ],
-                        "prepare reviewed index",
-                        preparer,
-                    )
-                    candidate = index_bytes(clean_index)
-                index_lock.write(candidate)
+            # Keep index.lock held and exchange a second link with the real index.
+            # The original inode remains available even if the ref transaction fails.
+            link = ".bridge-index-" + uuid.uuid4().hex
+            os.link(
+                "index.lock", link, src_dir_fd=admin_fd, dst_dir_fd=admin_fd, follow_symlinks=False
+            )
+            stack.callback(os.unlink, link, dir_fd=admin_fd)
+            with install_checkout(plan.worktree, originals, prepared, set(incoming), policy):
+                await run(
+                    [
+                        *candidate_git,
+                        "update-index",
+                        "--index-version=" + str(version),
+                        "-q",
+                        "--refresh",
+                    ],
+                    "refresh checkout stats",
+                    preparer,
+                )
+                data = index_bytes(candidate_index)
+                if index_version(data, len(plan.head) // 2) != version:
+                    invalid("Published index format differs from the reviewed index")
+                index_lock.write(data)
                 index_lock.flush()
                 os.fsync(index_lock.fileno())
-                # Keep the real index.lock held until the ref CAS / HEAD replacement
-                # succeeds. Publish its prepared contents via a second directory entry.
-
-                link = ".bridge-index-" + uuid.uuid4().hex
-                os.link(
-                    "index.lock",
-                    link,
-                    src_dir_fd=admin_fd,
-                    dst_dir_fd=admin_fd,
-                    follow_symlinks=False,
-                )
+                rename_entry(admin_fd, link, admin_fd, "index", exchange=True)
                 try:
-                    original = index_bytes(plan.admin / "index")
-                    os.replace(link, "index", src_dir_fd=admin_fd, dst_dir_fd=admin_fd)
-                    installed = True
                     if switch_ref:
                         ident = (
                             await run([*real, "var", "GIT_COMMITTER_IDENT"], "switch identity")
@@ -806,30 +1045,8 @@ async def publish(
                         await plan.update_branch(
                             run, control, readonly, tip, "reviewed git " + plan.command[1]
                         )
-                finally:
-                    if os.path.exists(plan.admin / link):
-                        os.unlink(link, dir_fd=admin_fd)
-            except BaseException:
-                if installed:
-                    # index.lock and index share the prepared inode; replace the latter
-                    # with a separate, fully written copy of its original contents.
-                    with git_lock(admin_fd, link) as backup:
-                        backup.write(original)
-                        backup.flush()
-                        os.fsync(backup.fileno())
-                        os.replace(link, "index", src_dir_fd=admin_fd, dst_dir_fd=admin_fd)
-                await run(
-                    [*gitdir, "read-tree", "-m", "-u", work_tree, plan.head],
-                    "restore worktree",
-                    writing,
-                )
-                raise
+                except BaseException:
+                    rename_entry(admin_fd, link, admin_fd, "index", exchange=True)
+                    raise
 
-    # Resolve a started ref/index transaction before destroying its private gitdir.
-    # Cancellation during preflight still prevents the final grant/HEAD recheck.
-    publication = asyncio.create_task(finish())
-    try:
-        await asyncio.shield(publication)
-    except asyncio.CancelledError:
-        await publication
-        raise
+    await finish()

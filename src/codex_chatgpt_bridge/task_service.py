@@ -77,6 +77,18 @@ class TaskService:
 
     def check_scope(self, scope, *, inspect=False, review_path=None, config=None):
         cfg = self.task_config() if config is None else config
+        if "git_init_branch" in scope:
+            if (
+                not cfg.enable_codex_tasks
+                or review_path is not None
+                or scope["approval_mode"] != "auto_review"
+            ):
+                raise TaskError("Initialization requires a dedicated reviewed task")
+            plan = self.git_init_plan(scope["cwd"], scope["git_init_branch"], cfg)
+            if [plan.device, plan.inode] != list(scope["git_init_identity"]):
+                raise TaskError("Initialization directory identity changed")
+            # The reviewer and native child need no access to the project's contents.
+            return {":minimal": "read"}
         policy = authorize(cfg, scope, inspect=inspect, review_path=review_path)
         targets = [Path(p) for p in scope["target_paths"] or [scope["cwd"]]]
         for path in self.private_state_paths():
@@ -108,6 +120,15 @@ class TaskService:
         if task["legacy"] == 2:
             self.check_history_grant(scope["cwd"], config=cfg)
         policy = self.check_scope(scope, review_path=review_path, config=cfg)
+        if "git_init_branch" in scope:
+            if file_change is not None:
+                raise TaskError("Only the requested initialization is authorized")
+            if git_change is not None:
+                plan = self.git_init_plan(scope["cwd"], scope["git_init_branch"], cfg)
+                if git_change != plan.arguments or os.path.lexists(plan.worktree / ".git"):
+                    raise TaskError("Initialization arguments or repository state changed")
+                return plan
+            return policy
         if git_change is not None:
             return GitChange.authorize(cfg, scope, policy, git_change, locked=locked)
         if file_change is not None:
@@ -120,6 +141,8 @@ class TaskService:
         self,
         *,
         operation,
+        init_branch=None,
+        init_identity=None,
         existing=None,
         raw_prompt=None,
         idempotency_key=None,
@@ -163,6 +186,8 @@ class TaskService:
         }
         if raw_prompt is None and (model is not None or reasoning_effort is not None):
             raise TaskError("Model and reasoning effort apply to a task; supply a prompt")
+        if operation == "git_init":
+            intent["init_identity"] = init_identity
         # Keep pre-upgrade intent signatures stable when both options are omitted.
         if model is not None:
             intent["model"] = model
@@ -177,6 +202,8 @@ class TaskService:
             prompt += "\n\nExpected result:\n" + expected_result
 
         def make_scope(parent):
+            if parent and "git_init_branch" in parent:
+                raise TaskError("Start a new project task after initialization")
             if parent and parent.get("backend") == "orca":
                 raise TaskError("Start a fresh Orca task with orca_task_submit")
             scope = scope_for(
@@ -187,6 +214,10 @@ class TaskService:
                 sandbox_mode=sandbox_mode,
                 target_paths=target_paths,
             )
+            if operation == "git_init":
+                if os.path.lexists(Path(scope["cwd"]) / ".git"):
+                    raise TaskError("Git metadata already exists; refusing to reinitialize")
+                return {**scope, "git_init_branch": init_branch, "git_init_identity": init_identity}
             if operation == "orca":
                 config = self.task_config()
                 if not config.orca_configured or not config.orca_accept_tasks:

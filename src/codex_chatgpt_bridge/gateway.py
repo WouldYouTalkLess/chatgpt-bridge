@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import stat
@@ -22,7 +23,7 @@ from .config import (
     load_config,
     update_config,
 )
-from .git_init import initialize_repository
+from .git_init import GitInit
 from .history import CodexHistory
 from .history_tools import HISTORY_TOOLS
 from .orca_artifacts import repository
@@ -143,7 +144,9 @@ class LocalGateway(TaskService):
                 ]
             )
             if self.directory_grants_enabled(config):
-                names.extend(["grant_directory", "git_init"])
+                names.append("grant_directory")
+                if self.config.enable_codex_tasks and config.enable_codex_tasks:
+                    names.append("git_init")
         if self._config.enable_codex_tasks:
             names.extend(task_names(self._config.tool_profile, config.orca_configured))
         return names
@@ -248,12 +251,48 @@ class LocalGateway(TaskService):
             self._grant_directory, path, write, execute, review_git_changes
         )
 
-    async def git_init(self, *, path: str, initial_branch: str = "main") -> JsonObject:
-        """Initialize a new repository without granting general Git metadata writes."""
-        return await asyncio.to_thread(self._git_init, path, initial_branch)
+    async def git_init(
+        self, *, path: str, initial_branch: str = "main", idempotency_key: str | None = None
+    ) -> JsonObject:
+        """Submit the exact init intent for official review; return its execution receipt."""
+        if not self.config.enable_codex_tasks or not self.task_config().enable_codex_tasks:
+            raise BridgeError("Git initialization requires the official task reviewer")
+        plan = self.git_init_plan(path, initial_branch, self.task_config())
+        receipt = await self._submit(
+            operation="git_init",
+            cwd=path,
+            permission_level="repo_edit",
+            approval_mode="auto_review",
+            init_identity=(plan.device, plan.inode),
+            idempotency_key=idempotency_key,
+            init_branch=initial_branch,
+            execution_timeout_s=180,
+            raw_prompt="Call bridge_project.reviewed_git once with these exact arguments: "
+            + json.dumps(plan.arguments),
+        )
+        # Short calls retain the original success response. Longer reviews are durable
+        # and expose their task ID so an HTTP timeout cannot be mistaken for a failure.
+        task_id = receipt["task_id"]
+        until = asyncio.get_running_loop().time() + 3
+        while True:
+            status = await self.codex_task_status(task_id=task_id)
+            if status.get("initialized"):
+                return {"path": path, "initial_branch": initial_branch, "initialized": True}
+            if status["status"] in {"failed", "cancelled", "abandoned", "succeeded"}:
+                raise BridgeError(
+                    status.get("error") or "No successful reviewed initialization receipt"
+                )
+            if asyncio.get_running_loop().time() >= until or status["status"] == "interrupted":
+                return {
+                    "path": path,
+                    "initial_branch": initial_branch,
+                    "initialized": None,
+                    "task_id": task_id,
+                    "status": status["status"],
+                }
+            await asyncio.sleep(0.1)
 
-    def _git_init(self, path: str, initial_branch: str) -> JsonObject:
-        config = self.task_config()
+    def git_init_plan(self, path: str, initial_branch: str, config: BridgeConfig) -> GitInit:
         if not self.directory_grants_enabled(config):
             raise BridgeError("Git initialization is managed locally")
         try:
@@ -292,8 +331,7 @@ class LocalGateway(TaskService):
             for g in config.grants
         ):
             raise BridgeError("A restricted grant overlaps Git metadata")
-        initialize_repository(root, initial_branch)
-        return {"path": str(root), "initial_branch": initial_branch, "initialized": True}
+        return GitInit.plan(root, initial_branch)
 
     def _grant_directory(
         self, path: str, write: bool, execute: bool, review_git_changes: bool

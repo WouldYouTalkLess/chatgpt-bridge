@@ -221,7 +221,19 @@ async def test_named_branch_checkout_permissions(project):
     assert git(root / "nested/dev", "rev-parse", "HEAD") == rev
 
 
-async def test_registration_rolls_back_if_destination_appears(project, monkeypatch):
+@pytest.mark.parametrize(
+    "native_profile",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                not shutil.which("codex"), reason="requires native Codex sandbox"
+            ),
+        ),
+    ],
+)
+async def test_registration_rolls_back_if_destination_appears(project, monkeypatch, native_profile):
     from codex_chatgpt_bridge import git_registration
     from codex_chatgpt_bridge.task_worktree import CommandFailure
 
@@ -239,10 +251,136 @@ async def test_registration_rolls_back_if_destination_appears(project, monkeypat
         return subprocess.check_output(argv, cwd=cwd or root, text=True)
 
     monkeypatch.setattr(git_registration, "rename_new", concurrent_directory)
-    turn._git_phase = local_git
+    if not native_profile:
+        turn._git_phase = local_git
     with pytest.raises(CommandFailure, match="filesystem error"):
         await turn.execute(review_mcp.REVIEW, request(root, "-b", "other", dest.name, rev))
     assert (dest / "local").read_text() == "preserve"
     assert not (root / ".git/worktrees" / dest.name).exists()
     assert not (root / ".git/refs/heads/other").exists()
     assert not (root / ".git/logs/refs/heads/other").exists()
+
+
+@pytest.mark.parametrize("exact", [False, True])
+async def test_reviewed_worktree_uses_approved_checkout_manifest(project, exact):
+    import asyncio
+    import json
+    from unittest.mock import AsyncMock, Mock
+
+    from codex_chatgpt_bridge.reviewed_git import GitChange
+
+    root, rev, cfg, turn = project
+    cfg.grants[0].review_git_changes = True
+    dest = root / "nested/topic"
+    args = {
+        "worktree": str(root),
+        "branch": git(root, "branch", "--show-current"),
+        "expected_head": git(root, "rev-parse", "HEAD"),
+        "argv": ["git", "worktree", "add", "--detach", str(dest), rev],
+        "affected_paths": ["nested/topic/tracked.txt"] if exact else [],
+        "justification": "Verify checked-out files match the manifest",
+    }
+    turn.sink.reviewed_git = lambda a, *, locked=False: GitChange.authorize(
+        cfg, turn.scope, turn.sink.filesystem(), a, locked=locked
+    )
+    events = []
+    turn.sink.output = lambda kind, data: events.append((kind, data))
+
+    async def native(policy, argv, phase, *, cwd=None):
+        return subprocess.check_output(argv, cwd=cwd or root, text=True)
+
+    turn._git_phase = native
+    turn.notice(
+        "item/started",
+        {
+            "item": {
+                "id": "one",
+                "type": "mcpToolCall",
+                "server": review_mcp.SERVER,
+                "tool": review_mcp.GIT,
+                "arguments": args,
+            }
+        },
+    )
+    action = {
+        "reviewId": "decision",
+        "targetItemId": "one",
+        "decisionSource": "agent",
+        "action": {"type": "mcpToolCall", "server": review_mcp.SERVER, "toolName": review_mcp.GIT},
+    }
+    for step, status in (("started", "inProgress"), ("completed", "approved")):
+        turn.notice("item/autoApprovalReview/" + step, action | {"review": {"status": status}})
+    reader = asyncio.StreamReader()
+    reader.feed_data(json.dumps({"name": review_mcp.GIT, "arguments": args}).encode() + b"\n")
+    await turn.handle(reader, Mock(drain=AsyncMock()))
+    receipt = events[-1][1]
+    assert receipt["succeeded"] is exact
+    if exact:
+        assert (dest / "tracked.txt").read_text() == "first\n"
+    else:
+        assert "affected_paths" in receipt["error"]
+        assert not dest.exists()
+        assert not (root / ".git/worktrees/topic").exists()
+
+
+@pytest.mark.parametrize(("existing", "new"), [("topic", "topic/dev"), ("topic/dev", "topic")])
+async def test_registration_checks_packed_ref_namespace(project, existing, new):
+    from codex_chatgpt_bridge.task_worktree import CommandFailure
+
+    root, rev, _, turn = project
+    git(root, "-c", "core.logAllRefUpdates=false", "branch", existing, rev)
+    git(root, "pack-refs", "--all", "--prune")
+
+    async def native(policy, argv, phase, *, cwd=None):
+        result = subprocess.run(argv, cwd=cwd or root, text=True, capture_output=True)
+        if result.returncode:
+            raise CommandFailure("execution", result.stderr)
+        return result.stdout
+
+    turn._git_phase = native
+    with pytest.raises(CommandFailure):
+        await turn.execute(review_mcp.REVIEW, request(root, "-b", new, "dev", rev))
+    assert git(root, "rev-parse", "refs/heads/" + existing) == rev
+    assert "refs/heads/" + new not in git(root, "for-each-ref", "--format=%(refname)").splitlines()
+    assert not (root / "dev").exists()
+    assert not (root / ".git/worktrees/dev").exists()
+
+
+async def test_native_checkout_conversion_and_timeout_receipt(project):
+    import asyncio
+
+    root, rev, _, turn = project
+    git(root, "config", "core.autocrlf", "true")
+    native = root.parent / "native"
+    git(root, "worktree", "add", "--detach", str(native), rev)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def controlled(policy, argv, phase, *, cwd=None):
+        if phase == "publish reviewed ref":
+            started.set()
+            await release.wait()
+        return subprocess.check_output(argv, cwd=cwd or root, text=True)
+
+    turn._git_phase = controlled
+    dest = root / "new-tree"
+    timeout = asyncio.timeout(None)
+
+    async def checkout():
+        async with timeout:
+            return await turn.execute(
+                review_mcp.REVIEW, request(root, "-b", "new-topic", dest.name, rev)
+            )
+
+    task = asyncio.create_task(checkout())
+    await asyncio.wait_for(started.wait(), 5)
+    assert not dest.exists()
+    timeout.reschedule(asyncio.get_running_loop().time())
+    await asyncio.sleep(0)
+    release.set()
+    ok, _ = await task
+    assert ok and timeout.expired()
+    assert git(dest, "rev-parse", "HEAD") == rev
+    assert (
+        (dest / "tracked.txt").read_bytes() == (native / "tracked.txt").read_bytes() == b"first\r\n"
+    )

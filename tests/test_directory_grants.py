@@ -1,5 +1,8 @@
+import asyncio
+import json
 import subprocess
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -24,6 +27,77 @@ def create_repo(path):
     git(path, "add", ".")
     git(path, "commit", "-qm", "Fixture")
     return path
+
+
+@pytest.fixture
+def init_reviewer(monkeypatch):
+    from codex_chatgpt_bridge import git_init, review_mcp
+    from codex_chatgpt_bridge.task_review import ReviewedTurn
+    from codex_chatgpt_bridge.task_worker import AppWorker
+
+    decision = {"status": "approved"}
+
+    async def reviewed(worker, task, sink):
+        scope = json.loads(task["scope"])
+        args = git_init.GitInit.plan(Path(scope["cwd"]), scope["git_init_branch"]).arguments
+        sink.before_turn()
+        sink.running("fixture-turn")
+        turn = ReviewedTurn(scope, sink, "/usr/bin/git")
+        assert turn.tools == (review_mcp.GIT,)
+        turn.notice(
+            "item/started",
+            {
+                "item": {
+                    "type": "mcpToolCall",
+                    "server": review_mcp.SERVER,
+                    "id": "init",
+                    "tool": review_mcp.GIT,
+                    "arguments": args,
+                }
+            },
+        )
+        event = {
+            "reviewId": "fixture-review",
+            "targetItemId": "init",
+            "decisionSource": "agent",
+            "action": {
+                "type": "mcpToolCall",
+                "server": review_mcp.SERVER,
+                "toolName": review_mcp.GIT,
+            },
+        }
+        turn.notice("item/autoApprovalReview/started", event | {"review": {"status": "inProgress"}})
+        turn.notice("item/autoApprovalReview/completed", event | {"review": decision})
+        reader = asyncio.StreamReader()
+        reader.feed_data(json.dumps({"name": review_mcp.GIT, "arguments": args}).encode() + b"\n")
+        await turn.handle(reader, Mock(drain=AsyncMock()))
+        if turn.error:
+            from codex_chatgpt_bridge.task_store import TaskError
+
+            raise TaskError(turn.error)
+        assert turn.initialized
+        return "Initialized"
+
+    def runner(*params):
+        async def run(argv, phase, rules, *, cwd, network=False):
+            assert not network and not any(k != str(cwd) and v == "write" for k, v in rules.items())
+            return subprocess.run(
+                argv,
+                cwd=cwd,
+                capture_output=True,
+                check=True,
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_CONFIG_GLOBAL": "/dev/null",
+                },
+            ).stdout
+
+        return run
+
+    monkeypatch.setattr(AppWorker, "run", reviewed)
+    monkeypatch.setattr(git_init, "git_runner", runner)
+    return decision
 
 
 @pytest.fixture
@@ -144,7 +218,7 @@ def test_mcp_grants_plain_directory_and_nested_folder(site):
     assert grants[subdir].write and not grants[subdir].execute
 
 
-def test_mcp_grants_reviewed_git_explicitly_without_changing_approval_default(site):
+def test_mcp_grants_reviewed_git_explicitly_without_changing_approval_default(init_reviewer, site):
     _, repo, _, config_path, rpc, call = site
     plain = repo.parent / "git-project"
     plain.mkdir()
@@ -280,7 +354,9 @@ def test_mcp_disables_chat_grants_when_operator_removes_roots(site):
     assert load_config(config_path) == config
 
 
-def test_git_init_creates_empty_repo_without_changing_grants_or_files(site, monkeypatch):
+def test_git_init_creates_empty_repo_without_changing_grants_or_files(
+    init_reviewer, site, monkeypatch
+):
     root, repo, _, config_path, rpc, call = site
     project = repo.parent / "new-project"
     project.mkdir()
@@ -321,7 +397,7 @@ def test_git_init_creates_empty_repo_without_changing_grants_or_files(site, monk
     assert (project / ".git/HEAD").read_bytes() == head
 
 
-def test_git_init_requires_explicit_full_grant_and_valid_branch(site):
+def test_git_init_requires_explicit_full_grant_and_valid_branch(init_reviewer, site):
     _, repo, _, config_path, _, call = site
     project = repo.parent / "new-project"
     project.mkdir()
@@ -391,7 +467,9 @@ def test_git_init_denies_outside_and_protected_paths_and_existing_metadata(site)
             assert metadata.is_symlink() and not metadata.exists()
 
 
-def test_git_init_does_not_replace_metadata_appearing_during_staging(site, monkeypatch):
+def test_git_init_does_not_replace_metadata_appearing_during_staging(
+    init_reviewer, site, monkeypatch
+):
     _, repo, _, _, _, call = site
     project = repo.parent / "new-project"
     project.mkdir()
@@ -409,3 +487,13 @@ def test_git_init_does_not_replace_metadata_appearing_during_staging(site, monke
     assert call("git_init", path=str(project))["code"] == -32000
     assert [p.name for p in (project / ".git").iterdir()] == ["marker"]
     assert (project / ".git/marker").read_text(encoding="utf-8") == "keep this"
+
+
+def test_git_init_official_denial_prevents_publication(init_reviewer, site):
+    _, repo, _, _, _, call = site
+    dest = repo.parent / "denied-init"
+    dest.mkdir()
+    call("grant_directory", path=str(dest), write=True, execute=True)
+    init_reviewer["status"] = "denied"
+    assert "denied" in call("git_init", path=str(dest))["message"]
+    assert not (dest / ".git").exists()

@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 
 from codex_chatgpt_bridge.config import BridgeConfig, BridgeGrant
-from codex_chatgpt_bridge.git_init import initialize_repository
 from codex_chatgpt_bridge.reviewed_git import GitChange
 from codex_chatgpt_bridge.task_policy import authorize, scope_for
 from codex_chatgpt_bridge.task_store import TaskError
@@ -72,7 +71,7 @@ def unborn_site(tmp_path, request):
     project = tmp_path / "empty"
     project.mkdir()
     if object_format == "sha1":
-        initialize_repository(project, branch)
+        git(project, "init", "--template=", "-b", branch)
     else:
         git(project, "init", "--template=", "--object-format=" + object_format, "-b", branch)
     git(project, "config", "user.name", "Fixture")
@@ -590,9 +589,9 @@ def test_readonly_and_ordinary_metadata_policy(site):
     assert all(policy[str(wt / p)] == "deny" for p in [".codex", ".agents", ".aws", ".ssh"])
 
 
-def next_commit(wt):
+def next_commit(wt, content=b"fast-forward\n"):
     blob = subprocess.check_output(
-        ["git", "-C", str(wt), "hash-object", "-w", "--stdin"], input=b"fast-forward\n"
+        ["git", "-C", str(wt), "hash-object", "-w", "--stdin"], input=content
     ).strip()
     tree = (
         subprocess.check_output(
@@ -630,11 +629,18 @@ async def test_scoped_fast_forward(site):
     try:
         mounts.prepare(policy)
         await plan.execute(policy, CODEX, str, refresh)
+        assert (wt / "incoming.txt").read_text() == "fast-forward\n"
+        # A second native checkout must accept the index published by the first.
+        followup = next_commit(wt, b"second checkout\n")
+        plan, policy, refresh = make(
+            site, args | {"argv": ["git", "merge", "--ff-only", followup], "expected_head": target}
+        )
+        await plan.execute(policy, CODEX, str, refresh)
     finally:
         mounts.close()
-    assert git(wt, "rev-parse", "HEAD") == target
+    assert git(wt, "rev-parse", "HEAD") == followup
     assert git(wt, "diff", "--cached", "--name-only") == ""
-    assert (wt / "incoming.txt").read_text() == "fast-forward\n"
+    assert (wt / "incoming.txt").read_text() == "second checkout\n"
     assert (wt / "note.txt").read_text() == "fixture\n"
 
 
@@ -655,6 +661,10 @@ def test_git_query_and_remote_routes(site):
         make(site, remote)
     cfg.task_network_access = True
     assert make(site, remote)[0].operation == "git_ls-remote"
+    for request in (remote, args | {"argv": ["git", "status"]}):
+        with pytest.raises(TaskError, match="affected_paths"):
+            make(site, request | {"affected_paths": ["note.txt"]})
+        assert make(site, request | {"affected_paths": []})[0].affected == ()
     narrow = Path(args["worktree"]) / "allowed"
     narrow.mkdir()
     scope["target_paths"] = [str(narrow)]
@@ -788,6 +798,7 @@ async def test_https_remote_operations(site, tmp_path, monkeypatch):
     thread.start()
     url = f"https://127.0.0.1:{server.server_port}/server.git"
     runner = GitChange.runner
+    network_fault = {"lose_ack": True, "verification": False}
 
     def with_test_ca(self, *params):
         run = runner(self, *params)
@@ -800,7 +811,17 @@ async def test_https_remote_operations(site, tmp_path, monkeypatch):
                 rules = {**rules, str(ca): "read"}
             if rules is None:
                 return await run(argv, phase, **kw)
-            return await run(argv, phase, rules, **kw)
+            from codex_chatgpt_bridge.task_worktree import CommandFailure
+
+            if kw.get("network") and phase == "ls-remote" and network_fault.get("after_push"):
+                raise CommandFailure("execution", "simulated connection loss during verification")
+            data = await run(argv, phase, rules, **kw)
+            if kw.get("network") and phase == "push":
+                network_fault["after_push"] = network_fault["verification"]
+                if network_fault["lose_ack"]:
+                    network_fault["lose_ack"] = False
+                    raise CommandFailure("execution", "simulated lost acknowledgement")
+            return data
 
         return call
 
@@ -816,6 +837,14 @@ async def test_https_remote_operations(site, tmp_path, monkeypatch):
             if verb != "push":
                 assert (target if verb == "ls-remote" else args["expected_head"]) in output
         assert git(remote, "rev-parse", "refs/heads/test-push") == args["expected_head"]
+        network_fault["verification"] = True
+        request = args | {"argv": ["git", "push", url, "HEAD:refs/heads/unconfirmed"]}
+        plan, policy, refresh = make(site, request)
+        with pytest.raises(TaskError, match="unconfirmed") as exc:
+            await plan.execute(policy, CODEX, str, refresh)
+        assert exc.value.details["retry_safe"] is False
+        assert git(remote, "rev-parse", "refs/heads/unconfirmed") == args["expected_head"]
+        network_fault["after_push"] = False
         assert git(wt, "rev-parse", "HEAD") == args["expected_head"]
         from codex_chatgpt_bridge.task_mounts import MountTargets
 
@@ -902,3 +931,173 @@ def test_packed_current_branch_is_pinned_during_authorization(site):
     assert make(site, args)[0].head == args["expected_head"]
     with pytest.raises(TaskError, match="differs from expected_head"):
         make(site, args | {"expected_head": "1" * len(args["expected_head"])})
+
+
+@pytest.mark.skipif(not CODEX, reason="native sandbox required")
+async def test_unchanged_merge_checks_exact_path_manifest(site):
+    _, _, args = site
+    request = args | {"argv": ["git", "merge", "--ff-only", args["expected_head"]]}
+    plan, policy, refresh = make(site, request | {"affected_paths": ["note.txt"]})
+    with pytest.raises(TaskError, match="affected_paths"):
+        await plan.execute(policy, CODEX, str, refresh)
+    plan, policy, refresh = make(site, request | {"affected_paths": []})
+    assert "No current branch" in await plan.execute(policy, CODEX, str, refresh)
+
+
+@pytest.mark.skipif(not CODEX, reason="native sandbox required")
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+async def test_unpublishable_index_flag_is_reported(site, flag):
+    _, _, args = site
+    wt = Path(args["worktree"])
+    git(wt, "add", "note.txt")
+    git(wt, "commit", "-m", "tracked")
+    plan, policy, refresh = make(
+        site,
+        args
+        | {
+            "argv": ["git", "update-index", flag, "note.txt"],
+            "expected_head": git(wt, "rev-parse", "HEAD"),
+        },
+    )
+    with pytest.raises(TaskError, match="index flags"):
+        await plan.execute(policy, CODEX, str, refresh)
+    assert git(wt, "ls-files", "-v", "note.txt") == "H note.txt"
+
+
+@pytest.mark.skipif(not CODEX, reason="native sandbox required")
+@pytest.mark.parametrize("failure", ["checkout", "ref"])
+async def test_partial_checkout_error_restores_worktree_index_and_head(site, failure, monkeypatch):
+    from codex_chatgpt_bridge.task_mounts import MountTargets
+
+    _, _, args = site
+    wt = Path(args["worktree"])
+    (wt / "a.txt").write_text("original\n")
+    (wt / "b.txt").write_text("keep on failure\n")
+    git(wt, "add", "a.txt", "b.txt")
+    git(wt, "commit", "-m", "baseline")
+    base = git(wt, "rev-parse", "HEAD")
+    git(wt, "switch", "-c", "new-tree")
+    (wt / "a.txt").write_text("replacement\n")
+    git(wt, "rm", "b.txt")
+    (wt / "new.txt").write_text("incoming\n")
+    blocked = wt / "z-readonly"
+    blocked.mkdir()
+    (blocked / "last.txt").write_text("last file\n")
+    git(wt, "add", "a.txt", "new.txt", "z-readonly/last.txt")
+    git(wt, "commit", "-m", "multi-file change")
+    target = git(wt, "rev-parse", "HEAD")
+    git(wt, "switch", args["branch"])
+    if failure == "checkout":
+        blocked.mkdir()
+        blocked.chmod(0o555)
+    else:
+
+        async def fail_ref(self, *unused):
+            assert (wt / "a.txt").read_text() == "replacement\n"
+            assert not (wt / "b.txt").exists()
+            assert (blocked / "last.txt").read_text() == "last file\n"
+            assert git(wt, "diff", "--cached", "--name-only", target) == ""
+            raise OSError("simulated ref failure after installing the index")
+
+        monkeypatch.setattr(GitChange, "update_branch", fail_ref)
+    mounts = MountTargets()
+    try:
+        if failure == "checkout" and os.access(blocked, os.W_OK):
+            pytest.skip("requires a filesystem enforcing normal directory permissions")
+        plan, policy, refresh = make(
+            site, args | {"expected_head": base, "argv": ["git", "merge", "--ff-only", target]}
+        )
+        mounts.prepare(policy)
+        old_index = (plan.admin / "index").read_bytes()
+        with pytest.raises((TaskError, PermissionError) if failure == "checkout" else OSError):
+            await plan.execute(policy, CODEX, str, refresh)
+        assert (wt / "a.txt").read_text() == "original\n"
+        assert (wt / "b.txt").read_text() == "keep on failure\n"
+        assert not (wt / "new.txt").exists()
+        assert not (blocked / "last.txt").exists()
+        assert blocked.exists() == (failure == "checkout")
+        assert list(wt.rglob(".bridge-checkout-*")) == []
+        assert (plan.admin / "index").read_bytes() == old_index
+        assert git(wt, "rev-parse", "HEAD") == base
+    finally:
+        if failure == "checkout":
+            blocked.chmod(0o755)
+        mounts.close()
+
+
+@pytest.mark.parametrize("scope", ["project", "file_only", "untracked_sibling"])
+def test_checkout_prunes_only_authorized_empty_parents(tmp_path, scope):
+    from codex_chatgpt_bridge.git_checkout import install_checkout
+
+    root = tmp_path / "repo"
+    leaf = root / "src/module/old"
+    leaf.parent.mkdir(parents=True)
+    leaf.write_text("old")
+    policy = {str(root): "write"}
+    if scope == "file_only":
+        policy = {str(root): "read", str(leaf): "write"}
+    if scope == "untracked_sibling":
+        (root / "src/local").write_text("local edits")
+    with install_checkout(root, {"src/module/old": leaf.stat()}, tmp_path, set(), policy):
+        assert not leaf.exists()
+    assert (root / "src/module").exists() == (scope == "file_only")
+    assert (root / "src").exists() == (scope != "project")
+    if scope == "untracked_sibling":
+        assert (root / "src/local").read_text() == "local edits"
+
+
+@pytest.mark.skipif(not CODEX, reason="native sandbox required")
+async def test_publish_index_format_change(site):
+    _, _, args = site
+    wt = Path(args["worktree"])
+    git(wt, "add", "note.txt")
+    git(wt, "commit", "-qm", "track note")
+    head = git(wt, "rev-parse", "HEAD")
+    for version in (4, 2):
+        plan, policy, refresh = make(
+            site,
+            args
+            | {
+                "expected_head": head,
+                "argv": ["git", "update-index", f"--index-version={version}"],
+                "affected_paths": [],
+            },
+        )
+        assert "Applied" in await plan.execute(policy, CODEX, str, refresh)
+        assert int.from_bytes((plan.admin / "index").read_bytes()[4:8], "big") == version
+        assert git(wt, "rev-parse", "HEAD") == head
+        assert (wt / "note.txt").read_text() == "fixture\n"
+
+
+async def test_required_tag_signing_rejects_lightweight_publication(site, monkeypatch):
+    _, _, args = site
+    wt = Path(args["worktree"])
+    if args["branch"] != "main":
+        pytest.skip("metadata creation requires the primary checkout")
+    git(wt, "config", "tag.gpgSign", "true")
+    request = args | {"argv": ["git", "tag", "release"]}
+    plan, policy, refresh = make(site, request)
+
+    def runner(*params):
+        async def run(argv, phase, *rules, **kw):
+            return subprocess.check_output(argv, cwd=wt)
+
+        return run
+
+    monkeypatch.setattr(GitChange, "runner", runner)
+    with pytest.raises(TaskError, match="signed tags"):
+        await plan.execute(policy, CODEX, str, refresh)
+    assert git(wt, "tag", "--list", "release") == ""
+
+
+@pytest.mark.skipif(not CODEX, reason="native sandbox required")
+async def test_reject_unrepresented_repository_metadata(site):
+    _, _, args = site
+    wt = Path(args["worktree"])
+    (wt / "note.txt").unlink()
+    plan, policy, refresh = make(
+        site, args | {"argv": ["git", "update-ref", "REVIEW_MARK", "HEAD"]}
+    )
+    with pytest.raises(TaskError, match="metadata outside"):
+        await plan.execute(policy, CODEX, str, refresh)
+    assert not (plan.admin / "REVIEW_MARK").exists()
