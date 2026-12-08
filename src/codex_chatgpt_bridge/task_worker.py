@@ -350,6 +350,14 @@ class AppWorker:
                     "Pull takes --ff-only, --no-rebase or --rebase, HTTPS URL and refs/heads/NAME. "
                     "Supply explicit HTTPS destinations for remote "
                     "requests. Report the review and execution outcomes. "
+                    "For a multi-stage merge, rebase or cherry-pick, use reviewed_git with "
+                    "transaction_action=start, a new transaction_id and full commit IDs. "
+                    "Inspect the private state with git_transaction_inspect, then use "
+                    "reviewed_git transaction_action=step with the observed revision and native "
+                    "Git argv or [apply_patch, patch] with exact affected_paths. Reuse the "
+                    "original worktree, branch and expected_head across steps. When ready, "
+                    "request transaction_action=publish with exact affected_paths, omitting argv. "
+                    "No ordinary project file writes target the private candidate. "
                     + JOB_START_INSTRUCTIONS
                     + JOB_QUERY_INSTRUCTIONS
                     + "Use bridge_project.project_exec for short project commands, including "

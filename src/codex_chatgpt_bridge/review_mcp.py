@@ -14,6 +14,7 @@ JOB_QUERIES = {JOB_STATUS: "status", JOB_RESULT: "result", JOB_LOGS: "logs"}
 REVIEW = "reviewed_project_exec"
 FILE = "reviewed_file_change"
 GIT = "reviewed_git"
+GIT_INSPECT = "git_transaction_inspect"
 REVIEWED = (REVIEW, FILE, GIT)
 ARGV = {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 128}
 
@@ -23,7 +24,7 @@ def tool_names(global_files=False, *, job_only=False, query_only=False):
         return tuple(JOB_QUERIES)
     if job_only:
         return (JOB, *JOB_QUERIES)
-    return (BASE, JOB, *JOB_QUERIES, REVIEW, GIT) + ((FILE,) if global_files else ())
+    return (BASE, JOB, *JOB_QUERIES, REVIEW, GIT, GIT_INSPECT) + ((FILE,) if global_files else ())
 
 
 def definitions(global_files=False, *, job_only=False, query_only=False):
@@ -150,6 +151,24 @@ def definitions(global_files=False, *, job_only=False, query_only=False):
                         "description": "Full destination commit for switch/checkout NAME",
                     },
                     "argv": ARGV,
+                    "transaction_id": {
+                        "type": "string",
+                        "description": "Durable integration ID; choose a new literal "
+                        "ID at start and reuse it across turns.",
+                    },
+                    "transaction_action": {
+                        "type": "string",
+                        "enum": ["start", "step", "publish", "discard"],
+                        "description": "Start native integration with full commit IDs; "
+                        "step with native add/rm/continue/skip/abort/commit or apply_patch argv; "
+                        "publish a ready candidate with exact affected_paths; discard privately. "
+                        "Publish and discard omit argv. Use git_transaction_inspect for state.",
+                    },
+                    "revision": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Current durable candidate revision, required after start.",
+                    },
                     "config_keys": {
                         "type": "array",
                         "minItems": 1,
@@ -182,9 +201,28 @@ def definitions(global_files=False, *, job_only=False, query_only=False):
                     },
                     "justification": {"type": "string"},
                 },
-                "required": ["worktree", "branch", "expected_head", "argv", "justification"],
+                "required": ["worktree", "branch", "expected_head", "justification"],
             },
             "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True},
+        }
+    )
+    tools.append(
+        {
+            "name": GIT_INSPECT,
+            "description": "Inspect a session-owned durable Git transaction. Returns current "
+            "revision, state, candidate HEAD, conflicts and affected paths. Optionally read one "
+            "UTF-8 candidate file by its exact worktree-relative path. "
+            "No real checkout is changed.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "transaction_id": {"type": "string"},
+                    "path": {"type": "string"},
+                },
+                "required": ["transaction_id"],
+            },
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
         }
     )
     if global_files:

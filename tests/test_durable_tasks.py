@@ -154,7 +154,9 @@ async def test_workspace_write_project_job_from_native_turn(site, monkeypatch, r
         assert call["reviewer"] == ("auto_review" if reviewed else None)
         expected = {"project_job_start", *review_mcp.JOB_QUERIES}
         if reviewed:
-            expected.update({"project_exec", "reviewed_project_exec", "reviewed_git"})
+            expected.update(
+                {"project_exec", "reviewed_project_exec", "reviewed_git", "git_transaction_inspect"}
+            )
         assert set(call["tools"]) == set(call["enabled_tools"]) == expected
         assert call["views"][review_mcp.JOB_STATUS]["status"] == "queued"
         assert not call["views"][review_mcp.JOB_RESULT]["ready"]

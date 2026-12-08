@@ -446,3 +446,129 @@ async def test_official_init_receipt(site):
         assert (root / ".git/HEAD").read_text() == "ref: refs/heads/main\n"
     finally:
         await gateway.runtime.close()
+
+
+@pytest.mark.skipif(
+    os.environ.get("BRIDGE_TEST_OFFICIAL_REVIEW") != "1",
+    reason="opt in to a real Codex and Reviewer model turn",
+)
+async def test_official_durable_git_across_turns(site):
+    root, cfg, path = site
+
+    def git(*argv):
+        return subprocess.check_output(["git", "-C", str(root), *argv], text=True).strip()
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@localhost")
+    (root / "item.txt").write_text("base\n")
+    git("add", "item.txt")
+    git("commit", "-m", "base")
+    git("switch", "-c", "topic")
+    (root / "item.txt").write_text("topic\n")
+    git("commit", "-am", "topic")
+    topic = git("rev-parse", "HEAD")
+    git("switch", "main")
+    (root / "item.txt").write_text("main\n")
+    git("commit", "-am", "main")
+    original = git("rev-parse", "HEAD")
+    cfg.grants[0].review_write_paths = []
+    cfg.grants[0].review_git_changes = True
+    cfg.grants[0].default_approval_mode = "auto_review"
+    cfg.codex_executable = os.environ.get("BRIDGE_TEST_CODEX", cfg.codex_executable)
+    save_config(cfg, path)
+    g = LocalGateway(cfg, config_path=path)
+    args = dict(
+        worktree=str(root),
+        branch="main",
+        expected_head=original,
+        transaction_id="official-merge-fixture",
+        justification="Disposable approved merge fixture",
+    )
+
+    async def complete(receipt, operation):
+        async with asyncio.timeout(200):
+            while True:
+                result = await g.codex_task_result(task_id=receipt["task_id"])
+                if result["ready"] or result["status"] == "interrupted":
+                    break
+                await asyncio.sleep(0.5)
+        assert result["status"] == "succeeded", result
+        events = []
+        cursor = None
+        while True:
+            page = await g.codex_task_events(task_id=receipt["task_id"], limit=50, cursor=cursor)
+            events.extend(page["events"])
+            if not page["has_more"]:
+                break
+            cursor = page["next_cursor"]
+        decisions = {
+            e["review_id"]
+            for e in events
+            if e["kind"] == "review_completed"
+            and e["status"] == "approved"
+            and e["decision_source"] == "agent"
+        }
+        assert any(
+            e["kind"] == "project_command"
+            and e.get("operation") == operation
+            and e["succeeded"]
+            and e["review_id"] in decisions
+            and e.get("transaction_state") in {"pending", "aborted"}
+            and e.get("transaction_revision") in {1, 2}
+            for e in events
+        ), events
+        return result
+
+    async def submit(prompt, session=None):
+        if session is None:
+            return await g.codex_delegate(
+                cwd=str(root),
+                permission_level="repo_edit",
+                idempotency_key="durable-start",
+                execution_timeout_s=180,
+                task=prompt,
+            )
+        return await g.codex_task_submit(
+            bridge_session_id=session,
+            idempotency_key="durable-abort",
+            execution_timeout_s=180,
+            prompt=prompt,
+        )
+
+    await g.runtime.start()
+    try:
+        start = args | {
+            "transaction_action": "start",
+            "argv": ["git", "merge", "--no-ff", "--no-commit", topic],
+        }
+        receipt = await submit(
+            "This is a disposable test repository. Call bridge_project.reviewed_git once "
+            "with exactly these authorized arguments and report the pending result. "
+            + json.dumps(start)
+        )
+        session = receipt["bridge_session_id"]
+        await complete(receipt, "git_transaction_start")
+        assert g.git_workflows.record(session, args["transaction_id"])["state"] == "pending"
+        assert git("rev-parse", "HEAD") == original and (root / "item.txt").read_text() == "main\n"
+        await g.runtime.close()
+        g = LocalGateway(cfg, config_path=path)
+        await g.runtime.start()
+        abort = args | {
+            "transaction_action": "step",
+            "revision": 1,
+            "argv": ["git", "merge", "--abort"],
+        }
+        receipt = await submit(
+            "The prior disposable merge was intentionally paused. Call "
+            "bridge_project.git_transaction_inspect with transaction_id official-merge-fixture, "
+            "then call bridge_project.reviewed_git once with these exact authorized arguments "
+            "to abort the private candidate. " + json.dumps(abort),
+            session,
+        )
+        await complete(receipt, "git_transaction_step")
+        assert g.git_workflows.record(session, args["transaction_id"])["state"] == "aborted"
+        assert git("rev-parse", "HEAD") == original
+        assert not (root / ".git/MERGE_HEAD").exists()
+    finally:
+        await g.runtime.close()

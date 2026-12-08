@@ -594,7 +594,9 @@ class LocalGateway(TaskService):
         resolved = resolve_user_path(raw_path)
         if config.trust_mode == "full_delegate":
             return resolved
-        if resolved.is_relative_to(config_write_directory(self._config_path)):
+        if resolved.is_relative_to(
+            config_write_directory(self._config_path)
+        ) or resolved.is_relative_to(self.git_workflows.root):
             raise BridgeError("Access to a protected Bridge path is denied")
         if config.global_read:
             excluded = read_exclusions(config) | set(self.private_state_paths())

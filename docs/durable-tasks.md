@@ -259,7 +259,20 @@ Git 写操作共用事务执行器。独立的 `git_init` 会为指定目录和�
 - 其他本地命令在一次性检出目录中执行。Bridge 根据 Git 生成的提交树、索引树和工作树逐项验证普通文件变更。提供 `affected_paths` 时，清单必须与实际变更完全一致，无文件变更时对应空清单。检出前会检查原工作树和目标索引的文件属性，依赖本机过滤器时停止发布。支持索引格式版本变化。依赖 `assume-unchanged`、`skip-worktree` 或 split index 的操作需要在本地执行。例如，干净工作树支持 `cherry-pick`、`revert` 和可无冲突完成的 `rebase`。`git switch NAME` 或 `git checkout NAME` 可切换到未被其他工作树使用的已有本地分支，需额外提供完整 `target_head` 并授权整个工作树。
 - 远端命令需要任务网络授权，使用无凭据的 HTTPS 仓库 URL 和完整远端 ref，例如 `git fetch https://host/repo.git refs/heads/main`。fetch 返回可用于快进的本地提交 SHA。`ls-remote` 使用相同格式。`push` 的 ref 参数形如 `HEAD:refs/heads/topic`。push 在临时仓库预演原生推送，核对目标引用和快进关系，使用观察到的远端旧值进行条件更新。回读确认后才报告成功；无法核实时，回执记录 `publication_outcome=unconfirmed` 和 `retry_safe=false`。
 - `git pull --ff-only https://host/project.git refs/heads/main` 从已审批的地址取回一条分支，然后在离线检出中运行原生 pull。也支持显式 `--no-rebase` 和 `--rebase`，这两种模式要求干净工作树。冲突、超出路径权限、或实际文件集合与可选 `affected_paths` 不符都会阻止发布。发布范围为当前分支、索引和工作树。FETCH_HEAD 和 ORIG_HEAD 仅在临时仓库使用。此版本的 pull 使用显式 URL 和完整分支引用。
-- 其他工作树、任意共享引用、hooks、凭据库和仓库配置仍受保护。跨这些边界的操作会说明原因。创建工作树可通过 `reviewed_git` 或原有的 `reviewed_project_exec` 发起，两者共用 `.git/worktrees` 的额外授权和执行器。依赖本机检出或引用更新 hook 的工作树创建需要在本机运行。通过 `reviewed_git` 创建工作树时，可用 `affected_paths` 声明检出的普通文件。路径相对主工作树，例如 `trees/dev/README.md`。使用 `--no-checkout` 时对应空清单。冲突中的临时检出会丢弃，真实工作树不会进入待解决的合并状态。依赖交互编辑、SSH 凭据、自定义检出过滤器或本地签名的工作流需在本机完成。
+- 其他工作树、任意共享引用、hooks、凭据库和仓库配置仍受保护。跨这些边界的操作会说明原因。创建工作树可通过 `reviewed_git` 或原有的 `reviewed_project_exec` 发起，两者共用 `.git/worktrees` 的额外授权和执行器。依赖本机检出或引用更新 hook 的工作树创建需要在本机运行。通过 `reviewed_git` 创建工作树时，可用 `affected_paths` 声明检出的普通文件。路径相对主工作树，例如 `trees/dev/README.md`。使用 `--no-checkout` 时对应空清单。单次事务中发生冲突时临时检出会丢弃。持久事务可保留私有冲突候选并跨回合继续，真实工作树在发布之前保持原状。依赖交互编辑、SSH 凭据、自定义检出过滤器或本地签名的工作流需在本机完成。
 - 直接 Git 调用和 Git 后台任务共用查询路由。普通项目子进程默认禁用 Git 传输协议。已获授权的通用程序仍可使用项目网络，这套 Git 工具不提供整台机器的网络流量审计。
 
 Git 锁、预期 HEAD 和审核后的权限复核保护发布阶段。失败的对象导入可能留下不可达对象，后续由仓库正常回收。外层 ChatGPT 的委托入口不变，下一次 Codex 回合会载入新工具定义。
+
+### 跨回合的 Git 集成事务
+
+`reviewed_git` 增加可选的持久事务字段。单次 native Git 调用保持原有行为。需要先保留合并状态、解决冲突再提交的任务，可以选择持久事务。Merge、Rebase 和 Cherry-pick 使用同一个隔离工作区、候选状态校验及最终发布模块。
+
+1. 在 `repo_edit / auto_review` 会话中，用 `transaction_action: "start"`、自选 `transaction_id` 和普通 `worktree`、`branch`、`expected_head`，提交实际原生命令，例如 `argv: ["git", "merge", "--no-ff", "--no-commit", FULL_SHA]`、`["git", "rebase", FULL_SHA]` 或 `["git", "cherry-pick", FULL_SHA]`。初始分支需要已有提交，工作区和索引需干净。集成源固定为完整提交 ID。
+2. 回执包含 `state`（`pending` 或 `ready`）、事务 ID、`revision`、候选 HEAD、冲突文件、未完成操作及实际影响路径。原生冲突退出码 1 在成功保存冲突状态时记录为 `native_exit_code: 1`。
+3. 调用 `git_transaction_inspect`（事务 ID 和可选工作树相对文件名 `path`）查看最新状态或读取候选 UTF-8 文件。工具通过所属 Bridge 会话授权获取隔离候选，没有真实工作区写入权限。事务可在同一会话后续任务中继续，服务重启后仍保留已接受的候选。
+4. 用 `transaction_action: "step"`、上次返回的 `revision`，沿用初始 `worktree`、`branch` 和 `expected_head`。例如 `argv: ["apply_patch", PATCH]` 需要明确的 `affected_paths`；`["git", "add", "--", "src/example.py"]` 暂存解决结果；`["git", "merge", "--continue"]`、`["git", "commit", "-m", MESSAGE]`、`["git", "rebase", "--continue"]`、`["git", "cherry-pick", "--continue"]` 由原生 Git 管理其状态。支持相应的原生 `--abort` 和 `--skip`，以及 `git rm -- FILE`、`git checkout --ours/--theirs -- FILE` 与 `git restore --ours/--theirs -- FILE`。每步单独经过官方 Auto-review；已保存的前一候选可在失败后继续使用。
+5. 当状态为 `ready`，审查候选最终的影响清单后，用 `transaction_action: "publish"`、最新 revision、原始分支信息以及完全匹配的 `affected_paths` 再次 Auto-review。此时省略 argv。Bridge 验证原分支、权限、索引和仓库配置未发生变化，并调用共用的 Git 发布器写入最终普通文件、Git 对象、索引和当前分支。Merge 额外验证原始提交与目标提交的双父关系。发布结果为 `published` 才表示真实仓库已更新。
+6. 放弃未发布候选时，可用原生 `--abort` 或明确的 `transaction_action: "discard"`（省略 argv）。私有候选被丢弃，真实工作区保持原状。原分支、项目授权或索引改变时，继续及发布被拒绝，可在授权仍有效时丢弃候选。
+
+每一步存储采用私有目录、版本检查、排他锁及原子替换。若在实际发布阶段中断，回执状态为 `publication_unconfirmed` 且 `retry_safe: false`，需要核对真实仓库后再继续；不会自动重复发布。当前持久集成支持非交互式 Git，依赖外部过滤器、本机签名、交互编辑或 Git hooks 的工作流，以及未建模的特殊文件和复杂元数据，须使用本地 Git。

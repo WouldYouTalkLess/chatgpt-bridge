@@ -282,12 +282,23 @@ class ProjectTurn:
                 view = await self.sink.query_project_job(review_mcp.JOB_QUERIES[name], args)
                 details = {"operation": name, "job_id": view["job_id"]}
                 success, output = True, canonical(view)
+            elif name == review_mcp.GIT_INSPECT:
+                result = self.sink.inspect_git_transaction(args)
+                details = {
+                    "operation": name,
+                    "transaction_id": result["transaction_id"],
+                    "transaction_state": result["state"],
+                    "transaction_revision": result["revision"],
+                }
+                success, output = True, self.sink.redact(canonical(result))
             elif name == review_mcp.GIT:
                 if not rid:
                     raise TaskError("Missing official Git review")
                 call = next(c for c in self.calls.values() if c.get("review_id") == rid)
                 operation = call["git_plan"]
                 details = {"operation": operation.operation}
+                if "transaction_id" in args:
+                    details["transaction_id"] = args["transaction_id"]
 
                 def refresh(*, locked=False):
                     return self.sink.reviewed_git(args, locked=locked)
@@ -312,6 +323,14 @@ class ProjectTurn:
                         output = await operation.execute(
                             self.sink.filesystem(), self.executable, self.sink.redact, refresh
                         )
+                if "transaction_id" in args:
+                    receipt = json.loads(output)
+                    details.update(
+                        transaction_state=receipt["state"],
+                        transaction_revision=receipt["revision"],
+                        candidate_head=receipt["candidate_head"],
+                        native_exit_code=receipt["native_exit_code"],
+                    )
                 success = True
                 if operation.operation == "git_init":
                     self.initialized = True

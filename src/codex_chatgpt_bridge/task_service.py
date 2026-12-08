@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .config import config_write_directory
+from .git_workflow import GitWorkflowStore
 from .orca_artifacts import denied_paths, read_snapshot
 from .orca_task import OrcaWorker
 from .project_jobs import ProjectJobs
@@ -38,6 +39,7 @@ def bookmark(cursor, task, kind):
 class TaskService:
     def init_tasks(self, path, legacy, config_reader):
         self.task_store = TaskStore(path, legacy, self.history.text.redact)
+        self.git_workflows = GitWorkflowStore(self.task_store.path.parent / "git-transactions")
         self.task_config = config_reader
 
         def worker_from_config():
@@ -71,6 +73,7 @@ class TaskService:
             self.task_store.legacy,
             state,
             state.with_suffix(".worker.lock"),
+            self.git_workflows.root,
         ]
         private += [Path(str(state) + suffix) for suffix in ("-journal", "-wal", "-shm")]
         return [p.resolve() for p in private if p is not None]
@@ -113,7 +116,14 @@ class TaskService:
             raise TaskError("Project history access is not authorized")
 
     def check_execution(
-        self, task, *, review_path=None, file_change=None, git_change=None, locked=False
+        self,
+        task,
+        *,
+        review_path=None,
+        file_change=None,
+        git_change=None,
+        git_inspection=None,
+        locked=False,
     ):
         scope = json.loads(task["scope"])
         cfg = self.task_config()
@@ -121,7 +131,7 @@ class TaskService:
             self.check_history_grant(scope["cwd"], config=cfg)
         policy = self.check_scope(scope, review_path=review_path, config=cfg)
         if "git_init_branch" in scope:
-            if file_change is not None:
+            if file_change is not None or git_inspection is not None:
                 raise TaskError("Only the requested initialization is authorized")
             if git_change is not None:
                 plan = self.git_init_plan(scope["cwd"], scope["git_init_branch"], cfg)
@@ -130,7 +140,15 @@ class TaskService:
                 return plan
             return policy
         if git_change is not None:
+            if isinstance(git_change, dict) and (
+                "transaction_id" in git_change or "transaction_action" in git_change
+            ):
+                return self.git_workflows.authorize(
+                    cfg, scope, policy, task["session"], git_change, locked=locked
+                )
             return GitChange.authorize(cfg, scope, policy, git_change, locked=locked)
+        if git_inspection is not None:
+            return self.git_workflows.inspect(cfg, scope, policy, task["session"], git_inspection)
         if file_change is not None:
             change = FileChange.parse(file_change)
             change.authorize(cfg, scope, self.private_state_paths())

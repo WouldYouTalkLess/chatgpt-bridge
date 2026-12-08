@@ -212,6 +212,8 @@ these operations. The tool preserves existing project approvals and approval
 defaults, and the current
 `global_read` and `global_file_review` settings continue to apply. Private
 host paths, Git metadata, and directories outside the allowed roots remain protected.
+For a merge, rebase, or cherry-pick that needs several turns, use the durable
+Git transaction mode described in [Durable tasks](docs/durable-tasks.md).
 The former `git_repo_grant_roots` configuration key is accepted for compatibility
 when `directory_grant_roots` is absent; subsequent config saves use the new key.
 An empty list disables new grants through this tool. Refresh the plugin tool
