@@ -346,6 +346,26 @@ async def test_registration_checks_packed_ref_namespace(project, existing, new):
     assert not (root / ".git/worktrees/dev").exists()
 
 
+@pytest.mark.parametrize("hook", ["post-checkout", "reference-transaction"])
+async def test_registration_respects_configured_hooks(project, hook):
+    root, rev, _, turn = project
+    hooks = root / "project-hooks"
+    hooks.mkdir()
+    git(root, "config", "core.hooksPath", str(hooks))
+    (hooks / hook).touch(mode=0o755)
+
+    async def native(policy, argv, phase, *, cwd=None):
+        return subprocess.check_output(argv, cwd=cwd or root, text=True)
+
+    turn._git_phase = native
+    from codex_chatgpt_bridge.task_worktree import CommandFailure
+
+    with pytest.raises(CommandFailure, match="local Git hook"):
+        await turn.execute(review_mcp.REVIEW, request(root, "-b", "topic", "dev", rev))
+    assert not (root / "dev").exists()
+    assert not (root / ".git/refs/heads/topic").exists()
+
+
 async def test_native_checkout_conversion_and_timeout_receipt(project):
     import asyncio
 

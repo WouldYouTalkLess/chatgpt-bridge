@@ -617,7 +617,7 @@ class GitChange:
                 )
             )
             from .git_operation import broker_rules, transfer
-            from .git_transaction import NativeGitTransaction
+            from .git_transaction import NativeGitTransaction, verify_affected_paths
 
             readonly = broker_rules(readonly, temp)
             view = temp / "view"
@@ -823,7 +823,9 @@ class GitChange:
                         or (self.stage_selection and changed != declared)
                     ):
                         invalid("Staging also changes files outside the reviewed list")
+                    verify_affected_paths(self.affected, map(os.fsdecode, changed))
                     await check_stage_selection()
+                    return tree, tip, len(changed)
                 else:
                     record = (
                         await run(
@@ -838,10 +840,10 @@ class GitChange:
                         or record != [tree.encode(), (self.head or "").encode()]
                     ):
                         invalid("Native commit differs from the reviewed index or parent")
-                return tree, tip
+                return tree, tip, 0
 
             async def publish(effect):
-                tree, tip = effect
+                tree, tip, count = effect
                 importer = temp / "importer"
                 await run(
                     [
@@ -871,7 +873,7 @@ class GitChange:
                     index_lock.flush()
                     os.fsync(index_lock.fileno())
                     os.replace("index.lock", "index", src_dir_fd=admin_fd, dst_dir_fd=admin_fd)
-                    return "Staged " + str(len(self.paths)) + " file(s) on " + self.branch
+                    return "Staged " + str(count) + " file(s) on " + self.branch
                 await self.update_branch(
                     run, temp, readonly, tip, "commit: " + self.message.splitlines()[0]
                 )

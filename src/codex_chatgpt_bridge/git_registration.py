@@ -109,6 +109,26 @@ async def register_worktree(change, root, policy, run, refresh):
             )
 
         options = await checkout_options(setting, common) if change.checkout else []
+
+        async def check_hooks():
+            raw = await run(
+                readonly,
+                ["/usr/bin/git", "--git-dir=" + str(common), "rev-parse", "--git-path", "hooks"],
+                "inspect worktree hooks",
+            )
+            hooks = Path(raw.rstrip("\n"))
+            names = []
+            if change.checkout:
+                names.extend(("post-checkout", "post-index-change"))
+            if branch:
+                names.append("reference-transaction")
+            if any(
+                os.access(base / hooks / name, os.X_OK) for base in (root, dest) for name in names
+            ):
+                invalid(
+                    "Worktree creation has a local Git hook; use the repository's local workflow"
+                )
+
         native = [
             *SAFE_GIT,
             "-c",
@@ -240,6 +260,7 @@ async def register_worktree(change, root, policy, run, refresh):
                             "gitdir: " + str(real_registration) + "\n"
                         )
                     staged.append((stage_fd, parent_fd, source.name))
+                await check_hooks()
                 if change.checkout and await checkout_options(setting, common) != options:
                     invalid("Checkout settings changed before publication")
                 if manifest(view) != candidate or refresh() != policy:

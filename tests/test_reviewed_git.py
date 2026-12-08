@@ -845,6 +845,19 @@ async def test_https_remote_operations(site, tmp_path, monkeypatch):
         assert exc.value.details["retry_safe"] is False
         assert git(remote, "rev-parse", "refs/heads/unconfirmed") == args["expected_head"]
         network_fault["after_push"] = False
+
+        def changed_grant():
+            if network_fault.get("after_push"):
+                raise TaskError("Git grant revoked after publication")
+            return refresh()
+
+        request = args | {"argv": ["git", "push", url, "HEAD:refs/heads/revoked"]}
+        plan, policy, refresh = make(site, request)
+        with pytest.raises(TaskError, match="unconfirmed") as exc:
+            await plan.execute(policy, CODEX, str, changed_grant)
+        assert exc.value.details["retry_safe"] is False
+        assert git(remote, "rev-parse", "refs/heads/revoked") == args["expected_head"]
+        network_fault["after_push"] = False
         assert git(wt, "rev-parse", "HEAD") == args["expected_head"]
         from codex_chatgpt_bridge.task_mounts import MountTargets
 
@@ -942,6 +955,36 @@ async def test_unchanged_merge_checks_exact_path_manifest(site):
         await plan.execute(policy, CODEX, str, refresh)
     plan, policy, refresh = make(site, request | {"affected_paths": []})
     assert "No current branch" in await plan.execute(policy, CODEX, str, refresh)
+
+
+@pytest.mark.skipif(not CODEX, reason="native sandbox required")
+async def test_checkout_validates_attributes_first_introduced_by_target(site):
+    _, _, args = site
+    wt = Path(args["worktree"])
+    git(wt, "switch", "-c", "introduce-filter")
+    (wt / ".gitattributes").write_text("incoming.txt filter=fixture\n")
+    (wt / "incoming.txt").write_text("contents\n")
+    git(wt, "add", "--", ".gitattributes", "incoming.txt")
+    git(wt, "commit", "-m", "Introduce checkout attribute")
+    target = git(wt, "rev-parse", "HEAD")
+    git(wt, "switch", args["branch"])
+    plan, policy, refresh = make(site, args | {"argv": ["git", "merge", "--ff-only", target]})
+    with pytest.raises(TaskError, match="Checkout conversion"):
+        await plan.execute(policy, CODEX, str, refresh)
+    assert git(wt, "rev-parse", "HEAD") == args["expected_head"]
+    assert not (wt / "incoming.txt").exists()
+
+
+@pytest.mark.skipif(not CODEX, reason="native sandbox required")
+async def test_literal_add_counts_actual_changes(site):
+    _, _, args = site
+    wt = Path(args["worktree"])
+    git(wt, "add", "--", "note.txt")
+    plan, policy, refresh = make(site, args | {"affected_paths": ["note.txt"]})
+    with pytest.raises(TaskError, match="affected_paths"):
+        await plan.execute(policy, CODEX, str, refresh)
+    plan, policy, refresh = make(site, args)
+    assert "Staged 0 file(s)" in await plan.execute(policy, CODEX, str, refresh)
 
 
 @pytest.mark.skipif(not CODEX, reason="native sandbox required")

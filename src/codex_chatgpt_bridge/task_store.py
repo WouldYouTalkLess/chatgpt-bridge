@@ -276,7 +276,18 @@ class TaskStore:
                 "AND json_extract(data,'$.succeeded')=1 LIMIT 1",
                 (t["id"],),
             ).fetchone()
-            scope["initialized"] = bool(receipt)
+            scope["initialized"] = True if receipt else None
+            if not receipt and t["state"] in {"failed", "cancelled", "abandoned", "succeeded"}:
+                # A stopped worker may have installed .git before it could log
+                # the receipt. Only a task with no approved init was unable to publish.
+                approved = db.execute(
+                    "SELECT 1 FROM events WHERE task=? AND kind='review_completed' "
+                    "AND json_extract(data,'$.operation')='git_init' "
+                    "AND json_extract(data,'$.status')='approved' LIMIT 1",
+                    (t["id"],),
+                ).fetchone()
+                if not approved:
+                    scope["initialized"] = False
         if scope.get("backend") == "orca":
             row = db.execute(
                 "SELECT receipt,completion,output IS NOT NULL AS has_output,"

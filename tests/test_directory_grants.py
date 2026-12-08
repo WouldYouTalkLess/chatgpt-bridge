@@ -42,6 +42,9 @@ def init_reviewer(monkeypatch):
         args = git_init.GitInit.plan(Path(scope["cwd"]), scope["git_init_branch"]).arguments
         sink.before_turn()
         sink.running("fixture-turn")
+        with sink.store.transaction(False) as db:
+            current = sink.store.task(db, task["id"])
+            assert sink.store.view(db, current)["initialized"] is None
         turn = ReviewedTurn(scope, sink, "/usr/bin/git")
         assert turn.tools == (review_mcp.GIT,)
         turn.notice(
@@ -68,6 +71,9 @@ def init_reviewer(monkeypatch):
         }
         turn.notice("item/autoApprovalReview/started", event | {"review": {"status": "inProgress"}})
         turn.notice("item/autoApprovalReview/completed", event | {"review": decision})
+        with sink.store.transaction(False) as db:
+            current = sink.store.task(db, task["id"])
+            assert sink.store.view(db, current | {"state": "interrupted"})["initialized"] is None
         reader = asyncio.StreamReader()
         reader.feed_data(json.dumps({"name": review_mcp.GIT, "arguments": args}).encode() + b"\n")
         await turn.handle(reader, Mock(drain=AsyncMock()))

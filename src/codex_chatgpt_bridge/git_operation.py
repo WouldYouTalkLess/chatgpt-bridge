@@ -15,6 +15,7 @@ from .git_checkout import checkout_options, install_checkout, rename_entry
 from .git_index import index_version
 from .git_transaction import NativeGitTransaction, verify_affected_paths
 from .reviewed_git import BUSY, GIT, OID, git_lock, index_bytes
+from .task_store import TaskError
 from .task_worktree import (
     CommandFailure,
     check_write,
@@ -481,7 +482,7 @@ async def remote_git(plan, run, real, readonly, refresh, redact):
                     if not authorized():
                         invalid("Remote verification grant changed")
                     observed = await remote_tip()
-            except (CommandFailure, TimeoutError, OSError):
+            except (TaskError, TimeoutError, OSError):
                 observed = None
             if observed != target:
                 raise CommandFailure(
@@ -893,17 +894,19 @@ async def publish(
         name: (plan.worktree / name).lstat() if old != b"000000" else None
         for name, (old, _) in work_changes.items()
     }
-    if paths:
-        attrs = await run(
-            [*real, "check-attr", "-z", "--all", "--", *paths], "check path attributes"
-        )
+
+    def check_attributes(attrs):
         for attr in attrs.split(b"\0")[1::3]:
             if attr in {b"filter", b"working-tree-encoding", b"ident", b"eol", b"text", b"crlf"}:
                 invalid("Checkout conversion requires the repository's local Git environment")
+
+    if paths:
+        check_attributes(
+            await run([*real, "check-attr", "-z", "--all", "--", *paths], "check source attributes")
+        )
         await run(
             [*real, "diff", "--quiet", "--no-ext-diff", "--", *paths], "check for local changes"
         )
-    await import_objects()
     # Only fixed plumbing writes to this private checkout. The real worktree
     # receives the approved files individually with a reversible inode swap.
     prepared = control / "checkout"
@@ -914,6 +917,13 @@ async def publish(
     candidate_git = ["/usr/bin/env", "GIT_INDEX_FILE=" + str(candidate_index), *gitdir]
     if incoming:
         await run([*candidate_git, "read-tree", work_tree], "prepare checkout index", preparer)
+        check_attributes(
+            await run(
+                [*candidate_git, "check-attr", "--cached", "-z", "--all", "--", *incoming],
+                "check target attributes",
+                preparer,
+            )
+        )
         selection = control / "checkout-paths"
         selection.write_bytes(b"".join(os.fsencode(name) + b"\0" for name in incoming))
         await run(
@@ -975,6 +985,7 @@ async def publish(
                 "check checkout conflicts",
                 preparer,
             )
+            await import_objects()
             # Keep index.lock held and exchange a second link with the real index.
             # The original inode remains available even if the ref transaction fails.
             link = ".bridge-index-" + uuid.uuid4().hex
