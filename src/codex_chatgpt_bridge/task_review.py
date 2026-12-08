@@ -14,6 +14,7 @@ from pathlib import Path
 from . import review_mcp
 from .git_operation import direct_git
 from .project_command import spawn_project_command
+from .task_mounts import MountTargets
 from .task_policy import can_start_project_job
 from .task_store import TaskError, canonical
 from .task_worktree import CommandFailure, WorktreeAdd
@@ -297,6 +298,7 @@ class ProjectTurn:
                                 "justification": args["justification"],
                                 "write_path": str(operation.worktree / ".git/worktrees"),
                             },
+                            git_authorized=lambda: refresh() == operation,
                         )
                         if not success:
                             raise CommandFailure("execution", output)
@@ -384,7 +386,7 @@ class ProjectTurn:
         ):
             raise TaskError("Invalid project command arguments")
 
-    async def execute(self, name, args):
+    async def execute(self, name, args, *, git_authorized=None):
         if name not in self.tools or name not in (review_mcp.BASE, review_mcp.REVIEW):
             raise TaskError("Unknown project operation")
         argv = args.get("argv")
@@ -402,13 +404,21 @@ class ProjectTurn:
             policy = self.sink.reviewed_filesystem(path)
             if path == str(root / ".git/worktrees"):
                 operation = WorktreeAdd.parse(root, argv, policy)
+
+                def refresh_worktree():
+                    if git_authorized is not None and not git_authorized():
+                        raise TaskError(
+                            "Git authorization or state changed during worktree creation"
+                        )
+                    return self.sink.reviewed_filesystem(path)
+
                 try:
                     async with asyncio.timeout(115):
                         return await operation.execute(
                             root,
                             policy,
                             self._git_phase,
-                            lambda: self.sink.reviewed_filesystem(path),
+                            refresh_worktree,
                         )
                 except TimeoutError as exc:
                     raise CommandFailure(
@@ -430,8 +440,8 @@ class ProjectTurn:
         code, output = await self._run(policy, argv)
         return code == 0, output
 
-    async def _git_phase(self, policy, argv, phase):
-        code, output = await self._run(policy, argv)
+    async def _git_phase(self, policy, argv, phase, *, cwd=None):
+        code, output = await self._run(policy, argv, network=False, cwd=cwd)
         if code:
             lines = output.splitlines()
             reason = next((s for s in lines if s.startswith(("fatal:", "error:"))), output.strip())
@@ -443,26 +453,33 @@ class ProjectTurn:
             )
         return output
 
-    async def _run(self, policy, argv, *, network=True):
-        root = Path(self.scope["cwd"])
-        proc = await spawn_project_command(
-            root,
-            policy,
-            argv,
-            self.executable,
-            network and self.network_access,
-            network and self.private_network_access,
-        )
-        data = bytearray()
+    async def _run(self, policy, argv, *, network=True, cwd=None):
+        root = cwd or Path(self.scope["cwd"])
+        mounts = MountTargets()
         try:
-            async with asyncio.timeout(115):
-                while block := await proc.stdout.read(8192):
-                    data.extend(block[: max(0, 16000 - len(data))])
+            # A reviewed command may temporarily make a new ordinary subdirectory
+            # writable; its mount targets must outlive this command, not the turn.
+            mounts.prepare(policy)
+            proc = await spawn_project_command(
+                root,
+                policy,
+                argv,
+                self.executable,
+                network and self.network_access,
+                network and self.private_network_access,
+            )
+            data = bytearray()
+            try:
+                async with asyncio.timeout(115):
+                    while block := await proc.stdout.read(8192):
+                        data.extend(block[: max(0, 16000 - len(data))])
+                    await proc.wait()
+            finally:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
                 await proc.wait()
         finally:
-            with suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            await proc.wait()
+            mounts.close()
         return proc.returncode, self.sink.redact(
             data.decode(errors="replace")
         ) or f"exit {proc.returncode}"

@@ -204,13 +204,26 @@ directory_grant_roots = ["/srv/projects"]
 Then ask ChatGPT to authorize an existing absolute directory within those roots.
 The `grant_directory` tool grants read access. A Git repository is not required.
 Request write and execute explicitly (execute is needed for local Codex
-dispatch). The tool preserves existing project approvals, and the current
+dispatch). To permit individually reviewed Git mutations and remote actions, also
+explicitly request `review_git_changes: true` for the canonical primary repository
+directory (or a directory that will be initialized); read, write and execute are
+required. Start a `repo_edit` session with `approval_mode: "auto_review"` for
+these operations. The tool preserves existing project approvals and approval
+defaults, and the current
 `global_read` and `global_file_review` settings continue to apply. Private
 host paths, Git metadata, and directories outside the allowed roots remain protected.
 The former `git_repo_grant_roots` configuration key is accepted for compatibility
 when `directory_grant_roots` is absent; subsequent config saves use the new key.
 An empty list disables new grants through this tool. Refresh the plugin tool
 list to discover the tool after configuring a root.
+
+To initialize a new local Git repository from ChatGPT, first authorize the exact
+directory with read, write and execute permissions, then call `git_init` with
+its absolute path (and optionally `initial_branch`, which defaults to `main`).
+This tool is available in restricted/full-profile mode with configured grant
+roots. It only creates new `.git` metadata in the authorized directory, refuses
+existing metadata, and never stages files, creates a commit, or modifies grants.
+Existing Git mutation and review restrictions remain in effect.
 
 Each grant can allow:
 
@@ -248,6 +261,7 @@ codex-chatgpt-bridge disable-codex-tasks
 - `set_bridge_mode`: switch between restricted grants and full delegate mode.
 - `grant_path`: add a persisted read, write, or execute grant from ChatGPT.
 - `grant_directory`: add a persistent grant for an existing directory within locally configured grant roots.
+- `git_init`: initialize an empty Git repository in an explicitly granted directory with read, write and execute permissions.
 - `revoke_grant`: remove a persisted grant from ChatGPT.
 - `list_grants`: show approved directories and permissions.
 - `search_files`: search readable grants with ripgrep.
@@ -473,8 +487,17 @@ directory_grant_roots = ["/srv/projects"]
 ```
 
 `grant_directory` 接收该范围内已存在目录的绝对路径，默认只读，写入与执行必须明确请求。
+如需允许逐次审批的 Git 写入和远程操作，在主仓库的规范绝对路径（或待初始化目录）上
+显式传入 `review_git_changes: true`，并确保已授权读、写和执行。执行 Git 修改时新建
+`repo_edit`、`approval_mode: "auto_review"` 会话；原审批默认值不变，单次 Git 操作仍需官方审批。
 原有授权和敏感路径保护保持不变。旧配置项 `git_repo_grant_roots` 在新配置项未设置时仍可读取，
 后续保存时自动使用新名称。空列表关闭该工具。
+
+要从 ChatGPT 初始化本地 Git 仓库，先给目标目录明确授予读、写和执行权限，
+再通过 `git_init` 传入绝对路径和可选的 `initial_branch`（默认 `main`）。
+该工具仅在 restricted 模式、full 工具配置且设置了 Grant Root 时提供，
+只创建新的 `.git` 元数据，不重新初始化已有仓库，也不会暂存文件、创建提交或修改授权。
+普通任务对 Git 元数据的只读限制和已有 Git 审批机制保持不变。
 
 每个授权可以包含：
 
@@ -512,6 +535,7 @@ codex-chatgpt-bridge disable-codex-tasks
 - `set_bridge_mode`：在 restricted 和 full delegate 之间切换。
 - `grant_path`：从 ChatGPT 添加持久化读、写或执行授权。
 - `grant_directory`：在本地配置允许的范围内，给已存在的普通文件夹或 Git 仓库添加持久化授权。
+- `git_init`：在明确授予读、写和执行权限的目录中初始化空 Git 仓库。
 - `revoke_grant`：从 ChatGPT 删除持久化授权。
 - `list_grants`：查看已授权目录和权限。
 - `search_files`：用 ripgrep 搜索可读授权目录。

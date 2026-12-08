@@ -40,6 +40,16 @@ class DirectoryGrantArgs(Inputs):
     path: PathArg
     write: bool = False
     execute: bool = False
+    review_git_changes: bool = Field(
+        False,
+        description="Enable individually approved Git mutations and remote actions only "
+        "at the user's explicit request. Requires read, write and execute permissions.",
+    )
+
+
+class GitInitArgs(Inputs):
+    path: PathArg
+    initial_branch: str = Field("main", min_length=1, max_length=128)
 
 
 def create_app(gateway: LocalGateway) -> FastAPI:
@@ -117,6 +127,7 @@ async def call_tool(gateway: LocalGateway, params: JsonObject) -> JsonObject:
         "set_bridge_mode": gateway.set_bridge_mode,
         "grant_path": gateway.grant_path,
         "grant_directory": gateway.grant_directory,
+        "git_init": gateway.git_init,
         "revoke_grant": gateway.revoke_grant,
         "list_grants": gateway.list_grants,
         "search_files": gateway.search_files,
@@ -149,7 +160,7 @@ async def call_tool(gateway: LocalGateway, params: JsonObject) -> JsonObject:
     if handler is None:
         raise ValueError(f"unknown tool: {name}")
     schema = TOOLS.get(name) or HISTORY_TOOLS.get(name)
-    input_model = DirectoryGrantArgs if name == "grant_directory" else None
+    input_model = {"grant_directory": DirectoryGrantArgs, "git_init": GitInitArgs}.get(name)
     if schema:
         input_model = schema[0]
     if input_model:
@@ -192,7 +203,7 @@ async def _handle_mcp_request(
                 rpc_id_hash=digest(str(request.id)),
                 tool=tool_name
                 if isinstance(tool_name, str)
-                and (tool_name in TOOLS or tool_name == "grant_directory")
+                and (tool_name in TOOLS or tool_name in {"grant_directory", "git_init"})
                 else "other",
             )
             result = await call_tool(gateway, request.params)
@@ -295,18 +306,35 @@ def tool_definitions(
             "description": (
                 "Grant persistent read access to an existing absolute local directory within "
                 "approved grant roots. A Git repository is not required. Use only when the user "
-                "explicitly asks to authorize that directory. Set write or execute only when "
-                "requested. Existing approvals remain."
+                "explicitly asks to authorize that directory. Set write, execute or "
+                "review_git_changes only when requested. Git review needs read, write and "
+                "execute permissions and a canonical primary repository root or an existing "
+                "directory to initialize. For Git changes start a repo_edit session with "
+                "approval_mode=auto_review; each mutation or remote action still requires "
+                "official approval. Existing approvals and approval defaults remain."
             ),
             "inputSchema": DirectoryGrantArgs.model_json_schema(),
+            "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
+        },
+        {
+            "name": "git_init",
+            "title": "Initialize a local Git repository",
+            "description": (
+                "Initialize an empty Git repository in an existing canonical directory within "
+                "approved grant roots, with explicit read, write and execute grants. Use only "
+                "when the user explicitly requests repository initialization. Existing Git "
+                "metadata is never replaced. No files are staged or committed, and no permissions "
+                "are changed."
+            ),
+            "inputSchema": GitInitArgs.model_json_schema(),
             "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
         },
         {
             "name": "list_grants",
             "title": "List local grants",
             "description": (
-                "List user-approved local directories and their read, write, "
-                "and execute permissions."
+                "List user-approved local directories and their read, write, execute, "
+                "reviewed Git and default approval settings."
             ),
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
@@ -417,7 +445,7 @@ def visible_tool_names(
             }
         )
         if directory_grants_enabled:
-            names.add("grant_directory")
+            names.update({"grant_directory", "git_init"})
     if enable_codex_tasks:
         names.update(task_names(tool_profile, orca_enabled))
     if local_grant_admin:

@@ -116,30 +116,67 @@ def definitions(global_files=False, *, job_only=False, query_only=False):
             "name": GIT,
             "description": "Request official Auto-review for one Git mutation or remote action. "
             "Use project_exec for direct read-only Git queries. Bind argv to the absolute "
-            "registered worktree, checked-out branch and full expected_head. For merge --ff-only "
-            "supply the full target commit ID. For add use literal files; commit -m requires "
-            "all staged_paths. Remote fetch/ls-remote/push require an explicit HTTPS URL and "
-            "one full ref (push HEAD:refs/heads/NAME). Each receipt authorizes only this call.",
+            "registered worktree, checked-out branch and full expected_head (explicit null for "
+            "add, first commit or local identity on an unborn primary branch). Compatible "
+            "syntax is default; strict is optional. Broad add (-A, -u, directory or .) requires "
+            "exact affected_paths and is checked against observed effects. Multiple -m/--message "
+            "arguments are supported; commit requires all staged_paths. Create one new primary "
+            "local branch or lightweight tag at HEAD or a full commit ID; repository-local "
+            "user.name/user.email changes are supported. For merge --ff-only supply the full "
+            "target commit ID. Remote fetch/ls-remote/push require an explicit HTTPS URL and "
+            "one full ref (push HEAD:refs/heads/NAME). Pull takes --ff-only, --no-rebase or "
+            "--rebase followed by an HTTPS URL and refs/heads/NAME. For offline native "
+            "metadata changes declare config_keys or create_ref. Each receipt covers one call.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": False,
                 "properties": {
                     "worktree": {"type": "string"},
                     "branch": {"type": "string"},
-                    "expected_head": {"type": "string"},
+                    "expected_head": {
+                        "type": ["string", "null"],
+                        "description": "Full current commit ID, or explicit null for add or "
+                        "first commit or local identity on an unborn primary branch.",
+                    },
+                    "syntax_mode": {
+                        "type": "string",
+                        "enum": ["compatible", "strict"],
+                        "default": "compatible",
+                        "description": "Use compatible native syntax with the same reviewed "
+                        "effect boundaries, or select legacy strict syntax.",
+                    },
                     "target_head": {
                         "type": "string",
                         "description": "Full destination commit for switch/checkout NAME",
                     },
                     "argv": ARGV,
+                    "config_keys": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 32,
+                        "uniqueItems": True,
+                        "items": {"type": "string"},
+                        "description": "Permitted repository-local keys. For git remote add origin "
+                        "URL declare remote.origin.url and remote.origin.fetch. Remote url, "
+                        "pushurl, the default fetch mapping and user.name/email are supported.",
+                    },
+                    "create_ref": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {"name": {"type": "string"}, "target": {"type": "string"}},
+                        "required": ["name", "target"],
+                        "description": "Allow creation of exactly one refs/heads/ or refs/tags/ "
+                        "ref at the specified full commit ID, in the primary worktree.",
+                    },
                     "staged_paths": ARGV,
                     "affected_paths": {
                         "type": "array",
                         "items": {"type": "string"},
                         "maxItems": 512,
                         "description": (
-                            "Explicit worktree-relative paths. For git add, match the literal "
-                            "argv paths. For git commit, match staged_paths. For other local "
+                            "Explicit worktree-relative paths. For literal add, match argv paths; "
+                            "for broad add, list exactly every intended changed file. For commit, "
+                            "match staged_paths. For other local "
                             "operations, list the exact affected paths."
                         ),
                     },

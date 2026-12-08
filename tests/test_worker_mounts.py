@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -112,6 +113,141 @@ def test_mount_target_lifetime(tmp_path):
     targets.prepare(policy)
     targets.close()
     assert not (tmp_path / ".agents").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux mount targets")
+def test_arbitrary_writable_subdirectories_own_git_mount_placeholders(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    targets = [project / "component-x", project / "different-results"]
+    for target in targets:
+        target.mkdir()
+    cfg = BridgeConfig(
+        enable_codex_tasks=True, grants=[BridgeGrant(path=project, write=True, execute=True)]
+    )
+    scope = scope_for(
+        None, cwd=str(project), permission_level="repo_edit", target_paths=[str(p) for p in targets]
+    )
+    policy = authorize(cfg, scope)
+    for target in targets:
+        assert policy[str(target / ".git")] == "read"
+        assert policy[str(target / ".agents")] == policy[str(target / ".codex")] == "deny"
+        assert not (target / ".git").exists()
+    mounts = MountTargets()
+    try:
+        mounts.prepare(policy)
+        assert all((target / ".git").is_dir() for target in targets)
+        assert not (project / ".git").exists()
+    finally:
+        mounts.close()
+    assert all(not (target / ".git").exists() for target in targets)
+    assert all(not (target / ".agents").exists() for target in targets)
+    assert all(not (target / ".codex").exists() for target in targets)
+    with pytest.raises(TaskError, match="Git metadata is read-only"):
+        authorize(
+            cfg,
+            scope_for(
+                None,
+                cwd=str(project),
+                permission_level="repo_edit",
+                target_paths=[str(targets[0] / ".git")],
+            ),
+        )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux mount targets")
+def test_mount_targets_preserve_existing_and_concurrently_used_git_markers(tmp_path):
+    root = tmp_path / "component"
+    root.mkdir()
+    policy = {str(root): "write", str(root / ".git"): "read"}
+    first, second = MountTargets(), MountTargets()
+    try:
+        first.prepare(policy)
+        second.prepare(policy)
+        first.close()
+        assert (root / ".git").is_dir(), "another mount owner is still using the placeholder"
+    finally:
+        first.close()
+        second.close()
+    assert (root / ".git").is_dir(), "non-creator must not remove the existing directory"
+    (root / ".git" / "HEAD").write_text("existing metadata\n")
+    first.prepare(policy)
+    first.close()
+    assert (root / ".git" / "HEAD").read_text() == "existing metadata\n"
+    another = tmp_path / "another"
+    another.mkdir()
+    first.prepare({str(another): "write", str(another / ".git"): "read"})
+    (another / ".git" / "user-data").write_text("preserve\n")
+    first.close()
+    assert (another / ".git" / "user-data").read_text() == "preserve\n"
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or not (os.getenv("BRIDGE_TEST_CODEX") or shutil.which("codex")),
+    reason="needs Linux Codex",
+)
+def test_real_scoped_mounts_cleanup_all_writable_subdirectories(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    targets = [project / "design-data", project / "another-component"]
+    for target in targets:
+        target.mkdir()
+    subprocess.run(["git", "-C", str(project), "init", "-q"], check=True)
+    cfg = BridgeConfig(
+        enable_codex_tasks=True, grants=[BridgeGrant(path=project, write=True, execute=True)]
+    )
+    policy = authorize(
+        cfg,
+        scope_for(
+            None,
+            cwd=str(project),
+            permission_level="repo_edit",
+            target_paths=[str(p) for p in targets],
+        ),
+    )
+    binary = str(Path(os.getenv("BRIDGE_TEST_CODEX") or shutil.which("codex")).resolve())
+    policy[binary] = "read"
+    conf = (
+        "permissions.check.filesystem={"
+        + ", ".join(json.dumps(k) + "=" + json.dumps(v) for k, v in policy.items())
+        + "}"
+    )
+    mounts = MountTargets()
+    try:
+        mounts.prepare(policy)
+        result = subprocess.run(
+            [
+                binary,
+                "sandbox",
+                "-C",
+                str(project),
+                "-P",
+                "check",
+                "-c",
+                conf,
+                "-c",
+                "permissions.check.network.enabled=false",
+                "--",
+                "/bin/sh",
+                "-c",
+                'set -eu; for p in "$@"; do printf OK > "$p/ordinary"; '
+                'if (printf bad > "$p/.git/metadata") 2>/dev/null; then exit 21; fi; '
+                'if (ls -A "$p/.agents") >/dev/null 2>&1; then exit 22; fi; done',
+                "sh",
+                *[str(p) for p in targets],
+            ],
+            cwd=project,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+    finally:
+        mounts.close()
+    assert (project / ".git/HEAD").is_file()
+    for target in targets:
+        assert sorted(p.name for p in target.iterdir()) == ["ordinary"]
+        assert (target / "ordinary").read_text() == "OK"
 
 
 def test_safe_mount_error():

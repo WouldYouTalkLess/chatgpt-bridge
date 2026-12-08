@@ -1,0 +1,261 @@
+"""Validate and publish a new linked checkout produced inside the Git transaction."""
+
+import ctypes
+import hashlib
+import os
+import shutil
+import stat
+import tempfile
+from contextlib import ExitStack
+from pathlib import Path
+
+from .git_operation import SAFE_GIT, broker_rules
+from .git_transaction import NativeGitTransaction
+from .reviewed_git import OID, git_lock, require_absent_ref
+from .task_worktree import check_write, directory, invalid, safe_path
+
+
+def manifest(root):
+    files = {}
+    if not root.exists():
+        return files
+    if root.resolve(strict=True) != root:
+        invalid("Indirect worktree transaction directory")
+    for file in root.rglob("*"):
+        mode = file.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            continue
+        if not stat.S_ISREG(mode):
+            invalid("New worktrees may publish ordinary files only")
+        with file.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").digest()
+        files[file.relative_to(root)] = (mode, digest)
+    return files
+
+
+def rename_new(source_fd, source, dest_fd, dest):
+    # Linux renameat2 publishes the entire staged directory without replacing a
+    # destination that another client creates between validation and publication.
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    if rename(source_fd, os.fsencode(source), dest_fd, os.fsencode(dest), 1) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), dest)
+
+
+async def register_worktree(change, root, policy, run, refresh):
+    common = root / ".git"
+    objects = common / "objects"
+    safe_path(root, objects)
+    readonly = {p: ("read" if v == "write" else v) for p, v in policy.items()}
+    real = [*SAFE_GIT, "--git-dir=" + str(common)]
+    kind = await run(readonly, [*real, "cat-file", "-t", change.start], "verify commit")
+    if kind.strip() != "commit":
+        invalid("The worktree start must resolve to a commit")
+    target = (
+        await run(readonly, [*real, "rev-parse", "--verify", change.start], "pin commit")
+    ).strip()
+    if not OID.fullmatch(target):
+        invalid("Unexpected worktree start")
+    branch = "refs/heads/" + change.branch if change.branch else None
+    with tempfile.TemporaryDirectory(prefix="bridge-git-txn-", dir="/tmp") as tmp:
+        view = Path(tmp)
+        repo = view / "admin"
+        dest = view / "trees" / change.dest.name
+        dest.parent.mkdir()
+        registration = repo / "worktrees" / dest.name
+        real_registration = common / "worktrees" / dest.name
+        readonly = broker_rules(readonly, view)
+        prep = {**readonly, str(view): "write"}
+        await run(
+            prep,
+            [
+                *SAFE_GIT,
+                "init",
+                "--bare",
+                "--template=",
+                "-q",
+                "--object-format=" + ("sha256" if len(target) == 64 else "sha1"),
+                str(repo),
+            ],
+            "prepare isolated worktree",
+        )
+        (repo / "objects/info/alternates").write_text(str(objects) + "\n")
+        (repo / "HEAD").write_text(target + "\n")
+        log_policy = (
+            await run(
+                readonly,
+                [*real, "config", "--default", "true", "--get", "core.logAllRefUpdates"],
+                "inspect reflog policy",
+            )
+        ).strip()
+        if log_policy.lower() not in {
+            "true",
+            "false",
+            "always",
+            "yes",
+            "no",
+            "on",
+            "off",
+            "0",
+            "1",
+        }:
+            invalid("Unsupported local reflog policy")
+        native = [
+            *SAFE_GIT,
+            "-c",
+            "core.logAllRefUpdates=" + log_policy,
+            "--git-dir=" + str(repo),
+            *change.argv[1:-2],
+            str(dest),
+            change.start,
+        ]
+
+        async def snapshot():
+            return manifest(view)
+
+        async def validate(before, after):
+            if any(after.get(path) != value for path, value in before.items()):
+                invalid("Worktree registration changed existing repository metadata")
+            registered_files = {"HEAD", "gitdir", "commondir", "logs/HEAD"}
+            if change.checkout:
+                registered_files.update({"index", "ORIG_HEAD"})
+            for path in after.keys() - before.keys():
+                location = view / path
+                if location.is_relative_to(dest):
+                    rel = location.relative_to(dest)
+                    if rel != Path(".git"):
+                        if ".git" in (p.lower() for p in rel.parts) or not change.checkout:
+                            invalid("Unexpected metadata or file in projected checkout")
+                        safe_path(root, change.dest / rel)
+                        check_write(policy, change.dest / rel)
+                elif location.is_relative_to(registration):
+                    if str(location.relative_to(registration)) not in registered_files:
+                        invalid("Unexpected worktree registration file")
+                elif not branch or path not in {
+                    Path("admin") / branch,
+                    Path("admin/logs") / branch,
+                }:
+                    invalid("Worktree creation changed an unrelated Git ref or file")
+            expected_head = "ref: " + branch if branch else target
+            if (
+                (registration / "HEAD").read_text().strip() != expected_head
+                or (registration / "commondir").read_text().strip() != "../.."
+                or (registration / "gitdir").read_text().strip() != str(dest / ".git")
+                or (dest / ".git").read_text().strip() != "gitdir: " + str(registration)
+                or (registration / "ORIG_HEAD").exists()
+                and (registration / "ORIG_HEAD").read_text().strip() != target
+                or branch
+                and (repo / branch).read_text().strip() != target
+            ):
+                invalid("Projected worktree is not registered at the reviewed commit")
+            if change.checkout:
+                await run(
+                    prep,
+                    [*SAFE_GIT, "-C", str(dest), "diff-index", "--cached", "--quiet", target],
+                    "verify checkout index",
+                )
+                await run(
+                    prep,
+                    [*SAFE_GIT, "-C", str(dest), "diff-files", "--quiet"],
+                    "verify checkout files",
+                )
+            return after
+
+        async def native_run(argv, phase, rules, *, cwd, network):
+            return await run(rules, argv, phase, cwd=cwd)
+
+        async def publish(candidate):
+            with ExitStack() as stack:
+                # Prepare both directories on their destination filesystems. The
+                # checkout becomes visible only after its registration is ready.
+                dest_fd = stack.enter_context(directory(root, change.dest.parent))
+                reg_fd = stack.enter_context(directory(root, real_registration.parent))
+                staged = []
+                for parent_fd, source in ((reg_fd, registration), (dest_fd, dest)):
+                    parent = Path(f"/proc/self/fd/{parent_fd}")
+                    staging = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=parent)))
+                    stage_fd = os.open(staging, os.O_DIRECTORY | os.O_NOFOLLOW)
+                    stack.callback(os.close, stage_fd)
+                    candidate_dir = staging / "candidate"
+                    shutil.copytree(source, candidate_dir)
+                    if manifest(candidate_dir.resolve()) != {
+                        (view / name).relative_to(source): value
+                        for name, value in candidate.items()
+                        if (view / name).is_relative_to(source)
+                    }:
+                        invalid("Staged worktree differs from the verified native result")
+                    if source == registration:
+                        (candidate_dir / "gitdir").write_text(str(change.dest / ".git") + "\n")
+                    else:
+                        (candidate_dir / ".git").write_text(
+                            "gitdir: " + str(real_registration) + "\n"
+                        )
+                    staged.append((stage_fd, parent_fd, source.name))
+                if manifest(view) != candidate or refresh() != policy:
+                    invalid("Worktree candidate or grant changed before publication")
+                if (
+                    await run(
+                        readonly, [*real, "rev-parse", "--verify", change.start], "recheck start"
+                    )
+                ).strip() != target:
+                    invalid("Worktree start advanced during review")
+                if branch:
+                    safe_path(root, common / "packed-refs")
+                    ref = common / branch
+                    ref_fd = stack.enter_context(directory(root, ref.parent))
+                    lock = stack.enter_context(git_lock(ref_fd, ref.name + ".lock"))
+                    require_absent_ref(common, branch)
+                    lock.write((target + "\n").encode())
+                    lock.flush()
+                    os.fsync(lock.fileno())
+                    reflog = repo / "logs" / branch
+                    log_fd = None
+                    if reflog.exists():
+                        actual_log = common / "logs" / branch
+                        safe_path(root, actual_log)
+                        log_fd = stack.enter_context(directory(root, actual_log.parent))
+                        log_lock = stack.enter_context(git_lock(log_fd, actual_log.name + ".lock"))
+                        log_lock.write(reflog.read_bytes())
+                        log_lock.flush()
+                        os.fsync(log_lock.fileno())
+                log_added = False
+                placed = []
+                try:
+                    for stage_fd, parent_fd, name in staged:
+                        identity = os.stat("candidate", dir_fd=stage_fd, follow_symlinks=False)
+                        rename_new(stage_fd, "candidate", parent_fd, name)
+                        placed.append((stage_fd, parent_fd, name, identity))
+                    if branch:
+                        if log_fd is not None:
+                            os.link(
+                                actual_log.name + ".lock",
+                                actual_log.name,
+                                src_dir_fd=log_fd,
+                                dst_dir_fd=log_fd,
+                                follow_symlinks=False,
+                            )
+                            log_added = True
+                        # Link only if still absent. The real ref lock remains held until
+                        # both the registration and checkout have been installed.
+                        os.link(
+                            ref.name + ".lock",
+                            ref.name,
+                            src_dir_fd=ref_fd,
+                            dst_dir_fd=ref_fd,
+                            follow_symlinks=False,
+                        )
+                except BaseException:
+                    if log_added:
+                        os.unlink(actual_log.name, dir_fd=log_fd)
+                    for stage_fd, parent_fd, name, identity in reversed(placed):
+                        if os.path.samestat(
+                            identity, os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                        ):
+                            rename_new(parent_fd, name, stage_fd, "candidate")
+                    raise
+            return f"Created worktree {change.dest} ({change.branch or 'detached'}, {target})"
+
+        transaction = NativeGitTransaction(
+            view, view, (objects,), snapshot, validate, publish, lambda: refresh() == policy
+        )
+        return True, await transaction.execute(native_run, native, "worktree add")

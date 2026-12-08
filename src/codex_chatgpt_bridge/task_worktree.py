@@ -2,7 +2,10 @@
 
 import os
 import re
-from contextlib import contextmanager, suppress
+import stat
+import subprocess
+import sys
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +37,81 @@ def safe_path(root, path):
             invalid(f"Protected worktree path: {p}")
         if any(c in p.name for c in "*?[]{}") or any(ord(c) < 32 or ord(c) == 127 for c in p.name):
             invalid("Worktree paths must be literal filesystem paths")
+
+
+def _mount_id(fd):
+    for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines():
+        if line.startswith("mnt_id:"):
+            return line.split(":", 1)[1].strip()
+    raise OSError("Cannot identify mount")
+
+
+def _empty_git_placeholder(root, parent, marker, initial):
+    """Recognize an ordinary empty directory only, not damaged or redirected Git metadata."""
+    if not stat.S_ISDIR(initial.st_mode) or os.path.ismount(marker):
+        return False
+    with ExitStack() as stack:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        parent_fd = os.open(parent, flags)
+        stack.callback(os.close, parent_fd)
+        fd = os.open(".git", flags, dir_fd=parent_fd)
+        stack.callback(os.close, fd)
+        if (
+            not os.path.samestat(initial, os.fstat(fd))
+            or os.listdir(fd)
+            or sys.platform == "linux"
+            and _mount_id(parent_fd) != _mount_id(fd)
+        ):
+            return False
+        # Ask Git only for its read-only discovery result, without inherited Git
+        # overrides or global configuration. Ambiguity is never treated as a placeholder.
+        result = subprocess.run(
+            [
+                "/usr/bin/git",
+                "--no-optional-locks",
+                "-C",
+                str(parent),
+                "rev-parse",
+                "--show-toplevel",
+            ],
+            env={
+                "PATH": os.defpath,
+                "HOME": str(Path.home()),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "LC_ALL": "C",
+            },
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        return (
+            result.returncode == 0
+            and result.stdout.rstrip(b"\n") == os.fsencode(root)
+            and os.path.samestat(marker.lstat(), os.fstat(fd))
+            and not os.listdir(fd)
+        )
+
+
+def has_nested_git_repository(root, path):
+    """Block actual or ambiguous nested Git markers, ignoring verified empty placeholders."""
+    for parent in path.parents:
+        if parent == root or not parent.is_relative_to(root):
+            break
+        marker = parent / ".git"
+        try:
+            info = marker.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        try:
+            if not _empty_git_placeholder(root, parent, marker, info):
+                return True
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return True
+    return False
 
 
 def check_write(policy, path, *, gitdir=None):
@@ -84,6 +162,7 @@ class WorktreeAdd:
     start: str
     branch: str | None
     checkout: bool
+    argv: tuple[str, ...]
 
     @classmethod
     def parse(cls, root, argv, policy):
@@ -151,7 +230,7 @@ class WorktreeAdd:
         safe_path(root, meta / "HEAD")
         if os.path.lexists(meta / "commondir") or not (meta / "HEAD").is_file():
             invalid("Worktree creation requires a primary Git checkout")
-        plan = cls(dest, start, branch, checkout is not False)
+        plan = cls(dest, start, branch, checkout is not False, tuple(argv))
         for ref in plan.ref_paths(meta):
             safe_path(root, ref)
             if os.path.lexists(ref):
@@ -167,78 +246,6 @@ class WorktreeAdd:
         )
 
     async def execute(self, root, policy, run, refresh):
-        meta = root / ".git"
-        admin = meta / "worktrees"
-        # The no-checkout phase runs fixed Git builtins. Checkout filters never receive
-        # write access to shared worktree registrations or branch/reflog namespaces.
-        readonly = {p: ("read" if v == "write" else v) for p, v in policy.items()}
-        git = [
-            "/usr/bin/git",
-            "--no-replace-objects",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "branch.autoSetupMerge=false",
-            "-c",
-            "submodule.recurse=false",
-        ]
-        if self.start != "HEAD":
-            kind = await run(dict(readonly), [*git, "cat-file", "-t", self.start], "verify commit")
-            if kind.strip() != "commit":
-                raise CommandFailure(
-                    "execution",
-                    f"Git object {self.start} is {kind.strip()}, expected commit",
-                    phase="verify commit",
-                )
-        register = dict(policy)
-        for path in [admin, *(p.parent for p in self.ref_paths(meta))]:
-            with directory(root, path):
-                register[str(path)] = "write"
-        mode = ["-b", self.branch] if self.branch else ["--detach"]
-        with directory(root, self.dest, exclusive=True) as fd:
-            try:
-                await run(
-                    register,
-                    [
-                        *git,
-                        "worktree",
-                        "add",
-                        *mode,
-                        "--no-checkout",
-                        "--",
-                        str(self.dest),
-                        self.start,
-                    ],
-                    "worktree add",
-                )
-            except BaseException:
-                with suppress(OSError):
-                    if os.path.samestat(os.fstat(fd), self.dest.lstat()):
-                        self.dest.rmdir()  # Only the empty destination created by this request.
-                raise
-            if self.checkout:
-                if refresh() != policy:
-                    invalid("Task permissions changed before checkout; the worktree was registered")
-                pointer = self.dest / ".git"
-                safe_path(root, pointer)
-                line = pointer.read_text().rstrip("\n")
-                linked = Path(line.removeprefix("gitdir: "))
-                if not line.startswith("gitdir: ") or linked.parent != admin:
-                    invalid("Unexpected Git registration after worktree add")
-                safe_path(root, linked / "gitdir")
-                if (linked / "gitdir").read_text().rstrip("\n") != str(pointer):
-                    invalid("Git registration does not point back to the new worktree")
-                checkout = {
-                    **readonly,
-                    str(linked): "write",
-                    str(self.dest): "write",
-                    str(pointer): "read",
-                }
-                await run(
-                    checkout,
-                    [*git, "-C", str(self.dest), "read-tree", "--reset", "-u", "HEAD"],
-                    "checkout of registered worktree",
-                )
-        return True, f"Created worktree {self.dest} ({self.branch or 'detached'}, {self.start})"
+        from .git_registration import register_worktree
+
+        return await register_worktree(self, root, policy, run, refresh)

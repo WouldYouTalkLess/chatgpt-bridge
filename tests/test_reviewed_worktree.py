@@ -1,5 +1,6 @@
 import shutil
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -203,9 +204,9 @@ async def test_named_branch_checkout_permissions(project):
     # Capture the profiles separately from the native sandbox integration tests.
     profiles = {}
 
-    async def capture(policy, argv, phase):
+    async def capture(policy, argv, phase, *, cwd=None):
         profiles[phase] = dict(policy)
-        return subprocess.check_output(argv, cwd=root, text=True)
+        return subprocess.check_output(argv, cwd=cwd or root, text=True)
 
     turn._git_phase = capture
     ok, _ = await turn.execute(
@@ -214,12 +215,34 @@ async def test_named_branch_checkout_permissions(project):
     assert ok
     meta = root / ".git"
     registration = profiles["worktree add"]
-    assert registration[str(meta)] == "read"
-    assert registration[str(meta / "refs/heads/topic")] == "write"
-    assert registration[str(meta / "logs/refs/heads/topic")] == "write"
-    checkout = profiles["checkout of registered worktree"]
-    assert {p for p, v in checkout.items() if v == "write"} == {
-        str(root / "nested/dev"),
-        str(meta / "worktrees/dev"),
-    }
-    assert checkout[str(root / "nested/dev/.git")] == "read"
+    assert not any(p.startswith(str(root)) and v == "write" for p, v in registration.items())
+    assert registration[str(meta / "objects")] == "read"
+    assert len([p for p, v in registration.items() if v == "write"]) == 1
+    assert git(root / "nested/dev", "rev-parse", "HEAD") == rev
+
+
+async def test_registration_rolls_back_if_destination_appears(project, monkeypatch):
+    from codex_chatgpt_bridge import git_registration
+    from codex_chatgpt_bridge.task_worktree import CommandFailure
+
+    root, rev, _, turn = project
+    dest = root / "collision"
+    original = git_registration.rename_new
+
+    def concurrent_directory(stage_fd, source, dest_fd, name):
+        if name == dest.name and Path(f"/proc/self/fd/{dest_fd}").resolve() == root:
+            dest.mkdir()
+            (dest / "local").write_text("preserve")
+        original(stage_fd, source, dest_fd, name)
+
+    async def local_git(policy, argv, phase, *, cwd=None):
+        return subprocess.check_output(argv, cwd=cwd or root, text=True)
+
+    monkeypatch.setattr(git_registration, "rename_new", concurrent_directory)
+    turn._git_phase = local_git
+    with pytest.raises(CommandFailure, match="filesystem error"):
+        await turn.execute(review_mcp.REVIEW, request(root, "-b", "other", dest.name, rev))
+    assert (dest / "local").read_text() == "preserve"
+    assert not (root / ".git/worktrees" / dest.name).exists()
+    assert not (root / ".git/refs/heads/other").exists()
+    assert not (root / ".git/logs/refs/heads/other").exists()

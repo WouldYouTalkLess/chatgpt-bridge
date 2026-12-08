@@ -22,6 +22,7 @@ from .config import (
     load_config,
     update_config,
 )
+from .git_init import initialize_repository
 from .history import CodexHistory
 from .history_tools import HISTORY_TOOLS
 from .orca_artifacts import repository
@@ -142,7 +143,7 @@ class LocalGateway(TaskService):
                 ]
             )
             if self.directory_grants_enabled(config):
-                names.append("grant_directory")
+                names.extend(["grant_directory", "git_init"])
         if self._config.enable_codex_tasks:
             names.extend(task_names(self._config.tool_profile, config.orca_configured))
         return names
@@ -164,6 +165,8 @@ class LocalGateway(TaskService):
                     "read": grant.read,
                     "write": grant.write,
                     "execute": grant.execute,
+                    "review_git_changes": grant.review_git_changes,
+                    "default_approval_mode": grant.default_approval_mode,
                 }
                 for grant in config.grants
             ],
@@ -233,12 +236,68 @@ class LocalGateway(TaskService):
         return {"path": str(resolved), "removed": len(after.grants) < len(before.grants)}
 
     async def grant_directory(
-        self, *, path: str, write: bool = False, execute: bool = False
+        self,
+        *,
+        path: str,
+        write: bool = False,
+        execute: bool = False,
+        review_git_changes: bool = False,
     ) -> JsonObject:
         """Apply an additive grant to an existing directory within the approved roots."""
-        return await asyncio.to_thread(self._grant_directory, path, write, execute)
+        return await asyncio.to_thread(
+            self._grant_directory, path, write, execute, review_git_changes
+        )
 
-    def _grant_directory(self, path: str, write: bool, execute: bool) -> JsonObject:
+    async def git_init(self, *, path: str, initial_branch: str = "main") -> JsonObject:
+        """Initialize a new repository without granting general Git metadata writes."""
+        return await asyncio.to_thread(self._git_init, path, initial_branch)
+
+    def _git_init(self, path: str, initial_branch: str) -> JsonObject:
+        config = self.task_config()
+        if not self.directory_grants_enabled(config):
+            raise BridgeError("Git initialization is managed locally")
+        try:
+            root = Path(path)
+            if not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir():
+                raise BridgeError("Git initialization requires an existing canonical directory")
+        except (OSError, RuntimeError, ValueError):
+            raise BridgeError(
+                "Git initialization requires an existing canonical directory"
+            ) from None
+        if not any(root.is_relative_to(base) for base in config.directory_grant_roots):
+            raise BridgeError("Directory is outside the approved grant roots")
+        state_paths = set(self.private_state_paths())
+        excluded = read_exclusions(config) | state_paths
+        metadata = root / ".git"
+        if (
+            is_sensitive_path(root)
+            or any(part.lower() in {".git", ".codex", ".agents"} for part in root.parts)
+            or private_global_path(root, excluded)
+            or any(p.is_relative_to(root) for p in state_paths)
+            or any(p.is_relative_to(metadata) for p in excluded)
+        ):
+            raise BridgeError("This path cannot receive Git metadata")
+        grant = self._matching_grant(root, config.grants)
+        if (
+            not grant
+            or grant.resolved_path != root
+            or grant.path.expanduser() != root
+            or not (grant.read and grant.write and grant.execute)
+        ):
+            raise BridgeError(
+                "Git initialization requires an explicit read, write and execute grant"
+            )
+        if any(
+            g.resolved_path.is_relative_to(metadata) and not (g.read and g.write and g.execute)
+            for g in config.grants
+        ):
+            raise BridgeError("A restricted grant overlaps Git metadata")
+        initialize_repository(root, initial_branch)
+        return {"path": str(root), "initial_branch": initial_branch, "initialized": True}
+
+    def _grant_directory(
+        self, path: str, write: bool, execute: bool, review_git_changes: bool
+    ) -> JsonObject:
         try:
             raw = Path(path).expanduser()
         except RuntimeError:
@@ -271,6 +330,8 @@ class LocalGateway(TaskService):
             # Ordinary folders do not need Git. When granting an actual checkout,
             # retain the existing protection for linked Git metadata.
             marker = root / ".git"
+            if review_git_changes and raw != root:
+                raise BridgeError("Git review grants require a canonical directory path")
             if marker.exists() or marker.is_symlink():
                 try:
                     common = repository(root)
@@ -280,16 +341,37 @@ class LocalGateway(TaskService):
                     common.is_relative_to(base) for base in config.directory_grant_roots
                 ):
                     raise BridgeError("Git metadata is outside the approved grant roots")
+                if review_git_changes and (common != marker or not marker.is_dir()):
+                    raise BridgeError("Git review grants require the primary repository root")
 
             existing = self._matching_grant(root, config.grants)
             if existing and not existing.read:
                 raise BridgeError("The local policy denies access to this directory")
+            effective_write = write or bool(existing and existing.write)
+            effective_execute = execute or bool(existing and existing.execute)
+            effective_git_review = review_git_changes or bool(
+                existing and existing.review_git_changes
+            )
+            if review_git_changes:
+                if not (effective_write and effective_execute):
+                    raise BridgeError("Git review requires read, write and execute permissions")
+                if (
+                    private_global_path(marker, excluded)
+                    or any(p.is_relative_to(marker) for p in excluded)
+                    or any(
+                        g.resolved_path.is_relative_to(marker)
+                        and not (g.read and g.write and g.execute)
+                        for g in config.grants
+                    )
+                ):
+                    raise BridgeError("Git metadata overlaps a protected path or restricted grant")
             if existing and existing.resolved_path == root:
                 granted = existing.model_copy(
                     update={
                         "path": root,
-                        "write": existing.write or write,
-                        "execute": existing.execute or execute,
+                        "write": effective_write,
+                        "execute": effective_execute,
+                        "review_git_changes": effective_git_review,
                     }
                 )
                 grants = [granted if item is existing else item for item in config.grants]
@@ -299,9 +381,9 @@ class LocalGateway(TaskService):
                 path=root,
                 name=root.name,
                 read=True,
-                write=write or bool(existing and existing.write),
-                execute=execute or bool(existing and existing.execute),
-                review_git_changes=bool(existing and existing.review_git_changes),
+                write=effective_write,
+                execute=effective_execute,
+                review_git_changes=effective_git_review,
                 default_approval_mode=existing.default_approval_mode if existing else "never",
             )
             granted = updated.grants[-1]

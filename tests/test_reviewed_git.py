@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from codex_chatgpt_bridge.config import BridgeConfig, BridgeGrant
+from codex_chatgpt_bridge.git_init import initialize_repository
 from codex_chatgpt_bridge.reviewed_git import GitChange
 from codex_chatgpt_bridge.task_policy import authorize, scope_for
 from codex_chatgpt_bridge.task_store import TaskError
@@ -63,6 +64,133 @@ def make(site, args):
         return GitChange.authorize(cfg, scope, policy, args, locked=locked)
 
     return refresh(), policy, refresh
+
+
+@pytest.fixture(params=[("sha1", "main"), ("sha256", "review/initial")])
+def unborn_site(tmp_path, request):
+    object_format, branch = request.param
+    project = tmp_path / "empty"
+    project.mkdir()
+    if object_format == "sha1":
+        initialize_repository(project, branch)
+    else:
+        git(project, "init", "--template=", "--object-format=" + object_format, "-b", branch)
+    git(project, "config", "user.name", "Fixture")
+    git(project, "config", "user.email", "fixture@localhost")
+    cfg = BridgeConfig(
+        enable_codex_tasks=True,
+        grants=[
+            BridgeGrant(
+                path=project,
+                write=True,
+                execute=True,
+                review_git_changes=True,
+                default_approval_mode="auto_review",
+            )
+        ],
+    )
+    scope = scope_for(
+        None, cwd=str(project), permission_level="repo_edit", approval_mode="auto_review"
+    )
+    (project / "note.txt").write_text("initial\n")
+    args = dict(
+        worktree=str(project),
+        branch=branch,
+        expected_head=None,
+        argv=["git", "add", "--", "note.txt"],
+        justification="fixture",
+    )
+    return cfg, scope, args
+
+
+@pytest.mark.skipif(not CODEX, reason="native sandbox required")
+async def test_reviewed_first_commit_on_unborn_branch(unborn_site):
+    _, _, args = unborn_site
+    root = Path(args["worktree"])
+    (root / "unrelated.txt").write_text("keep untracked\n")
+    assert not (root / ".git/index").exists()
+    plan, policy, refresh = make(unborn_site, args)
+    assert policy[str(root / ".git")] == "read"
+    await plan.execute(policy, CODEX, str, refresh)
+    assert git(root, "diff", "--cached", "--name-only") == "note.txt"
+    ref = root / ".git/refs/heads" / args["branch"]
+    assert not ref.exists()
+    commit = args | {"argv": ["git", "commit", "-m", "initial"], "staged_paths": ["note.txt"]}
+
+    git(root, "add", "unrelated.txt")
+    invalid_plan, policy, refresh = make(unborn_site, commit)
+    with pytest.raises(TaskError, match="staged_paths must exactly match"):
+        await invalid_plan.execute(policy, CODEX, str, refresh)
+    assert not ref.exists()
+    assert git(root, "diff", "--cached", "--name-only").splitlines() == [
+        "note.txt",
+        "unrelated.txt",
+    ]
+    git(root, "rm", "--cached", "--", "unrelated.txt")
+
+    plan, policy, refresh = make(unborn_site, commit)
+    await plan.execute(policy, CODEX, str, refresh)
+    assert git(root, "rev-list", "--parents", "HEAD") == git(root, "rev-parse", "HEAD")
+    assert git(root, "log", "-1", "--format=%s") == "initial"
+    assert git(root, "ls-tree", "--name-only", "HEAD") == "note.txt"
+    assert git(root, "status", "--porcelain") == "?? unrelated.txt"
+    assert git(root, "reflog", "-1", "--format=%H", "HEAD") == git(root, "rev-parse", "HEAD")
+    assert git(root, "reflog", "-1", "--format=%H", args["branch"]) == git(
+        root, "rev-parse", "HEAD"
+    )
+
+
+def test_unborn_requires_explicit_state_and_git_review_grant(unborn_site):
+    from codex_chatgpt_bridge import review_mcp
+
+    cfg, scope, args = unborn_site
+    schema = next(t["inputSchema"] for t in review_mcp.definitions() if t["name"] == review_mcp.GIT)
+    assert "expected_head" in schema["required"]
+    assert "null" in schema["properties"]["expected_head"]["type"]
+    missing = {k: v for k, v in args.items() if k != "expected_head"}
+    with pytest.raises(TaskError, match="explicit null"):
+        make(unborn_site, missing)
+    with pytest.raises(TaskError, match="only reviewed add or commit"):
+        make(unborn_site, args | {"argv": ["git", "status"]})
+    with pytest.raises(TaskError, match="existing staged index"):
+        make(
+            unborn_site,
+            args | {"argv": ["git", "commit", "-m", "early"], "staged_paths": ["note.txt"]},
+        )
+    with pytest.raises(TaskError, match="current checked-out local branch"):
+        make(unborn_site, args | {"branch": "other"})
+    cfg.grants[0].review_git_changes = False
+    with pytest.raises(TaskError):
+        make(unborn_site, args)
+    cfg.grants[0].review_git_changes = True
+    scope["approval_mode"] = "never"
+    with pytest.raises(TaskError, match="reviewed repo_edit"):
+        make(unborn_site, args)
+    assert not (Path(args["worktree"]) / ".git/index").exists()
+
+
+async def test_unborn_review_refuses_index_or_branch_created_after_review(unborn_site):
+    _, _, args = unborn_site
+    root = Path(args["worktree"])
+    plan, policy, refresh = make(unborn_site, args)
+    # Another authorized local operation creates an index before execution.
+    git(root, "add", "note.txt")
+    with pytest.raises(TaskError, match="changed after review"):
+        await plan.execute(policy, "/usr/bin/false", str, refresh)
+    assert git(root, "diff", "--cached", "--name-only") == "note.txt"
+
+    commit = args | {"argv": ["git", "commit", "-m", "initial"], "staged_paths": ["note.txt"]}
+    plan, policy, refresh = make(unborn_site, commit)
+    git(root, "commit", "-m", "external first commit")
+    head = git(root, "rev-parse", "HEAD")
+    with pytest.raises(TaskError, match="branch ref already exists"):
+        await plan.execute(policy, "/usr/bin/false", str, refresh)
+    assert git(root, "rev-parse", "HEAD") == head
+    git(root, "pack-refs", "--all", "--prune")
+    assert not (root / ".git/refs/heads" / args["branch"]).exists()
+    with pytest.raises(TaskError, match="branch ref is packed"):
+        make(unborn_site, args)
+    assert git(root, "rev-parse", "HEAD") == head
 
 
 @pytest.mark.parametrize("verb", ["add", "commit"])
@@ -152,17 +280,242 @@ def test_scope_and_state_preflight(site):
         make(site, args)
 
 
-@pytest.mark.parametrize("merge", [False, True])
-async def test_official_git_review_denial_never_executes(site, merge):
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["git", "commit", "-m", "Subject", "-m", "Body"],
+        ["git", "commit", "--message=Subject", "--message", "Body"],
+        ["git", "commit", "-mSubject", "-mBody"],
+    ],
+)
+def test_compatible_commit_message_forms(site, argv):
+    _, _, args = site
+    request = args | {"argv": argv, "staged_paths": ["note.txt"]}
+    assert make(site, request)[0].message == "Subject\n\nBody"
+    with pytest.raises(TaskError):
+        make(site, request | {"syntax_mode": "strict"})
+
+
+def test_compatible_operations_still_require_explicit_safe_effects(site):
+    from codex_chatgpt_bridge import review_mcp
+    from codex_chatgpt_bridge.git_operation import readonly_argv
+
+    _, _, args = site
+    schema = next(t["inputSchema"] for t in review_mcp.definitions() if t["name"] == review_mcp.GIT)
+    assert schema["properties"]["syntax_mode"]["default"] == "compatible"
+    assert readonly_argv(["git", "var", "GIT_AUTHOR_IDENT"])
+    assert readonly_argv(["git", "config", "--local", "--get", "user.name"])
+    for argv in (
+        ["git", "config", "--global", "user.name", "X"],
+        ["git", "config", "--local", "core.filemode", "false"],
+    ):
+        with pytest.raises(TaskError, match="outside the supported reviewed compatibility scope"):
+            make(site, args | {"argv": argv})
+    for argv in (
+        ["git", "add", "."],
+        ["git", "add", "-A"],
+        ["git", "add", "-f", "note.txt"],
+        ["git", "commit", "--amend", "-m", "X"],
+    ):
+        with pytest.raises(TaskError):
+            make(site, args | {"argv": argv})
+    assert make(site, args | {"argv": ["git", "add", "."], "affected_paths": ["note.txt"]})[
+        0
+    ].paths == ("note.txt",)
+
+
+@pytest.mark.skipif(not CODEX, reason="native sandbox required")
+async def test_compatible_additive_local_ref_effects(site):
+    _, _, args = site
+    wt = Path(args["worktree"])
+    request = args | {"argv": ["git", "branch", "feature/new"]}
+    if args["branch"] != "main":
+        with pytest.raises(TaskError, match="primary"):
+            make(site, request)
+        return
+    head = args["expected_head"]
+    index = (wt / ".git/index").read_bytes()
+    plan, policy, refresh = make(site, request)
+    await plan.execute(policy, CODEX, str, refresh)
+    assert git(wt, "rev-parse", "refs/heads/feature/new") == head
+    with pytest.raises(TaskError, match="already exists"):
+        make(site, request)
+    request = args | {"argv": ["git", "tag", "local-v1", head]}
+    plan, policy, refresh = make(site, request)
+    await plan.execute(policy, CODEX, str, refresh)
+    assert git(wt, "rev-parse", "refs/tags/local-v1") == head
+    assert git(wt, "rev-parse", "HEAD") == head
+    assert (wt / ".git/index").read_bytes() == index
+    assert git(wt, "status", "--porcelain") == "?? note.txt"
+
+
+@pytest.mark.skipif(not CODEX, reason="native sandbox required")
+async def test_compatible_repository_local_identity_on_unborn_branch(unborn_site):
+    _, _, args = unborn_site
+    wt = Path(args["worktree"])
+    git(wt, "config", "--local", "core.logallrefupdates", "true")
+    request = args | {"argv": ["git", "config", "--local", "user.name", "Test Identity"]}
+    plan, policy, refresh = make(unborn_site, request)
+    await plan.execute(policy, CODEX, str, refresh)
+    assert git(wt, "config", "--local", "--get", "user.name") == "Test Identity"
+    assert git(wt, "config", "--local", "--get", "user.email") == "fixture@localhost"
+    assert git(wt, "config", "--local", "--get", "core.logallrefupdates") == "true"
+    assert not (wt / ".git/index").exists()
+    assert not (wt / ".git/refs/heads" / args["branch"]).exists()
+    request = args | {"argv": ["git", "config", "--local", "user.email", "new@example.invalid"]}
+    plan, _, refresh = make(unborn_site, request)
+    git(wt, "config", "--local", "core.filemode", "false")
+    assert refresh() != plan
+
+
+@pytest.mark.skipif(not CODEX, reason="native sandbox required")
+async def test_native_metadata_effects(site):
+    _, _, args = site
+    if args["branch"] != "main":
+        pytest.skip("repository config belongs to the primary worktree")
+    wt = Path(args["worktree"])
+    url = "https://example.org/fixture.git"
+    keys = ["remote.origin.url", "remote.origin.fetch"]
+
+    async def apply(argv, **effects):
+        plan, policy, refresh = make(site, args | {"argv": ["git", *argv], **effects})
+        return await plan.execute(policy, CODEX, str, refresh)
+
+    original = (wt / ".git/config").read_bytes()
+    with pytest.raises(TaskError, match="exceed"):
+        await apply(["remote", "add", "origin", url], config_keys=keys[:1])
+    assert (wt / ".git/config").read_bytes() == original
+    await apply(["remote", "add", "origin", url], config_keys=keys)
+    assert git(wt, "remote", "get-url", "origin") == url
+    updated = "https://example.org/new.git"
+    await apply(["remote", "set-url", "origin", updated], config_keys=keys[:1])
+    assert git(wt, "remote", "get-url", "origin") == updated
+    with pytest.raises(TaskError, match="HTTPS"):
+        await apply(["config", keys[0], "/local/path"], config_keys=keys[:1])
+    assert git(wt, "remote", "get-url", "origin") == updated
+    git(wt, "update-ref", "refs/remotes/origin/main", args["expected_head"])
+    with pytest.raises(TaskError, match="outside the reviewed effects"):
+        await apply(["remote", "remove", "origin"], config_keys=keys)
+    assert git(wt, "remote", "get-url", "origin") == updated
+    assert git(wt, "rev-parse", "refs/remotes/origin/main") == args["expected_head"]
+    git(wt, "update-ref", "-d", "refs/remotes/origin/main")
+    await apply(["remote", "remove", "origin"], config_keys=keys)
+    assert git(wt, "remote") == ""
+    name = "refs/heads/effect-test"
+    await apply(
+        ["update-ref", name, "HEAD"], create_ref={"name": name, "target": args["expected_head"]}
+    )
+    assert git(wt, "rev-parse", name) == args["expected_head"]
+    assert git(wt, "status", "--porcelain") == "?? note.txt"
+
+
+@pytest.mark.skipif(not CODEX, reason="native sandbox required")
+async def test_compatible_directory_and_update_staging_checks_exact_effects(site):
+    _, _, args = site
+    wt = Path(args["worktree"])
+    sub = wt / "module"
+    sub.mkdir()
+    (sub / "one.txt").write_text("one\n")
+    (sub / "two.txt").write_text("two\n")
+    paths = ["module/one.txt", "module/two.txt"]
+    broad = args | {"argv": ["git", "add", "--all", "module"], "affected_paths": paths}
+    bad, policy, refresh = make(site, broad | {"affected_paths": paths[:1]})
+    with pytest.raises(TaskError, match="effects do not match"):
+        await bad.execute(policy, CODEX, str, refresh)
+    assert git(wt, "diff", "--cached", "--name-only") == ""
+    plan, policy, refresh = make(site, broad)
+    await plan.execute(policy, CODEX, str, refresh)
+    assert git(wt, "diff", "--cached", "--name-only").splitlines() == paths
+    commit = args | {
+        "argv": ["git", "commit", "-m", "Subject", "--message=Body"],
+        "staged_paths": paths,
+    }
+    plan, policy, refresh = make(site, commit)
+    await plan.execute(policy, CODEX, str, refresh)
+    assert git(wt, "log", "-1", "--format=%B") == "Subject\n\nBody"
+    assert git(wt, "status", "--porcelain") == "?? note.txt"
+    (sub / "one.txt").write_text("updated\n")
+    (sub / "new.txt").write_text("untracked\n")
+    request = args | {
+        "expected_head": git(wt, "rev-parse", "HEAD"),
+        "argv": ["git", "add", "-u", "--", "module"],
+        "affected_paths": ["module/one.txt"],
+    }
+    plan, policy, refresh = make(site, request)
+    await plan.execute(policy, CODEX, str, refresh)
+    assert git(wt, "diff", "--cached", "--name-only") == "module/one.txt"
+    assert "?? module/new.txt" in git(wt, "status", "--porcelain")
+
+
+def test_empty_nested_git_placeholder_does_not_block_reviewed_changes(site):
+    _, _, args = site
+    wt = Path(args["worktree"])
+    sub = wt / "component" / "sources"
+    sub.mkdir(parents=True)
+    marker = sub / ".git"
+    marker.mkdir()
+    path = sub / "part.txt"
+    path.write_text("ordinary file\n")
+    relative = path.relative_to(wt).as_posix()
+    request = args | {"argv": ["git", "add", "--", relative]}
+    plan, _, refresh = make(site, request)
+    assert plan.paths == (relative,)
+    generic = args | {
+        "argv": ["git", "merge", "--ff-only", args["expected_head"]],
+        "affected_paths": [relative],
+    }
+    assert make(site, generic)[0].operation == "git_merge"
+    assert marker.is_dir() and not list(marker.iterdir())
+    (marker / "HEAD").write_text("ref: refs/heads/main\n")
+    with pytest.raises(TaskError, match="[Nn]ested repositor"):
+        refresh()
+    with pytest.raises(TaskError, match="[Nn]ested repositor"):
+        make(site, generic)
+
+
+@pytest.mark.skipif(not CODEX, reason="native sandbox required")
+async def test_reviewed_add_with_empty_nested_placeholder(site):
+    _, _, args = site
+    wt = Path(args["worktree"])
+    sub = wt / "some-component"
+    sub.mkdir()
+    (sub / ".git").mkdir()
+    (sub / "part.txt").write_text("reviewed ordinary file\n")
+    request = args | {"argv": ["git", "add", "--", "some-component/part.txt"]}
+    plan, policy, refresh = make(site, request)
+    await plan.execute(policy, CODEX, str, refresh)
+    assert git(wt, "diff", "--cached", "--name-only") == "some-component/part.txt"
+    assert (sub / ".git").is_dir() and not list((sub / ".git").iterdir())
+
+
+@pytest.mark.parametrize("kind", ["repository", "file", "symlink", "dangling"])
+def test_non_placeholder_nested_git_markers_still_block(site, kind):
+    _, _, args = site
+    wt = Path(args["worktree"])
+    sub = wt / "component"
+    sub.mkdir()
+    marker = sub / ".git"
+    if kind == "repository":
+        git(sub, "init", "-b", "main")
+    elif kind == "file":
+        marker.write_text("gitdir: elsewhere\n")
+    elif kind == "symlink":
+        marker.symlink_to(wt / ".git")
+    else:
+        marker.symlink_to(sub / "absent")
+    (sub / "part.txt").write_text("content\n")
+    with pytest.raises(TaskError, match="[Nn]ested repositor"):
+        make(site, args | {"argv": ["git", "add", "--", "component/part.txt"]})
+
+
+async def assert_git_review_denied(site, args, operation):
     import asyncio
     from types import SimpleNamespace
 
     from codex_chatgpt_bridge import review_mcp
     from codex_chatgpt_bridge.task_review import ReviewedTurn
 
-    cfg, scope, args = site
-    if merge:
-        args = args | {"argv": ["git", "merge", "--ff-only", args["expected_head"]]}
+    _, scope, _ = site
     events = []
     sink = SimpleNamespace(
         reviewed_git=lambda a: make(site, a)[0],
@@ -195,16 +548,34 @@ async def test_official_git_review_denial_never_executes(site, merge):
         )
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(turn.claim(review_mcp.GIT, args), 0.03)
-    assert (
-        events[-1][1]["operation"] == ("git_merge" if merge else "git_add")
-        and events[-1][1]["failure_stage"] == "review"
-    )
+    assert events[-1][1]["operation"] == operation and events[-1][1]["failure_stage"] == "review"
+
+
+@pytest.mark.parametrize("merge", [False, True])
+async def test_official_git_review_denial_never_executes(site, merge):
+    cfg, _, args = site
+    if merge:
+        args = args | {"argv": ["git", "merge", "--ff-only", args["expected_head"]]}
+    await assert_git_review_denied(site, args, "git_merge" if merge else "git_add")
     assert git(Path(args["worktree"]), "diff", "--cached", "--name-only") == ""
     plan, _, refresh = make(site, args)
     assert plan == refresh()
     cfg.grants[0].review_git_changes = False
     with pytest.raises(TaskError):
         refresh()
+
+
+@pytest.mark.parametrize("commit", [False, True])
+async def test_official_git_review_denial_on_unborn_branch_never_executes(unborn_site, commit):
+    _, _, args = unborn_site
+    root = Path(args["worktree"])
+    if commit:
+        git(root, "add", "note.txt")
+        args = args | {"argv": ["git", "commit", "-m", "initial"], "staged_paths": ["note.txt"]}
+    await assert_git_review_denied(unborn_site, args, "git_commit" if commit else "git_add")
+    assert git(root, "diff", "--cached", "--name-only") == ("note.txt" if commit else "")
+    assert (root / ".git/index").exists() == commit
+    assert not (root / ".git/refs/heads" / args["branch"]).exists()
 
 
 def test_readonly_and_ordinary_metadata_policy(site):
@@ -437,17 +808,97 @@ async def test_https_remote_operations(site, tmp_path, monkeypatch):
     try:
         for verb, ref in (
             ("ls-remote", "refs/heads/incoming"),
-            ("fetch", "refs/heads/incoming"),
+            ("fetch", "refs/heads/main"),
             ("push", "HEAD:refs/heads/test-push"),
         ):
             plan, policy, refresh = make(site, args | {"argv": ["git", verb, url, ref]})
             output = await plan.execute(policy, CODEX, str, refresh)
             if verb != "push":
-                assert target in output
-        assert git(wt, "cat-file", "-t", target) == "commit"
+                assert (target if verb == "ls-remote" else args["expected_head"]) in output
         assert git(remote, "rev-parse", "refs/heads/test-push") == args["expected_head"]
         assert git(wt, "rev-parse", "HEAD") == args["expected_head"]
+        from codex_chatgpt_bridge.task_mounts import MountTargets
+
+        mounts = MountTargets()
+        mounts.prepare(policy)
+        try:
+            request = args | {"argv": ["git", "pull", "--ff-only", url, "refs/heads/incoming"]}
+            plan, policy, refresh = make(site, request | {"affected_paths": []})
+            with pytest.raises(TaskError, match="affected_paths"):
+                await plan.execute(policy, CODEX, str, refresh)
+            assert git(wt, "rev-parse", "HEAD") == args["expected_head"]
+            plan, policy, refresh = make(site, request | {"affected_paths": ["incoming.txt"]})
+            await plan.execute(policy, CODEX, str, refresh)
+            assert git(wt, "rev-parse", "HEAD") == target
+            assert (wt / "incoming.txt").read_text() == "fast-forward\n"
+            # Both integration strategies must handle genuine divergence.
+            for mode, branch in [("--no-rebase", "local-merge"), ("--rebase", "local-rebase")]:
+                git(wt, "switch", "-c", branch, args["expected_head"])
+                (wt / "note.txt").write_text("local edit\n")
+                git(wt, "add", "note.txt")
+                git(wt, "commit", "-m", "local")
+                local = git(wt, "rev-parse", "HEAD")
+                plan, policy, refresh = make(
+                    site,
+                    args
+                    | {
+                        "branch": branch,
+                        "expected_head": local,
+                        "argv": ["git", "pull", mode, url, "refs/heads/incoming"],
+                        "affected_paths": ["incoming.txt"],
+                    },
+                )
+                await plan.execute(policy, CODEX, str, refresh)
+                parents = git(wt, "show", "-s", "--format=%P", "HEAD").split()
+                assert parents == ([target] if mode == "--rebase" else [local, target])
+                assert (wt / "note.txt").read_text() == "local edit\n"
+        finally:
+            mounts.close()
     finally:
         server.shutdown()
         thread.join()
         server.server_close()
+
+
+async def test_native_transaction_rechecks_grant_before_publishing(tmp_path):
+    from codex_chatgpt_bridge.git_transaction import NativeGitTransaction
+
+    observed = []
+    granted = True
+
+    async def snapshot():
+        observed.append("snapshot")
+        return (tmp_path / "effect").exists()
+
+    async def run(argv, phase, rules, *, cwd, network):
+        assert argv == ["git", "fixture"]
+        assert cwd == tmp_path and not network
+        assert [k for k, access in rules.items() if access == "write"] == [str(tmp_path)]
+        observed.append("git")
+        (tmp_path / "effect").touch()
+
+    async def validate(before, after):
+        nonlocal granted
+        assert (before, after) == (False, True)
+        observed.append("validate")
+        granted = False
+        return after
+
+    async def publish(effect):
+        pytest.fail("Revoked authorization reached the publisher")
+
+    transaction = NativeGitTransaction(
+        tmp_path, tmp_path, (), snapshot, validate, publish, lambda: granted
+    )
+    with pytest.raises(TaskError, match="changed before publication"):
+        await transaction.execute(run, ["git", "fixture"], "fixture")
+    assert observed == ["snapshot", "git", "snapshot", "validate"]
+
+
+def test_packed_current_branch_is_pinned_during_authorization(site):
+    _, _, args = site
+    wt = Path(args["worktree"])
+    git(wt, "pack-refs", "--all", "--prune")
+    assert make(site, args)[0].head == args["expected_head"]
+    with pytest.raises(TaskError, match="differs from expected_head"):
+        make(site, args | {"expected_head": "1" * len(args["expected_head"])})

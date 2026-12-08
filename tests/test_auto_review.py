@@ -258,6 +258,7 @@ async def test_native_bounds(site):
         assert (root / "staging/marker").read_text() == "OK" and not (
             root.parent / "outside"
         ).exists()
+        assert all(not (root / "staging" / name).exists() for name in (".git", ".agents", ".codex"))
     finally:
         mounts.close()
 

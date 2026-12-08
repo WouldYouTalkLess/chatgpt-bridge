@@ -152,7 +152,36 @@ def test_delegate_tool_profile_exposes_single_action_tool(tmp_path: Path) -> Non
         "codex_task_result",
         "codex_session_status",
     } <= names
-    assert not {"write_file", "grant_path", "codex_task_run"} & names
+    assert not {"write_file", "grant_path", "codex_task_run", "git_init"} & names
+
+
+@pytest.mark.parametrize(
+    "settings", [{"tool_profile": "delegate"}, {"trust_mode": "full_delegate"}]
+)
+def test_git_init_hidden_outside_restricted_full_profile(tmp_path, settings):
+    config = BridgeConfig(
+        auth_token="test-token",
+        directory_grant_roots=[tmp_path],
+        grants=[BridgeGrant(path=tmp_path, read=True, write=True, execute=True)],
+        **settings,
+    )
+    client = TestClient(create_app(LocalGateway(config)))
+    headers = {"Authorization": "Bearer test-token"}
+    tools = client.post("/mcp", headers=headers, json={"id": 1, "method": "tools/list"}).json()[
+        "result"
+    ]["tools"]
+    assert "git_init" not in {tool["name"] for tool in tools}
+    response = client.post(
+        "/mcp",
+        headers=headers,
+        json={
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "git_init", "arguments": {"path": str(tmp_path)}},
+        },
+    ).json()
+    assert response["error"]["code"] == -32602
+    assert not (tmp_path / ".git").exists()
 
 
 def test_codex_delegate_schema_uses_structured_scope(tmp_path: Path) -> None:
@@ -321,7 +350,15 @@ def test_running_bridge_uses_saved_grant_changes(tmp_path: Path, monkeypatch, gl
     main()
     assert call("bridge_status")["grant_count"] == 1
     assert call("list_grants")["grants"] == [
-        {"name": None, "path": str(project), "read": True, "write": True, "execute": True}
+        {
+            "name": None,
+            "path": str(project),
+            "read": True,
+            "write": True,
+            "execute": True,
+            "review_git_changes": False,
+            "default_approval_mode": "never",
+        }
     ]
     assert call("write_file", path=str(note), content="live grant")["bytes"] == 10
     assert call("read_file", path=str(note))["text"] == "live grant"

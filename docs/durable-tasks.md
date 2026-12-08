@@ -124,7 +124,7 @@ gpt-bridge status
 
 在 ChatGPT 网页的「设置 → 插件（或应用）→ gpt bridge」详情页点击「刷新」，确认已启用 codex_task_status、codex_task_events 和 codex_task_result。新开对话并用 @ 选择 gpt bridge，再用已有任务号查询。已发布的工作区应用由有管理权限的管理员刷新并启用新增操作。[OpenAI 自定义 MCP 使用说明](https://developers.openai.com/api/docs/guides/custom-mcp-server)
 
-Linux 上的可写任务会在获准的写入根目录内为缺失的受保护挂载点临时准备空文件或目录。例如，缺少的 .agents 需要是目录，.config/gh 需要目录类型的父级。Worker 继续使用原有精确权限规则。正常结束或取消后，它只清理自己创建且仍可安全移除的占位；本机进程替换的路径、写入内容的文件和非空目录会保留。主机断电或 Worker 宿主被强制杀死时，空占位可能留在磁盘。
+Linux 上的可写任务会按照实际权限策略，动态为每个存在的可写根目录（包括项目子目录）准备缺失的受保护挂载点。`.git` 显式保护为只读，`.agents`、`.codex` 等受保护目录和文件保持拒绝访问；已有更严格的拒绝规则不会被放宽。交互任务、后台作业和短命令均管理实际作用域内的占位。正常结束或取消后，只清理自己创建且仍可安全移除的占位；并行持有同一可写根目录、路径被替换、已有内容或非空时保留。主机断电、进程被强制杀死或并行作业仍持有目录时，部分空占位可能留下。Git 审批预检仅将已验证为空的普通非挂载 `.git` 目录（Git 仍识别外层工作树）视为占位；文件指针、非空目录、符号链接、挂载点及无法验证的状态继续阻止跨嵌套仓库操作。预检不会删除历史占位。
 
 可先查询会话列表，再用上面的只读示例验收。诊断期间可在本机用 `journalctl --user -u codex-chatgpt-bridge.service --since today` 按任务 ID、尝试 ID 或请求 ID 查时间线。只有 ASGI 服务实际观察到的断连才会记入日志，上游自己的等待期限需查对应客户端日志。
 
@@ -173,7 +173,7 @@ git worktree add -b codex/development artifacts/worktrees/development 2047e52db7
 
 `--detach` 与 `-b 新分支名` 二选一。默认检出文件。Bridge 在审核前校验参数和路径，在取得对应命令的一次性回执后重新校验。存在的目标、受保护的路径、符号链接、强制覆盖分支及越界路径均会被拒绝。
 
-获批后，Bridge 先以固定的 Git 命令、禁用 hooks 的方式登记工作树（`worktree add --no-checkout`）。指定 `-b` 时，只有这一阶段可写入新分支及其 reflog 的父目录，以支持 Git 的锁文件和原子重命名。正常检出时，第二阶段用 `git read-tree --reset -u HEAD` 填充新目录及其索引。共享引用、其他工作树的登记和主工作区在这一阶段均为只读。两阶段共用 115 秒期限。检出失败时事件会标明阶段；已登记的工作树和分支可能仍在，重试前先检查实际状态。
+获批后，原生 Git 在临时仓库创建工作树。Bridge 比较登记文件、引用和检出内容，核对起点提交与检出索引。发布器将已验证的登记和检出目录分别准备在目标文件系统内，以排他重命名安装，在指定 `-b` 时一并创建新分支。安装失败会撤回本次已经安装的目录。
 
 `failure_stage` 的取值为 `preflight`（命令参数、路径或权限校验）、`review`（官方审核拒绝、超时或中断）、`execution`（Git 或运行环境错误）。Git 返回非零时还记录子命令阶段、退出码和经过脱敏的错误。
 
@@ -245,14 +245,20 @@ ChatGPT 提交委托后，可以从 `codex_task_status.project_job_ids` 或 `cod
 
 ## 在获授权的工作树暂存和提交
 
-在主仓库的 `[[grants]]` 设置 `review_git_changes = true`，同时授予读、写、执行和 Auto-review。也可以在本机设置完整 grant 时传入 `--review-git-changes`。已绑定的 Auto-review 会话在下一回合读取该设置。主检出目录和该授权目录下双向登记的 linked worktree 均可使用。操作需要已检出的本地分支和一个已有提交。
+在主仓库的 `[[grants]]` 设置 `review_git_changes = true`，同时授予读、写、执行和 Auto-review。可在 ChatGPT 通过 `grant_directory` 显式传入 `review_git_changes: true`（主仓库或待初始化目录必须位于 Grant Root 内），也可在本机设置完整 grant 时传入 `--review-git-changes`。ChatGPT 的授权不改变审批默认值，Git 修改需使用 `repo_edit / workspace_write / auto_review` 会话。已绑定的 Auto-review 会话在下一回合读取该设置。主检出目录和该授权目录下双向登记的 linked worktree 均可使用。操作需要已检出的本地分支。新初始化的主检出目录也支持尚未创建首个提交的分支；其他 Git 事务仍要求已有 HEAD 提交。
 
 普通 Git 查询通过 `bridge_project.project_exec` 直接执行，例如 `git status`、`git diff` 和 `git log`。直接 Git 查询使用只读文件系统并关闭网络。`bridge_project.reviewed_git` 接收一条写入或远端命令，每次调用单独送官方 Auto-review。参数包括绝对 `worktree`、当前本地 `branch`、完整 `expected_head`、`argv` 和 `justification`。事件中的 `review_id` 可以关联审核决定与实际执行结果。
 
-- 使用 `git add -- FILE ...` 暂存显式指定的普通文件。使用 `git commit -m MESSAGE` 时，通过 `staged_paths` 声明完整暂存集合。 两种命令都可附带 `affected_paths`，其路径集合须分别与 `git add` 的显式文件或 `staged_paths` 完全一致。
+本地 Git 写入共用一个事务执行器。它在隔离执行前后获取状态快照，按已审批的范围校验差异，复核授权，再调用对应的发布器。暂存和提交使用独立索引和对象目录，Git 可只读访问工作区输入。检出、配置和工作树注册各自准备所需的仓库状态。联网使用单独的传输权限。
+
+- 默认使用 Git 兼容模式（`syntax_mode: "compatible"`，可按次选择 `"strict"` 保留原语法限制）。`git commit` 支持重复 `-m`、`--message`、`--message=...` 等提交信息形式，仍须用 `staged_paths` 精确声明完整暂存集合。`git add -- FILE ...` 仍推荐；选择 `-A`、`--all`、`-u`、`--update`、目录或 `.` 时，必须提供精确 `affected_paths`。Bridge 在实际写入前用只读 Git 计算选择范围，确认与声明完全相同后，只暂存这些已授权文件，并在发布前再次核对实际效果。拒绝强制暂存、任意 pathspec 表达式或无法验证的参数。
+- 主检出目录、整个工作树已获授权时，兼容模式允许 `git branch NAME [HEAD|FULL_SHA]` 与 `git tag NAME [HEAD|FULL_SHA]` 创建一个新的本地分支或轻量标签；绑定目标提交、确保 ref 尚不存在并原子创建，保留已有 ref、HEAD 和 index。另支持 `git config [--local] [--replace-all] user.name VALUE` 或 `user.email VALUE` 针对仓库本地提交身份的单项修改，审核前捕获配置摘要，并只发布已验证的单键变更。全局配置、hooks、aliases、任意配置键、其他不可校验的管理操作仍不属于兼容事务；兼容模式不是不受约束的原生 Git 执行器。
+- 在主仓库可以直接提交原生 Git 参数，并用 `config_keys` 声明这次允许修改的仓库配置键。例如，`git remote add origin https://host/project.git` 声明 `["remote.origin.url", "remote.origin.fetch"]`，`git remote set-url origin https://host/new.git` 只需声明 `["remote.origin.url"]`。支持远端的 HTTPS URL、pushurl 和该远端的标准 fetch 映射，以及本地 user.name 和 user.email。原生命令离线执行；Bridge 比较配置、引用和其他元数据，复核后用 Git 配置锁一次写回。涉及删除远端跟踪引用、改变分支上游配置等额外效果时，整个操作失败。独立的 `create_ref: {"name":"refs/heads/topic","target":"完整提交号"}` 允许原生命令创建一个指向指定提交的本地分支或轻量标签。
+- 空仓库的主检出目录使用 `expected_head: null`（必须显式传入），分别审批上述暂存、首次提交及必要的本地身份设置。首次提交无父提交，暂存集合须完全匹配；若分支已存在或审核期间被创建，拒绝发布。首次提交完成后，后续操作恢复使用完整 HEAD SHA。
 - 使用 `git merge --ff-only FULL_SHA` 快进当前分支。暂存区须为空，可保留与传入路径无关的未提交文件。路径冲突、非快进、分支状态变化和越出任务范围的改动会停止执行。
 - 其他本地命令在一次性检出目录中执行。Bridge 根据 Git 生成的提交树、索引树和工作树逐项验证普通文件变更，只发布当前任务获准的效果。例如，干净工作树支持 `cherry-pick`、`revert` 和可无冲突完成的 `rebase`。`git switch NAME` 或 `git checkout NAME` 可切换到未被其他工作树使用的已有本地分支，需额外提供完整 `target_head` 并授权整个工作树。
 - 远端命令需要任务网络授权，使用无凭据的 HTTPS 仓库 URL 和完整远端 ref，例如 `git fetch https://host/repo.git refs/heads/main`。fetch 返回可用于快进的本地提交 SHA。`ls-remote` 使用相同格式。`push` 的 ref 参数形如 `HEAD:refs/heads/topic`。远端进程使用临时仓库；push 只装入从获批 HEAD 可达的历史。
+- `git pull --ff-only https://host/project.git refs/heads/main` 从已审批的地址取回一条分支，然后在离线检出中运行原生 pull。也支持显式 `--no-rebase` 和 `--rebase`，这两种模式要求干净工作树。冲突、超出路径权限、或实际文件集合与可选 `affected_paths` 不符都会阻止发布。发布范围为当前分支、索引和工作树。FETCH_HEAD 和 ORIG_HEAD 仅在临时仓库使用。此版本的 pull 使用显式 URL 和完整分支引用。
 - 其他工作树、任意共享引用、hooks、凭据库和仓库配置仍受保护。跨这些边界的操作会说明原因。创建工作树可通过 `reviewed_git` 或原有的 `reviewed_project_exec` 发起，两者共用 `.git/worktrees` 的额外授权和执行器。冲突中的临时检出会丢弃，真实工作树不会进入待解决的合并状态。依赖交互编辑、SSH 凭据、自定义检出过滤器或本地签名的工作流需在本机完成。
 - 直接 Git 调用和 Git 后台任务共用查询路由。普通项目子进程默认禁用 Git 传输协议。已获授权的通用程序仍可使用项目网络，这套 Git 工具不提供整台机器的网络流量审计。
 

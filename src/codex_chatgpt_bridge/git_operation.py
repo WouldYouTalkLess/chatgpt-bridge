@@ -10,8 +10,9 @@ from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .git_transaction import NativeGitTransaction
 from .reviewed_git import BUSY, GIT, OID, git_lock, index_bytes
-from .task_worktree import check_write, directory, invalid, safe_path
+from .task_worktree import check_write, directory, has_nested_git_repository, invalid, safe_path
 
 READ = frozenset(
     [
@@ -41,7 +42,7 @@ READ = frozenset(
         "verify-commit",
     ]
 )
-REMOTE = {"push", "fetch", "ls-remote"}
+REMOTE = {"push", "fetch", "ls-remote", "pull"}
 # Operations whose effects cannot be represented by a worktree, index and current
 # branch transaction. They may still be submitted to the reviewer.
 ADMIN = {
@@ -65,7 +66,6 @@ ADMIN = {
     "credential-cache",
     "daemon",
     "clean",
-    "pull",
     "svn",
     "send-email",
     "send-pack",
@@ -97,6 +97,12 @@ def readonly_argv(argv):
         ("remote", "get-url"),
     }:
         return True
+    if tuple(argv[1:4]) in {
+        ("config", "--local", "--get"),
+        ("config", "--local", "--get-all"),
+        ("config", "--local", "--get-regexp"),
+    }:
+        return True
     return tuple(argv[1:]) in {
         ("branch",),
         ("branch", "--list"),
@@ -109,6 +115,8 @@ def readonly_argv(argv):
         ("remote",),
         ("remote", "-v"),
         ("--version",),
+        ("var", "GIT_AUTHOR_IDENT"),
+        ("var", "GIT_COMMITTER_IDENT"),
     }
 
 
@@ -138,14 +146,7 @@ def direct_git(argv, policy):
     }
 
 
-def validate_command(argv, network):
-    if argv[1] not in REMOTE:
-        return
-    if not network:
-        invalid("Remote Git requires the task network grant")
-    if len(argv) != 4:
-        invalid("Remote Git requires one explicit HTTPS URL and one ref")
-    url, ref = argv[2:]
+def validate_https(url):
     u = urlsplit(url)
     if (
         u.scheme != "https"
@@ -158,6 +159,22 @@ def validate_command(argv, network):
         or any(c.isspace() or ord(c) < 32 or c == chr(92) for c in url)
     ):
         invalid("Specify a credential-free HTTPS repository URL")
+
+
+def validate_command(argv, network):
+    if argv[1] not in REMOTE:
+        return
+    if not network:
+        invalid("Remote Git requires the task network grant")
+    if argv[1] == "pull":
+        if len(argv) != 5 or argv[2] not in {"--ff-only", "--no-rebase", "--rebase"}:
+            invalid("Pull requires an explicit integration mode, HTTPS URL and full branch ref")
+        if not argv[-1].startswith("refs/heads/"):
+            invalid("Pull requires a full remote branch ref")
+    elif len(argv) != 4:
+        invalid("Remote Git requires one explicit HTTPS URL and one ref")
+    url, ref = argv[-2:]
+    validate_https(url)
     if argv[1] == "push":
         if not ref.startswith("HEAD:refs/heads/"):
             invalid("Push requires HEAD:refs/heads/NAME")
@@ -183,7 +200,7 @@ def asset(path, root, policy):
     if ".git" in (p.lower() for p in path.relative_to(root).parts):
         invalid("Protected Git metadata in worktree changes")
     check_write(policy, path)
-    if any((p / ".git").exists() for p in path.parents if p != root and p.is_relative_to(root)):
+    if has_nested_git_repository(root, path):
         invalid("A nested repository is outside this worktree transaction")
 
 
@@ -278,6 +295,30 @@ async def transfer(run, src, dst, objects, roots, control, rules, *, local=False
     )
 
 
+async def transport(run, repo, verb, url, ref):
+    transport = [
+        "/usr/bin/env",
+        "GIT_ALLOW_PROTOCOL=https",
+        # Loopback inside the command is a separate network namespace. Use
+        # the managed proxy for all destinations, including private remotes.
+        "NO_PROXY=",
+        "no_proxy=",
+        *SAFE_GIT,
+        "--git-dir=" + str(repo),
+        "-c",
+        "protocol.https.allow=always",
+        "-c",
+        "http.followRedirects=false",
+        "-c",
+        "credential.helper=",
+        "-c",
+        "fetch.writeCommitGraph=false",
+    ]
+    extra = ["--no-tags", "--no-recurse-submodules"] if verb == "fetch" else []
+    isolated = {":minimal": "read", str(repo): "write", "/etc/ssl/certs": "read"}
+    return await run([*transport, verb, *extra, url, ref], verb, isolated, network=True, cwd=repo)
+
+
 async def remote_git(plan, run, real, readonly, refresh, redact):
     verb, url, ref = plan.command[1:]
     with tempfile.TemporaryDirectory(prefix="bridge-git-txn-", dir="/tmp") as name:
@@ -305,28 +346,7 @@ async def remote_git(plan, run, real, readonly, refresh, redact):
             or oid(await run([*real, "rev-parse", "HEAD"], "remote HEAD")) != plan.head
         ):
             invalid("Remote Git authorization or HEAD changed before transport")
-        transport = [
-            "/usr/bin/env",
-            "GIT_ALLOW_PROTOCOL=https",
-            # Loopback inside the command is a separate network namespace. Use
-            # the managed proxy for all destinations, including private remotes.
-            "NO_PROXY=",
-            "no_proxy=",
-            *git,
-            "-c",
-            "protocol.https.allow=always",
-            "-c",
-            "http.followRedirects=false",
-            "-c",
-            "credential.helper=",
-            "-c",
-            "fetch.writeCommitGraph=false",
-        ]
-        extra = ["--no-tags", "--no-recurse-submodules"] if verb == "fetch" else []
-        isolated = {":minimal": "read", str(repo): "write", "/etc/ssl/certs": "read"}
-        output = await run(
-            [*transport, verb, *extra, url, ref], verb, isolated, network=True, cwd=repo
-        )
+        output = await transport(run, repo, verb, url, ref)
         if verb != "fetch":
             return redact(output.decode(errors="replace")) or f"git {verb} completed"
         fetched = oid(
@@ -359,12 +379,10 @@ async def execute_git(plan, policy, executable, redact, refresh):
     if readonly_argv(plan.command):
         return redact((await run([*real, verb, *args], verb)).decode(errors="replace")) or "OK"
     if verb in ADMIN:
-        invalid(
-            f"git {verb} needs effects outside the current-branch transaction; "
-            "use the dedicated worktree tool for worktree add, or fetch then merge for pull"
-        )
-    ff = verb == "merge" and len(args) == 2 and args[0] == "--ff-only"
-    if ff and not OID.fullmatch(args[1]):
+        invalid(f"git {verb} needs effects outside the current-branch transaction")
+    pull = verb == "pull"
+    ff = (pull or verb == "merge") and args[:1] == ["--ff-only"] and len(args) == (3 if pull else 2)
+    if ff and not pull and not OID.fullmatch(args[1]):
         invalid("Pin merge --ff-only to the full target commit ID")
     if (
         refresh() != plan
@@ -372,8 +390,9 @@ async def execute_git(plan, policy, executable, redact, refresh):
     ):
         invalid("Git authorization, index or HEAD changed after review")
 
-    await check_workflow(plan, run, verb, ff, real)
-    if verb in REMOTE:
+    workflow = ("rebase" if args[0] == "--rebase" else "merge") if pull else verb
+    await check_workflow(plan, run, workflow, ff, real)
+    if verb in REMOTE and not pull:
         return await remote_git(plan, run, real, readonly, refresh, redact)
     with ExitStack() as stack:
         tmp = Path(
@@ -398,8 +417,11 @@ async def execute_git(plan, policy, executable, redact, refresh):
         )
         alternate = meta / "objects/info/alternates"
         alternate.write_text(str(plan.common / "objects") + "\n")
-        refs = await run([*real, "for-each-ref", "--format=%(objectname) %(refname)"], "read refs")
-        (meta / "packed-refs").write_bytes(refs)
+        from .git_effects import project_refs
+
+        ref_format = "--format=%(objectname) %(refname) %(symref)"
+        refs = await run([*real, "for-each-ref", ref_format], "read refs")
+        project_refs(meta, refs)
         cfgfile = meta / "config"
         shadow = [*SAFE_GIT, "--git-dir=" + str(meta), "--work-tree=" + str(tree)]
 
@@ -431,105 +453,167 @@ async def execute_git(plan, policy, executable, redact, refresh):
                 invalid("This Git operation needs a clean starting worktree")
         await git("read-tree", "--reset", "-u", plan.head)
 
-        output = await git(verb, *args, phase=verb)
-
-        if any(p.resolve() != p or not p.is_dir() for p in (view, tree, meta)):
-            invalid("Projected Git directory moved during execution")
-        for directory, dirs, files in os.walk(meta):
-            for name in (*dirs, *files):
-                mode = (Path(directory) / name).lstat().st_mode
-                if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
-                    invalid("Git operation produced indirect or special metadata")
-        if (
-            cfgfile.stat().st_size != len(original_config)
-            or cfgfile.read_bytes() != original_config
-            or alternate.stat().st_size > 8192
-            or alternate.read_text() != str(plan.common / "objects") + "\n"
-            or (meta / "commondir").exists()
-            or (meta / "config.worktree").exists()
-        ):
-            invalid("Repository configuration is outside the reviewed branch grant")
-        if any((meta / name).exists() for name in BUSY):
-            invalid("Git left an unfinished operation in the disposable checkout")
-        after_ref = (await git("symbolic-ref", "-q", "HEAD")).decode().strip()
-        switching = after_ref != ref
-        if switching and not (plan.target_head and after_ref == "refs/heads/" + args[0]):
-            invalid(
-                "Switching branches requires switch NAME or checkout NAME and its full target_head"
+        native_argv = [*shadow, verb, *args]
+        reads = [plan.common / "objects"]
+        if pull:
+            # Expose one fetched branch to offline Git. Neither repository config nor
+            # the real object store is visible to the process making the HTTPS request.
+            strategy, url, source_ref = args
+            source = control / "upstream"
+            await run(
+                [*SAFE_GIT, "init", "--bare", "--template=", "-q", *fmt, str(source)],
+                "init pull source",
+                preparer,
             )
-        after = await git("for-each-ref", "--format=%(objectname) %(refname)")
+            if refresh() != plan:
+                invalid("Pull authorization changed before transport")
+            await transport(run, source, "fetch", url, source_ref)
+            upstream = [*SAFE_GIT, "--git-dir=" + str(source)]
+            fetched = oid(
+                await run(
+                    [*upstream, "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+                    "resolve fetched branch",
+                    preparer,
+                )
+            )
+            await run([*upstream, "update-ref", source_ref, fetched], "pin pull source", preparer)
+            native_argv = [
+                "/usr/bin/env",
+                "GIT_ALLOW_PROTOCOL=file",
+                "GIT_MERGE_AUTOEDIT=no",
+                *shadow,
+                "-c",
+                "protocol.file.allow=always",
+                "-c",
+                f"url.{source}.insteadOf={url}",
+                "pull",
+                strategy,
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--",
+                url,
+                source_ref,
+            ]
+            reads.append(source)
 
-        def others(blob):
-            return {row for row in blob.splitlines() if row.split(b" ", 1)[1] != ref.encode()}
-
-        if others(refs) != others(after) or switching and refs != after:
-            invalid("This command would change a ref outside the reviewed current branch")
-        tip = oid(await git("rev-parse", "--verify", "HEAD^{commit}"))
-        if switching and tip != plan.target_head:
-            invalid("Destination branch differs from its reviewed commit")
-        index_tree = work_tree = oid(await git("rev-parse", "HEAD^{tree}"))
-        if not ff:
+        async def snapshot():
+            if any(p.resolve() != p or not p.is_dir() for p in (view, tree, meta)):
+                invalid("Projected Git directory moved during execution")
+            for directory, dirs, files in os.walk(meta):
+                for name in (*dirs, *files):
+                    mode = (Path(directory) / name).lstat().st_mode
+                    if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                        invalid("Git operation produced indirect or special metadata")
+            if (
+                cfgfile.stat().st_size != len(original_config)
+                or cfgfile.read_bytes() != original_config
+                or alternate.stat().st_size > 8192
+                or alternate.read_text() != str(plan.common / "objects") + "\n"
+                or (meta / "commondir").exists()
+                or (meta / "config.worktree").exists()
+            ):
+                invalid("Repository configuration is outside the reviewed branch grant")
+            if any((meta / name).exists() for name in BUSY):
+                invalid("Git left an unfinished operation in the disposable checkout")
+            head_ref = (await git("symbolic-ref", "-q", "HEAD")).decode().strip()
+            all_refs = await git("for-each-ref", ref_format)
+            tip = oid(await git("rev-parse", "--verify", "HEAD^{commit}"))
             index_tree = oid(await git("write-tree"))
             if await git("ls-files", "--others", "--ignored", "--exclude-standard", "-z"):
                 invalid("Ignored workspace output is outside this Git transaction")
             # Capture uncommitted worktree effects in a second index. Git cannot
             # alter the index that the requested command actually produced.
-            secondary = view / "capture-index"
+            capture_dir = control / "capture"
+            capture_dir.mkdir(exist_ok=True)
+            secondary = capture_dir / "index"
+            capture_rules = {**isolated, str(secondary.parent): "write"}
             secondary.write_bytes(index_bytes(meta / "index"))
             capture = ["/usr/bin/env", "GIT_INDEX_FILE=" + str(secondary), *shadow]
-            await run([*capture, "add", "-A"], "capture worktree", isolated, cwd=tree)
-            work_tree = oid(await run([*capture, "write-tree"], "capture tree", isolated, cwd=tree))
-            await git("update-ref", "refs/bridge/capture-index", index_tree)
-            await git("update-ref", "refs/bridge/capture-work", work_tree)
-        base_tree = oid(await git("rev-parse", plan.head + "^{tree}"))
-        if not switching and tip == plan.head and index_tree == work_tree == base_tree:
-            return (
-                redact(output.decode(errors="replace"))
-                or "No current branch, index or worktree changes"
+            await run([*capture, "add", "-A"], "capture worktree", capture_rules, cwd=tree)
+            work_tree = oid(
+                await run([*capture, "write-tree"], "capture tree", capture_rules, cwd=tree)
             )
+            return head_ref, all_refs, tip, index_tree, work_tree
 
-        # Build a trusted, config-free gitdir for object import and checkout. Only
-        # trusted Git plumbing receives temporary access to the real object store.
-        stage = control / "repo"
-        await run([*SAFE_GIT, "init", "-q", "--bare", *fmt, str(stage)], "init publisher", preparer)
-        gitdir = [*SAFE_GIT, "--git-dir=" + str(stage), "--work-tree=" + str(plan.worktree)]
-        (stage / "objects/info/alternates").write_text(str(meta / "objects") + "\n")
-        (stage / "HEAD").write_text(plan.head + "\n")
-        old_index = index_bytes(plan.admin / "index")
-        (stage / "index").write_bytes(old_index)
+        async def validate(before, after):
+            after_ref, updated_refs, tip, index_tree, work_tree = after
+            switching = after_ref != ref
+            if switching and not (
+                plan.target_head
+                and after_ref == "refs/heads/" + args[0]
+                and tip == plan.target_head
+            ):
+                invalid("Branch switch differs from the reviewed destination")
 
-        async def import_objects():
-            if not ff:
-                await transfer(
-                    run,
-                    shadow,
-                    gitdir,
-                    plan.common / "objects",
-                    [tip, index_tree, work_tree],
-                    control,
-                    preparer,
-                    local=True,
-                )
-                for obj in {tip, index_tree, work_tree}:
-                    await run([*real, "cat-file", "-e", obj], "verify published object")
+            def others(blob):
+                return {row for row in blob.splitlines() if row.split(b" ")[1] != ref.encode()}
 
-        await publish(
-            plan,
-            policy,
-            readonly,
-            preparer,
-            run,
-            real,
-            gitdir,
-            control,
-            tip,
-            index_tree,
-            work_tree,
-            refresh,
-            import_objects,
-            after_ref if switching else None,
+            if before[0] != ref or before[1] != refs or before[2] != plan.head:
+                invalid("Starting checkout differs from the reviewed branch")
+            if others(refs) != others(updated_refs) or switching and refs != updated_refs:
+                invalid("This command would change a ref outside the reviewed current branch")
+            return None if before == after else (after_ref, tip, index_tree, work_tree)
+
+        async def publish_checkout(effect):
+            if effect is None:
+                return "No current branch, index or worktree changes"
+            after_ref, tip, index_tree, work_tree = effect
+            switching = after_ref != ref
+            # Build a trusted, config-free gitdir for object import and checkout. Only
+            # trusted Git plumbing receives temporary access to the real object store.
+            stage = control / "repo"
+            await run(
+                [*SAFE_GIT, "init", "-q", "--bare", *fmt, str(stage)], "init publisher", preparer
+            )
+            gitdir = [*SAFE_GIT, "--git-dir=" + str(stage), "--work-tree=" + str(plan.worktree)]
+            (stage / "objects/info/alternates").write_text(str(meta / "objects") + "\n")
+            (stage / "HEAD").write_text(plan.head + "\n")
+            old_index = index_bytes(plan.admin / "index")
+            (stage / "index").write_bytes(old_index)
+
+            async def import_objects():
+                if not ff or pull:
+                    await transfer(
+                        run,
+                        shadow,
+                        gitdir,
+                        plan.common / "objects",
+                        [tip, index_tree, work_tree],
+                        control,
+                        preparer,
+                        local=True,
+                    )
+                    for obj in {tip, index_tree, work_tree}:
+                        await run([*real, "cat-file", "-e", obj], "verify published object")
+
+            await publish(
+                plan,
+                policy,
+                readonly,
+                preparer,
+                run,
+                real,
+                gitdir,
+                control,
+                tip,
+                index_tree,
+                work_tree,
+                refresh,
+                import_objects,
+                after_ref if switching else None,
+            )
+            return f"Applied git {verb} on {after_ref.removeprefix('refs/heads/')}; HEAD {tip}"
+
+        transaction = NativeGitTransaction(
+            view,
+            tree,
+            tuple(reads),
+            snapshot,
+            validate,
+            publish_checkout,
+            lambda: refresh() == plan,
         )
-        return f"Applied git {verb} on {after_ref.removeprefix('refs/heads/')}; HEAD {tip}"
+        return await transaction.execute(run, native_argv, verb)
 
 
 async def changed_paths(plan, policy, preparer, run, gitdir, after, *, check_collisions):

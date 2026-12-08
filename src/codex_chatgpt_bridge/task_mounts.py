@@ -1,5 +1,6 @@
 """Own the temporary mount targets needed by Linux Codex on writable project roots."""
 
+import fcntl
 import os
 import stat
 import sys
@@ -32,22 +33,26 @@ class MountTargets:
                 self.cleanup.callback(os.close, fd)
                 if os.readlink(f"/proc/self/fd/{fd}") != str(root):
                     raise TaskError("Writable mount root changed during startup")
+                # A project job or short command may share a writable mount root
+                # with the app worker. Never remove a placeholder while another
+                # Bridge owner still holds a shared lease on that root.
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 for name in sorted(DIRECTORIES | FILES):
                     rule = filesystem.get(str(root / name))
                     if rule != "deny" and not (name == ".git" and rule == "read"):
                         continue
                     parent = fd
                     if name == ".config/gh":
-                        self._ensure(fd, ".config", directory=True)
+                        self._ensure(fd, ".config", directory=True, lease=fd)
                         parent = os.open(".config", os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
                         self.cleanup.callback(os.close, parent)
-                    self._ensure(parent, Path(name).name, directory=name in DIRECTORIES)
+                    self._ensure(parent, Path(name).name, directory=name in DIRECTORIES, lease=fd)
             except OSError as exc:
                 raise TaskError(
                     f"Cannot prepare protected workspace mounts (errno {exc.errno})"
                 ) from exc
 
-    def _ensure(self, parent, name, *, directory):
+    def _ensure(self, parent, name, *, directory, lease):
         # Existing .git pointer files and all other existing entries remain intact.
         # For missing entries, materialize the right type before bubblewrap can
         # synthesize a file or leave unmanaged placeholders after its helper exits.
@@ -70,13 +75,17 @@ class MountTargets:
             return
         self.cleanup.callback(os.close, created)
         self.cleanup.callback(
-            self._remove_empty, parent, name, created, directory, os.fstat(created)
+            self._remove_empty, parent, name, created, directory, os.fstat(created), lease
         )
 
     @staticmethod
-    def _remove_empty(parent, name, created, directory, initial):
+    def _remove_empty(parent, name, created, directory, initial, lease):
         # Retain replaced or populated entries, and even a touched empty file.
         with suppress(OSError):
+            # Do not wait for another task/job, and do not transfer deletion rights
+            # to a process that did not create the entry. A leftover empty marker
+            # remains recognizable; hold the exclusive lease until the root closes.
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
             current = os.stat(name, dir_fd=parent, follow_symlinks=False)
             if os.path.samestat(current, os.fstat(created)):
                 if directory:

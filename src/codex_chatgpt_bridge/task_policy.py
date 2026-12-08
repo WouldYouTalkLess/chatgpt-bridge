@@ -177,7 +177,7 @@ def authorize(cfg, scope, *, inspect=False, review_path=None):
             p.is_relative_to(private) for private in private_dirs
         ):
             raise TaskError("Target is a private configuration directory")
-        if write and p.is_relative_to(root / ".git"):
+        if write and any(part.lower() == ".git" for part in p.relative_to(root).parts):
             raise TaskError("Git metadata is read-only for project tasks")
         if cfg.trust_mode == "full_delegate":
             return
@@ -235,9 +235,6 @@ def authorize(cfg, scope, *, inspect=False, review_path=None):
             filesystem[str(Path(pattern).expanduser())] = "deny"
         for p in private_dirs:
             filesystem[str(p)] = "deny"
-    git_meta = root / ".git"
-    if writable and any(git_meta.is_relative_to(Path(base)) for base in paths):
-        filesystem[str(git_meta)] = "read"
     if review_path is not None and scope.get("approval_mode") != "auto_review":
         raise TaskError("This task does not accept reviewed permissions")
     if scope.get("approval_mode") == "auto_review" and not inspect:
@@ -309,4 +306,22 @@ def authorize(cfg, scope, *, inspect=False, review_path=None):
             filesystem[review_path] = "write"
         if not allowed and not external and not grant.review_git_changes:
             raise TaskError("No reviewed-write directory is inside the task target paths")
+    # Codex protects metadata at every writable mount root, not only the task cwd.
+    # Materialize the same explicit rules so MountTargets owns those placeholders.
+    # Typed Git metadata operations keep their existing, separately reviewed effects.
+    if writable:
+        for raw, access in list(filesystem.items()):
+            base = Path(raw)
+            if (
+                access != "write"
+                or not base.is_relative_to(root)
+                or ".git" in base.relative_to(root).parts
+                or not base.is_dir()
+            ):
+                continue
+            for name in SENSITIVE_NAMES | SENSITIVE_SEGMENTS | {".agents", ".codex"}:
+                filesystem[str(base / name)] = "deny"
+            metadata = str(base / ".git")
+            if filesystem.get(metadata) != "deny":
+                filesystem[metadata] = "read"
     return filesystem
