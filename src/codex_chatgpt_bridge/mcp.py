@@ -7,13 +7,13 @@ import json
 import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, Header
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, ValidationError
 
-from . import __version__
+from . import __version__, task_card
 from .config import ToolProfile
 from .gateway import BridgeError, LocalGateway
 from .history_rpc import HistoryError
@@ -22,7 +22,7 @@ from .monitor import MAX_RESPONSE, MONITOR_PATH, monitor_overview
 from .task_http import RequestAudit
 from .task_service import REQUEST_ID
 from .task_store import TaskError, audit, digest
-from .task_tools import TOOLS, Inputs, PathArg, definitions, task_names
+from .task_tools import TOOLS, Inputs, PathArg, definitions, visible_tool_names
 
 JsonObject = dict[str, Any]
 
@@ -36,21 +36,21 @@ class JsonRpcRequest(BaseModel):
     params: JsonObject = Field(default_factory=dict)
 
 
+class PathGrantArgs(Inputs):
+    path: Annotated[str, Field(min_length=1, max_length=1000)]
+    name: str | None = None
+    update_mode: Literal["replace", "merge"] = Field(
+        "replace", description="Use merge to change only supplied fields of an exact grant."
+    )
+    read: bool = True
+    write: bool = False
+    execute: bool = False
+
+
 class DirectoryGrantArgs(Inputs):
     path: PathArg
     write: bool = False
     execute: bool = False
-    review_git_changes: bool = Field(
-        False,
-        description="Enable individually approved Git mutations and remote actions only "
-        "at the user's explicit request. Requires read, write and execute permissions.",
-    )
-
-
-class GitInitArgs(Inputs):
-    idempotency_key: str | None = Field(None, min_length=1, max_length=160)
-    path: PathArg
-    initial_branch: str = Field("main", min_length=1, max_length=128)
 
 
 def create_app(gateway: LocalGateway) -> FastAPI:
@@ -75,7 +75,7 @@ def create_app(gateway: LocalGateway) -> FastAPI:
     @app.get(MONITOR_PATH)
     async def monitor_endpoint(
         authorization: str | None = Header(default=None),
-    ) -> JSONResponse:
+    ) -> Response:
         auth_error = _auth_error(gateway.config.auth_token, authorization)
         if auth_error is not None:
             return auth_error
@@ -96,7 +96,7 @@ def create_app(gateway: LocalGateway) -> FastAPI:
     async def mcp_endpoint(
         request: JsonRpcRequest,
         authorization: str | None = Header(default=None),
-    ) -> JSONResponse:
+    ) -> Response:
         auth_error = _auth_error(gateway.config.auth_token, authorization)
         if auth_error is not None:
             return auth_error
@@ -106,7 +106,7 @@ def create_app(gateway: LocalGateway) -> FastAPI:
     async def mcp_connector_secret_endpoint(
         connector_secret: str,
         request: JsonRpcRequest,
-    ) -> JSONResponse:
+    ) -> Response:
         if connector_secret != gateway.config.connector_secret:
             return _auth_error(gateway.config.connector_secret, None)
         return await _handle_mcp_request(gateway, request, auth_mode="connector_secret")
@@ -123,12 +123,16 @@ async def call_tool(gateway: LocalGateway, params: JsonObject) -> JsonObject:
         arguments = {}
     if not isinstance(arguments, dict):
         raise ValueError("tools/call params.arguments must be an object")
+    if name in task_card.TOOLS:
+        if not gateway.tool_options(gateway.task_config())["enable_codex_tasks"]:
+            raise ValueError(f"unknown tool: {name}")
+        view = await asyncio.to_thread(task_card.call, gateway, name, arguments)
+        return {"structuredContent": view, "content": [{"type": "text", "text": "实验状态已更新"}]}
     handlers: dict[str, Callable[..., Awaitable[JsonObject]]] = {
         "bridge_status": gateway.bridge_status,
         "set_bridge_mode": gateway.set_bridge_mode,
         "grant_path": gateway.grant_path,
         "grant_directory": gateway.grant_directory,
-        "git_init": gateway.git_init,
         "revoke_grant": gateway.revoke_grant,
         "list_grants": gateway.list_grants,
         "search_files": gateway.search_files,
@@ -145,35 +149,33 @@ async def call_tool(gateway: LocalGateway, params: JsonObject) -> JsonObject:
                 "codex_history_search": gateway.history.search,
             }
         )
-    cfg = gateway.task_config()
-    visible_names = visible_tool_names(
-        gateway.config.enable_codex_tasks,
-        tool_profile=gateway.config.tool_profile,
-        history_enabled=bool(gateway.history.projects),
-        local_grant_admin=gateway.config.global_read,
-        orca_enabled=cfg.orca_configured,
-        directory_grants_enabled=gateway.directory_grants_enabled(cfg),
-    )
-    handlers = {
-        tool_name: handler for tool_name, handler in handlers.items() if tool_name in visible_names
-    }
     handler = handlers.get(name)
-    if handler is None:
+    if handler is None or name not in visible_tool_names(
+        **gateway.tool_options(gateway.task_config())
+    ):
         raise ValueError(f"unknown tool: {name}")
     schema = TOOLS.get(name) or HISTORY_TOOLS.get(name)
-    input_model = {"grant_directory": DirectoryGrantArgs, "git_init": GitInitArgs}.get(name)
+    input_model = {
+        "grant_path": PathGrantArgs,
+        "grant_directory": DirectoryGrantArgs,
+    }.get(name)
     if schema:
         input_model = schema[0]
     if input_model:
         try:
-            arguments = input_model.model_validate(arguments).model_dump()
+            arguments = input_model.model_validate(arguments).model_dump(
+                exclude_unset=name == "grant_path"
+            )
         except ValidationError:
             raise ValueError(f"Invalid arguments for {name}; see its input schema") from None
     structured = await handler(**arguments)
-    return {
+    result = {
         "structuredContent": structured,
         "content": [{"type": "text", "text": json.dumps(structured, ensure_ascii=False, indent=2)}],
     }
+    if name in task_card.ATTACHED_TO and structured.get("task_id"):
+        result["_meta"] = {"experimentCardKey": task_card.key(gateway, structured["task_id"])}
+    return result
 
 
 async def _handle_mcp_request(
@@ -181,21 +183,11 @@ async def _handle_mcp_request(
     request: JsonRpcRequest,
     *,
     auth_mode: str,
-) -> JSONResponse:
+) -> Response:
     try:
         if request.method == "tools/list":
             cfg = gateway.task_config()
-            result = {
-                "tools": tool_definitions(
-                    gateway.config.enable_codex_tasks,
-                    auth_mode=auth_mode,
-                    tool_profile=gateway.config.tool_profile,
-                    history_enabled=bool(gateway.history.projects),
-                    local_grant_admin=gateway.config.global_read,
-                    orca_enabled=cfg.orca_configured,
-                    directory_grants_enabled=gateway.directory_grants_enabled(cfg),
-                )
-            }
+            result = {"tools": tool_definitions(auth_mode=auth_mode, **gateway.tool_options(cfg))}
         elif request.method == "tools/call":
             tool_name = request.params.get("name")
             audit(
@@ -204,16 +196,28 @@ async def _handle_mcp_request(
                 rpc_id_hash=digest(str(request.id)),
                 tool=tool_name
                 if isinstance(tool_name, str)
-                and (tool_name in TOOLS or tool_name in {"grant_directory", "git_init"})
+                and (tool_name in TOOLS or tool_name == "grant_directory")
                 else "other",
             )
             result = await call_tool(gateway, request.params)
+        elif request.method in {"resources/list", "resources/read"}:
+            enabled = gateway.tool_options(gateway.task_config())["enable_codex_tasks"]
+            if request.method == "resources/list":
+                result = {"resources": [task_card.RESOURCE] if enabled else []}
+            elif enabled and request.params.get("uri") == task_card.URI:
+                result = {"contents": [task_card.resource()]}
+            else:
+                return _jsonrpc_error(request.id, -32002, "Resource unavailable")
         elif request.method == "initialize":
+            requested = request.params.get("protocolVersion", "2024-11-05")
+            versions = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {"tools": {}},
+                "protocolVersion": requested if requested in versions else versions[-1],
+                "capabilities": {"tools": {}, "resources": {}},
                 "serverInfo": {"name": "codex-chatgpt-bridge", "version": __version__},
             }
+        elif request.method == "notifications/initialized" and request.id is None:
+            return Response(status_code=202)
         elif request.method == "notifications/initialized" or request.method == "ping":
             result = {}
         else:
@@ -271,20 +275,10 @@ def tool_definitions(
             "name": "grant_path",
             "title": "Grant local path",
             "description": (
-                "Add or replace a persisted local path grant for reading, writing, and execution."
+                "Authorize a file or directory. Use update_mode=merge when adding permissions "
+                "to an existing grant. The legacy default replaces its settings."
             ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "minLength": 1, "maxLength": 1000},
-                    "name": {"type": ["string", "null"], "default": None},
-                    "read": {"type": "boolean", "default": True},
-                    "write": {"type": "boolean", "default": False},
-                    "execute": {"type": "boolean", "default": False},
-                },
-                "required": ["path"],
-                "additionalProperties": False,
-            },
+            "inputSchema": PathGrantArgs.model_json_schema(),
             "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
         },
         {
@@ -307,35 +301,16 @@ def tool_definitions(
             "description": (
                 "Grant persistent read access to an existing absolute local directory within "
                 "approved grant roots. A Git repository is not required. Use only when the user "
-                "explicitly asks to authorize that directory. Set write, execute or "
-                "review_git_changes only when requested. Git review needs read, write and "
-                "execute permissions and a canonical primary repository root or an existing "
-                "directory to initialize. For Git changes start a repo_edit session with "
-                "approval_mode=auto_review; each mutation or remote action still requires "
-                "official approval. Existing approvals and approval defaults remain."
+                "explicitly asks to authorize that directory. Select the needed direct access."
             ),
             "inputSchema": DirectoryGrantArgs.model_json_schema(),
-            "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
-        },
-        {
-            "name": "git_init",
-            "title": "Initialize a local Git repository",
-            "description": (
-                "Initialize an empty Git repository in an existing canonical directory within "
-                "approved grant roots, with explicit read, write and execute grants. Use only "
-                "when the user explicitly requests repository initialization. Existing Git "
-                "metadata is never replaced. Runs as a dedicated official Auto-review task. "
-                "If pending, poll codex_task_status with the task_id for initialized=true."
-            ),
-            "inputSchema": GitInitArgs.model_json_schema(),
             "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
         },
         {
             "name": "list_grants",
             "title": "List local grants",
             "description": (
-                "List user-approved local directories and their read, write, execute, "
-                "reviewed Git and default approval settings."
+                "List user-approved local directories and their read, write and execute settings."
             ),
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
@@ -405,6 +380,8 @@ def tool_definitions(
         directory_grants_enabled=directory_grants_enabled,
     )
     tools = [tool for tool in tools if tool["name"] in names]
+    if enable_codex_tasks:
+        tools.extend(task_card.definitions())
     for tool in tools:
         security_schemes = (
             [{"type": "noauth"}]
@@ -417,45 +394,16 @@ def tool_definitions(
             "openai/visibility": "public",
             "openai/toolInvocation/invoking": f"Running {tool['name']}",
             "openai/toolInvocation/invoked": f"{tool['name']} finished",
+            **tool.get("_meta", {}),
         }
+        if tool["name"] in task_card.ATTACHED_TO:
+            tool["_meta"].update(
+                {
+                    "ui": {"resourceUri": task_card.URI},
+                    "openai/outputTemplate": task_card.URI,
+                }
+            )
     return tools
-
-
-def visible_tool_names(
-    enable_codex_tasks: bool,
-    *,
-    tool_profile: ToolProfile = "full",
-    history_enabled: bool = False,
-    local_grant_admin: bool = False,
-    orca_enabled: bool = False,
-    directory_grants_enabled: bool = False,
-) -> set[str]:
-    """Return the tool names visible to ChatGPT for the selected profile."""
-
-    names = {"bridge_status"}
-    if tool_profile == "full":
-        names.update(
-            {
-                "set_bridge_mode",
-                "grant_path",
-                "revoke_grant",
-                "list_grants",
-                "search_files",
-                "read_file",
-                "write_file",
-            }
-        )
-        if directory_grants_enabled:
-            names.add("grant_directory")
-            if enable_codex_tasks:
-                names.add("git_init")
-    if enable_codex_tasks:
-        names.update(task_names(tool_profile, orca_enabled))
-    if local_grant_admin:
-        names.difference_update({"set_bridge_mode", "grant_path", "revoke_grant"})
-    if history_enabled:
-        names.update(HISTORY_TOOLS)
-    return names
 
 
 def _auth_error(expected_token: str, authorization: str | None) -> JSONResponse | None:

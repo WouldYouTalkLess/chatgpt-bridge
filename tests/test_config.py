@@ -1,11 +1,32 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
 from codex_chatgpt_bridge import config as config_module
 from codex_chatgpt_bridge.config import BridgeConfig, add_grant, load_config, save_config
+
+
+def test_simultaneous_grants_preserve_every_config_update(tmp_path):
+    path = tmp_path / "config.toml"
+    save_config(BridgeConfig(), path)
+    barrier = Barrier(6)
+
+    def grant(i):
+        barrier.wait(timeout=10)
+        config_module.update_config(
+            path,
+            lambda cfg: add_grant(
+                cfg, path=tmp_path / str(i), name=str(i), read=True, write=True, execute=True
+            ),
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as clients:
+        list(clients.map(grant, range(6)))
+    assert {g.name for g in load_config(path).grants} == {str(i) for i in range(6)}
 
 
 def test_save_and_load_config_roundtrip(tmp_path: Path) -> None:
@@ -30,7 +51,7 @@ def test_save_and_load_config_roundtrip(tmp_path: Path) -> None:
     assert grant.execute is True
     assert grant.resolved_path == (tmp_path / "project").resolve(strict=False)
     assert loaded.auth_token
-    assert loaded.enable_codex_tasks is False
+    assert loaded.enable_codex_tasks is True
     assert loaded.trust_mode == "restricted"
 
 

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import shutil
 import time
 from datetime import UTC, datetime
@@ -7,52 +8,23 @@ from pathlib import Path
 
 import pytest
 
-from codex_chatgpt_bridge import project_job_worker, review_mcp
+from codex_chatgpt_bridge import job_mcp, project_job_worker
 from codex_chatgpt_bridge.config import BridgeConfig, BridgeGrant, save_config
 from codex_chatgpt_bridge.gateway import LocalGateway
+from codex_chatgpt_bridge.job_tools import ProjectTurn
 from codex_chatgpt_bridge.project_job_worker import JobOutput, supervise
 from codex_chatgpt_bridge.project_jobs import LOG_LIMIT
 from codex_chatgpt_bridge.security import private_global_path
-from codex_chatgpt_bridge.task_review import ProjectTurn
 from codex_chatgpt_bridge.task_runtime import AttemptSink
 from codex_chatgpt_bridge.task_store import TaskError
 
 
 @pytest.fixture
-async def site(tmp_path, monkeypatch, request):
-    if getattr(request, "param", None) == "local_file_write":
-        return await ordinary_site(tmp_path, monkeypatch)
-    project, state = tmp_path / "project", tmp_path / "state/config.toml"
-    project.mkdir()
-    (project / "review").mkdir()
-    cfg = BridgeConfig(
-        enable_codex_tasks=True,
-        codex_executable="/bin/true",
-        grants=[
-            BridgeGrant(
-                path=project, read=True, write=True, execute=True, review_write_paths=["review"]
-            )
-        ],
-    )
-    save_config(cfg, state)
-    g = LocalGateway(cfg, config_path=state)
-    await g.codex_delegate(
-        cwd=str(project),
-        task="experiment",
-        permission_level="repo_edit",
-        approval_mode="auto_review",
-        execution_timeout_s=300,
-    )
-    task = g.task_store.claim()
-    AttemptSink(g.runtime, task).running("turn")
-    launched = []
-    monkeypatch.setattr(g.project_jobs, "launch", lambda job, budget: launched.append(job))
-    return g, task, launched
+async def site(tmp_path, monkeypatch):
+    return await ordinary_site(tmp_path, monkeypatch)
 
 
-async def ordinary_site(
-    tmp_path, monkeypatch, *, level="local_file_write", mode=None, executable=None
-):
+async def ordinary_site(tmp_path, monkeypatch, *, profile=":workspace", executable=None):
     project, state = tmp_path / "project", tmp_path / "state/config.toml"
     (project / "results").mkdir(parents=True)
     (project / "source").mkdir()
@@ -66,13 +38,12 @@ async def ordinary_site(
     await g.codex_delegate(
         cwd=str(project),
         task="experiment without review grants",
-        permission_level=level,
-        sandbox_mode=mode,
-        target_paths=[str(project / "results")],
         execution_timeout_s=300,
     )
     task = g.task_store.claim()
-    AttemptSink(g.runtime, task).running("turn")
+    sink = AttemptSink(g.runtime, task)
+    sink.output("native_settings", {"permission_profile": profile})
+    sink.running("turn")
     launched = []
     monkeypatch.setattr(g.project_jobs, "launch", lambda job, budget: launched.append(job))
     return g, task, launched
@@ -84,7 +55,6 @@ def start(site, **extra):
     return g.project_jobs.start(task, args, g.project_jobs.permissions(task))
 
 
-@pytest.mark.parametrize("site", ["auto_review", "local_file_write"], indirect=True)
 async def test_retry_deadline_lock_and_interruption(site):
     g, task, launches = site
     first = start(site)
@@ -121,8 +91,7 @@ async def test_submission_checks_and_grants(site):
         with pytest.raises(TaskError):
             start(site, **extra)
     permissions = g.project_jobs.permissions(task)
-    protected = str(g.task_config().grants[0].path / "review")
-    assert permissions["policy"][protected] == "read"
+    assert permissions["permission_profile"] == ":workspace"
     with pytest.raises(TaskError, match="changed"):
         g.project_jobs.start(
             task,
@@ -135,16 +104,14 @@ async def test_submission_checks_and_grants(site):
         start(site)
 
 
-@pytest.mark.parametrize(
-    ("level", "mode"), [("read_only", None), ("local_file_write", "read_only")]
-)
-async def test_read_only_task_cannot_register_background_job(tmp_path, monkeypatch, level, mode):
-    site = await ordinary_site(tmp_path, monkeypatch, level=level, mode=mode)
-    g, task, launched = site
-    with pytest.raises(TaskError, match="workspace-write"):
+async def test_job_requires_profile_confirmed_by_codex(tmp_path, monkeypatch):
+    site = await ordinary_site(tmp_path, monkeypatch, profile=None)
+    g, task, _ = site
+    with g.task_store.transaction() as db:
+        db.execute("DELETE FROM events WHERE kind='native_settings' AND task=?", (task["id"],))
+    with pytest.raises(TaskError, match="did not confirm"):
         start(site)
-    assert not launched
-    assert (await g.codex_task_status(task_id=task["id"]))["project_job_ids"] == []
+    assert not site[2]
 
 
 async def test_ordinary_job_tool_requires_exact_single_use_native_call(tmp_path, monkeypatch):
@@ -152,28 +119,26 @@ async def test_ordinary_job_tool_requires_exact_single_use_native_call(tmp_path,
     turn = ProjectTurn(json.loads(task["scope"]), AttemptSink(g.runtime, task), "/bin/true")
     args = {"argv": ["/bin/true"], "idempotency_key": "correlated", "timeout_s": 30}
     with pytest.raises(TimeoutError):
-        await asyncio.wait_for(turn.claim(review_mcp.JOB, args), 0.02)
+        await asyncio.wait_for(turn.claim(job_mcp.JOB, args), 0.02)
     with pytest.raises(TaskError, match="Unknown project operation"):
-        await turn.claim(review_mcp.REVIEW, {})
-    with pytest.raises(TaskError, match="Unknown project operation"):
-        await turn.execute(review_mcp.REVIEW, {})
+        await turn.claim("reviewed_project_exec", {})
     turn.notice(
         "item/started",
         {
             "item": {
                 "id": "job",
                 "type": "mcpToolCall",
-                "tool": review_mcp.JOB,
-                "server": review_mcp.SERVER,
+                "tool": job_mcp.JOB,
+                "server": job_mcp.SERVER,
                 "arguments": args,
             }
         },
     )
     with pytest.raises(TimeoutError):
-        await asyncio.wait_for(turn.claim(review_mcp.JOB, {**args, "timeout_s": 31}), 0.02)
-    assert await turn.claim(review_mcp.JOB, args) is None
+        await asyncio.wait_for(turn.claim(job_mcp.JOB, {**args, "timeout_s": 31}), 0.02)
+    assert await turn.claim(job_mcp.JOB, args) is None
     with pytest.raises(TimeoutError):
-        await asyncio.wait_for(turn.claim(review_mcp.JOB, args), 0.02)
+        await asyncio.wait_for(turn.claim(job_mcp.JOB, args), 0.02)
     assert not launched
 
 
@@ -186,7 +151,9 @@ async def test_ordinary_job_socket_is_private_and_rejects_review_tools(tmp_path,
         assert private_global_path(Path(address), set())
         reader, writer = await asyncio.open_unix_connection(address)
         try:
-            writer.write(json.dumps({"name": review_mcp.REVIEW, "arguments": {}}).encode() + b"\n")
+            writer.write(
+                json.dumps({"name": "reviewed_project_exec", "arguments": {}}).encode() + b"\n"
+            )
             await writer.drain()
             reply = json.loads(await asyncio.wait_for(reader.readline(), 2))
             assert reply["isError"]
@@ -203,7 +170,7 @@ async def private_call(turn, address, name, args, item_id):
     item = {
         "id": item_id,
         "type": "mcpToolCall",
-        "server": review_mcp.SERVER,
+        "server": job_mcp.SERVER,
         "tool": name,
         "arguments": args,
     }
@@ -255,9 +222,7 @@ async def test_private_job_queries_bound_to_session_and_running_attempt(tmp_path
     with pytest.raises(TaskError, match="owning running"):
         await first.query_project_job("result", args)
     project = tmp_path / "project"
-    await g.codex_delegate(
-        cwd=str(project), task="different session", permission_level="local_file_write"
-    )
+    await g.codex_delegate(cwd=str(project), task="different session")
     foreign = g.task_store.claim()
     assert foreign["session"] != task["session"]
     foreign_sink = AttemptSink(g.runtime, foreign)
@@ -266,7 +231,7 @@ async def test_private_job_queries_bound_to_session_and_running_attempt(tmp_path
     try:
         config = await turn.start()
         address = config["args"][2]
-        for name in review_mcp.JOB_QUERIES:
+        for name in job_mcp.JOB_QUERIES:
             for candidate in (job, "nonexistent-job"):
                 reply = await private_call(
                     turn, address, name, {"job_id": candidate}, name + candidate
@@ -285,8 +250,6 @@ async def test_private_job_queries_bound_to_session_and_running_attempt(tmp_path
     await g.codex_task_submit(
         bridge_session_id=task["session"],
         prompt="query earlier result in same session",
-        permission_level="read_only",
-        target_paths=[str(narrowed)],
         idempotency_key="previous-session-job",
     )
     current = g.task_store.claim()
@@ -306,42 +269,26 @@ async def test_private_job_queries_bound_to_session_and_running_attempt(tmp_path
             "logs", {**args, "cursor": last_page["next_cursor"] + 1}
         )
 
-    # Revoking the historical job's grant prevents retrieval even though the current narrow
-    # task still has its own read/execute grant and remains in the same session.
     cfg = g.task_config()
-    cfg.grants += [
-        BridgeGrant(path=project / "results", read=False),
-        BridgeGrant(path=narrowed, read=True, execute=True),
-    ]
+    cfg.grants.clear()
     save_config(cfg, g._config_path)
-    assert g.check_execution(current) == current_sink.profile_snapshot
-    with pytest.raises(TaskError, match="Current grant denies"):
-        await current_sink.query_project_job("result", args)
-    cfg.grants[0].execute = False
-    save_config(cfg, g._config_path)
-    with pytest.raises(TaskError, match="Current grant denies"):
-        await current_sink.query_project_job("status", args)
+    assert (await current_sink.query_project_job("result", args))["ready"]
 
 
-@pytest.mark.parametrize("level", ["local_file_write", "repo_edit", "shell_command"])
-async def test_ordinary_job_preserves_scope_and_lifecycle(tmp_path, monkeypatch, level):
-    site = await ordinary_site(tmp_path, monkeypatch, level=level)
+async def test_ordinary_job_preserves_scope_and_lifecycle(tmp_path, monkeypatch):
+    site = await ordinary_site(tmp_path, monkeypatch)
     g, task, launched = site
     project = tmp_path / "project"
     permissions = g.project_jobs.permissions(task)
-    assert {p for p, mode in permissions["policy"].items() if mode == "write"} == {
-        str(project / "results")
-    }
+    assert permissions["permission_profile"] == ":workspace"
     with pytest.raises(TaskError, match="changed"):
         g.project_jobs.start(
             task,
             {"argv": ["/bin/true"], "idempotency_key": "fixture", "timeout_s": 30},
-            permissions | {"policy": {**permissions["policy"], str(project / "source"): "write"}},
+            permissions | {"permission_profile": "wrong-profile"},
         )
     with pytest.raises(TaskError, match="Unexpected project job arguments"):
         start(site, write_path=str(project / "source"))
-    with pytest.raises(TaskError, match="Git mutations"):
-        start(site, argv=["git", "commit", "-m", "not a job"])
     with pytest.raises(TaskError, match="owning running"):
         g.project_jobs.start(
             {**task, "attempt": "stale"},
@@ -370,13 +317,39 @@ async def test_ordinary_job_preserves_scope_and_lifecycle(tmp_path, monkeypatch,
 
 
 @pytest.mark.skipif(not shutil.which("codex"), reason="needs native Codex sandbox")
-async def test_local_file_write_job_enforces_native_sandbox(tmp_path, monkeypatch):
-    site = await ordinary_site(tmp_path, monkeypatch, executable=shutil.which("codex"))
+@pytest.mark.parametrize(
+    "user_service",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                os.getenv("BRIDGE_TEST_SYSTEMD") != "1",
+                reason="requires a local systemd user manager",
+            ),
+        ),
+    ],
+)
+async def test_local_file_write_job_enforces_native_sandbox(tmp_path, monkeypatch, user_service):
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    root = tmp_path / "project"
+    (home / "config.toml").write_text(
+        f'[permissions.trial.filesystem]\n":minimal"="read"\n"{root}"="read"\n'
+        f'"{Path(shutil.which("codex")).resolve()}"="read"\n"{root}/results"="write"\n'
+    )
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    site = await ordinary_site(
+        tmp_path, monkeypatch, executable=shutil.which("codex"), profile="trial"
+    )
     g, _, _ = site
     project = tmp_path / "project"
     result = project / "results" / "output"
     sentinel = project / "source" / "sentinel"
     sentinel.write_text("keep")
+    if user_service:
+        # Restore the real launcher on this fixture, leaving the disposable Codex home in effect.
+        monkeypatch.delattr(g.project_jobs, "launch")
     job = start(
         site,
         argv=[
@@ -389,14 +362,18 @@ async def test_local_file_write_job_enforces_native_sandbox(tmp_path, monkeypatc
         ],
         timeout_s=30,
     )["job_id"]
-    await supervise(g, job)
+    if user_service:
+        async with asyncio.timeout(40):
+            while not (await g.project_job_result(job_id=job))["ready"]:
+                await asyncio.sleep(0.2)
+    else:
+        await supervise(g, job)
     final = await g.project_job_result(job_id=job)
     assert final["status"] == "succeeded", final
     assert result.read_text() == "allowed"
     assert sentinel.read_text() == "keep"
 
 
-@pytest.mark.parametrize("site", ["auto_review", "local_file_write"], indirect=True)
 @pytest.mark.parametrize("outcome", ["succeeded", "failed", "cancelled", "timed_out", "revoked"])
 async def test_worker_lifecycle(site, monkeypatch, outcome):
     g, task, _ = site
@@ -404,7 +381,7 @@ async def test_worker_lifecycle(site, monkeypatch, outcome):
     child = asyncio.Event()
 
     async def fixture_spawn(**kwargs):
-        assert kwargs["policy"] == g.check_execution(task)
+        assert kwargs["permission_profile"] == ":workspace"
         proc = await asyncio.create_subprocess_exec(
             "/bin/sh",
             "-c",
@@ -428,7 +405,7 @@ async def test_worker_lifecycle(site, monkeypatch, outcome):
         assert (await g.project_job_cancel(job_id=job))["cancel_requested"]
     if outcome == "revoked":
         cfg = g.task_config()
-        cfg.grants[0].execute = False
+        cfg.codex_executable = "/bin/false"
         save_config(cfg, g._config_path)
     await asyncio.wait_for(runner, 5)
     result = await g.project_job_result(job_id=job)
@@ -436,8 +413,7 @@ async def test_worker_lifecycle(site, monkeypatch, outcome):
     assert result["status"] == ("failed" if outcome == "revoked" else outcome)
     sink = AttemptSink(g.runtime, task)
     if outcome == "revoked":
-        with pytest.raises(TaskError, match="Current grant denies"):
-            await sink.query_project_job("result", {"job_id": job})
+        assert (await sink.query_project_job("result", {"job_id": job}))["status"] == "failed"
     else:
         assert await sink.query_project_job("result", {"job_id": job}) == result
     if outcome == "failed":
@@ -462,3 +438,29 @@ async def test_output_redaction_and_cursor(site):
     page = await g.project_job_logs(job_id=job, cursor=LOG_LIMIT)
     assert page["text"] == "123" and not page["has_more"]
     assert await sink.query_project_job("logs", {"job_id": job, "cursor": LOG_LIMIT}) == page
+
+
+async def test_card_follows_job_after_submitting_turn_ends(site):
+    from codex_chatgpt_bridge import task_card
+
+    g, task, _ = site
+    job_id = start(site)["job_id"]
+    args = {"task_id": task["id"], "card_key": task_card.key(g, task["id"])}
+
+    def refresh():
+        return task_card.call(g, "experiment_card_refresh", args)
+
+    with g.task_store.transaction() as db:
+        g.task_store.finish(db, task, "succeeded", result="submitted")
+    view = refresh()
+    assert view["status"] == "succeeded" and view["watch"]
+    assert view["jobs"][0]["started_at"] is None
+    with g.task_store.transaction() as db:
+        db.execute(
+            "UPDATE project_jobs SET state='succeeded',started=50,finished=60,exit_code=0 "
+            "WHERE id=?",
+            (job_id,),
+        )
+    job = refresh()["jobs"][0]
+    assert job["job_id"] == job_id and job["started_at"] == "1970-01-01T00:00:50+00:00"
+    assert job["exit_code"] == 0 and not refresh()["watch"]

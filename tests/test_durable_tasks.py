@@ -11,7 +11,7 @@ import httpx
 import pytest
 import uvicorn
 
-from codex_chatgpt_bridge import project_job_worker, review_mcp
+from codex_chatgpt_bridge import job_mcp, project_job_worker
 from codex_chatgpt_bridge.config import BridgeConfig, BridgeGrant, save_config
 from codex_chatgpt_bridge.gateway import LocalGateway
 from codex_chatgpt_bridge.history_rpc import HistoryError
@@ -81,6 +81,12 @@ async def state(g, tid, *wanted):
     return await eventually(ready)
 
 
+async def stored_failure(g, tid):
+    with g.task_store.transaction(False) as db:
+        t = g.task_store.task(db, tid)
+        return t["state"] == "failed" and "disabled" in t["reason"]
+
+
 @asynccontextmanager
 async def running(g):
     await g.runtime.start()
@@ -121,16 +127,13 @@ async def test_overview_polls_current_public_message_and_tool_activity(site):
         assert "HIDDEN_FIXTURE" not in str(finished)
 
 
-@pytest.mark.parametrize("reviewed", [False, True])
-async def test_workspace_write_project_job_from_native_turn(site, monkeypatch, reviewed):
+async def test_workspace_write_project_job_from_native_turn(site, monkeypatch):
     project, trace, cfg, path, build = site
     results = project / "results"
     results.mkdir()
     (results / "review").mkdir()
     (project / "source").mkdir()
     cfg.codex_executable = str(project.parent / "codex")
-    if reviewed:
-        cfg.grants[0].review_write_paths = ["results/review"]
     save_config(cfg, path)
     g = build()
     launched = []
@@ -139,9 +142,6 @@ async def test_workspace_write_project_job_from_native_turn(site, monkeypatch, r
         submitted = await g.codex_delegate(
             cwd=str(project),
             task="project-job-fixture",
-            permission_level="repo_edit" if reviewed else "local_file_write",
-            approval_mode="auto_review" if reviewed else "never",
-            target_paths=[str(results)],
             idempotency_key="job-fixture",
         )
         finished = await state(g, submitted["task_id"], "succeeded", "failed", "interrupted")
@@ -150,19 +150,42 @@ async def test_workspace_write_project_job_from_native_turn(site, monkeypatch, r
         assert launched == [job]
         (call,) = calls(trace, "project_job")
         assert call["receipt"]["job_id"] == job
-        assert call["approval"] == ("on-request" if reviewed else "never")
-        assert call["reviewer"] == ("auto_review" if reviewed else None)
-        expected = {"project_job_start", *review_mcp.JOB_QUERIES}
-        if reviewed:
-            expected.update(
-                {"project_exec", "reviewed_project_exec", "reviewed_git", "git_transaction_inspect"}
-            )
+        assert call["approval"] == "on-request"
+        assert call["reviewer"] == "auto_review"
+        expected = {"project_job_start", *job_mcp.JOB_QUERIES}
         assert set(call["tools"]) == set(call["enabled_tools"]) == expected
-        assert call["views"][review_mcp.JOB_STATUS]["status"] == "queued"
-        assert not call["views"][review_mcp.JOB_RESULT]["ready"]
-        assert call["views"][review_mcp.JOB_LOGS]["next_cursor"] == 0
+        assert call["views"][job_mcp.JOB_STATUS]["status"] == "queued"
+        assert not call["views"][job_mcp.JOB_RESULT]["ready"]
+        assert call["views"][job_mcp.JOB_LOGS]["next_cursor"] == 0
         assert (await g.project_job_status(job_id=job))["status"] == "queued"
         assert not (await g.project_job_result(job_id=job))["ready"]
+
+
+async def test_project_edit_uses_native_foreground_across_restart_and_replay(site):
+    project, trace, cfg, path, build = site
+    cfg.directory_grant_roots = [project.parent]
+    save_config(cfg, path)
+    g = build()
+    assert not (await g.codex_session_list())["sessions"]
+    intent = dict(cwd=str(project), task="first", idempotency_key="native-start")
+    async with running(g):
+        started = await g.codex_delegate(**intent)
+        await state(g, started["task_id"], "succeeded")
+        assert (await g.codex_delegate(**intent))["task_id"] == started["task_id"]
+    g = build()
+    async with running(g):
+        continued = await g.codex_session_continue(
+            bridge_session_id=started["bridge_session_id"], prompt="continue"
+        )
+        await state(g, continued["task_id"], "succeeded")
+    turns = calls(trace, "turn")
+    assert len(turns) == 2 and turns[0]["native"] == turns[1]["native"]
+    for turn in turns:
+        assert turn["native_environment"]
+        assert turn["approval"] == "on-request"
+    for request in calls(trace, "thread/start") + calls(trace, "thread/resume"):
+        assert request["reviewer"] == "auto_review"
+        assert set(request["project_tools"]) == {job_mcp.JOB, *job_mcp.JOB_QUERIES}
 
 
 async def test_local_file_write_continuation_registers_background_job_tool(site, monkeypatch):
@@ -176,7 +199,6 @@ async def test_local_file_write_continuation_registers_background_job_tool(site,
         original = await g.codex_delegate(
             cwd=str(project),
             task="prepare only",
-            permission_level="local_file_write",
             idempotency_key="prepare",
         )
         previous = await state(g, original["task_id"], "succeeded")
@@ -193,26 +215,16 @@ async def test_local_file_write_continuation_registers_background_job_tool(site,
         (resume,) = calls(trace, "thread/resume")
         assert resume["project_job_available"]
         (call,) = calls(trace, "project_job")
-        assert call["approval"] == "never" and call["reviewer"] is None
+        assert call["approval"] == "on-request" and call["reviewer"] == "auto_review"
 
 
-@pytest.mark.parametrize("level", ["read_only", "local_file_write"])
-async def test_readonly_native_turn_has_only_background_query_tools(site, level):
+async def test_old_permission_request_cannot_silently_gain_native_scope(site):
     project, trace, _, _, build = site
-    g = build()
-    async with running(g):
-        submitted = await g.codex_delegate(
-            cwd=str(project),
-            task="read only",
-            permission_level=level,
-            sandbox_mode="read_only",
+    with pytest.raises(TaskError, match="retired permission"):
+        await build().codex_delegate(
+            cwd=str(project), task="read only", permission_level="read_only"
         )
-        finished = await state(g, submitted["task_id"], "succeeded", "failed", "interrupted")
-        assert finished["status"] == "succeeded"
-        assert finished["project_job_ids"] == []
-        (call,) = calls(trace, "thread/start")
-        assert not call["project_job_available"]
-        assert set(call["project_tools"]) == set(review_mcp.JOB_QUERIES)
+    assert not calls(trace, "process")
 
 
 async def test_readonly_continuation_can_query_previous_session_job(site, monkeypatch):
@@ -229,9 +241,7 @@ async def test_readonly_continuation_can_query_previous_session_job(site, monkey
 
     monkeypatch.setattr(project_job_worker, "spawn_project_command", fixture_spawn)
     async with running(g):
-        original = await g.codex_delegate(
-            cwd=str(project), task="project-job-fixture", permission_level="local_file_write"
-        )
+        original = await g.codex_delegate(cwd=str(project), task="project-job-fixture")
         previous = await state(g, original["task_id"], "succeeded", "failed", "interrupted")
         assert previous["status"] == "succeeded"
         (job,) = previous["project_job_ids"]
@@ -239,17 +249,16 @@ async def test_readonly_continuation_can_query_previous_session_job(site, monkey
         continued = await g.codex_task_submit(
             bridge_session_id=original["bridge_session_id"],
             prompt=f"project-job-query-fixture {job}",
-            permission_level="read_only",
             idempotency_key="query-previous-job",
         )
         finished = await state(g, continued["task_id"], "succeeded", "failed", "interrupted")
         assert finished["status"] == "succeeded" and finished["project_job_ids"] == []
         assert finished["codex_session_id"] == previous["codex_session_id"]
         (call,) = calls(trace, "project_job_query")
-        assert set(call["tools"]) == set(review_mcp.JOB_QUERIES)
-        assert call["views"][review_mcp.JOB_RESULT]["ready"]
-        assert call["views"][review_mcp.JOB_RESULT]["exit_code"] == 0
-        assert call["views"][review_mcp.JOB_LOGS]["text"] == "finished\n"
+        assert set(call["tools"]) == {job_mcp.JOB, *job_mcp.JOB_QUERIES}
+        assert call["views"][job_mcp.JOB_RESULT]["ready"]
+        assert call["views"][job_mcp.JOB_RESULT]["exit_code"] == 0
+        assert call["views"][job_mcp.JOB_LOGS]["text"] == "finished\n"
 
 
 async def test_lost_http_response_replay_and_continue(site):
@@ -301,7 +310,6 @@ async def test_lost_http_response_replay_and_continue(site):
             args = {
                 "task": "stall large",
                 "cwd": str(project),
-                "permission_level": "read_only",
                 "idempotency_key": "http-lost",
             }
             lost = asyncio.create_task(
@@ -360,9 +368,7 @@ async def test_delayed_binding_and_concurrency(site):
     g = build()
     (trace / "delay-binding").touch()
     async with running(g):
-        s = await g.codex_session_start(
-            cwd=str(project), permission_level="repo_edit", idempotency_key="open"
-        )
+        s = await g.codex_session_start(cwd=str(project), idempotency_key="open")
         assert s["codex_session_id"] is None and not calls(trace, "process")
         args = {
             "bridge_session_id": s["bridge_session_id"],
@@ -384,7 +390,6 @@ async def test_delayed_binding_and_concurrency(site):
         writer = await g.codex_session_start(
             cwd=str(project),
             prompt="writer",
-            permission_level="repo_edit",
             idempotency_key="other-session",
         )
         (trace / "allow-binding").touch()
@@ -397,28 +402,15 @@ async def test_delayed_binding_and_concurrency(site):
         assert len(calls(trace, "process")) == 3
 
 
-async def test_revoke_while_queued_and_protect_results(site):
-    project, trace, cfg, path, build = site
+async def test_direct_grant_revocation_does_not_cancel_native_delegation(site):
+    project, _, cfg, path, build = site
     g = build()
-    write = await g.codex_session_start(
-        cwd=str(project), prompt="should never run", permission_level="repo_edit"
-    )
-    cfg.grants[0].write = False
-    save_config(cfg, path)
-    async with running(g):
-        fail = await state(g, write["task_id"], "failed")
-        assert "denies" in fail["error"] and not calls(trace, "process")
+    receipt = await g.codex_delegate(cwd=str(project), task="inspect")
     cfg.grants.clear()
     save_config(cfg, path)
-    for func in [
-        g.codex_task_status,
-        g.codex_task_result,
-        g.codex_task_events,
-        g.codex_task_cancel,
-    ]:
-        with pytest.raises(TaskError):
-            await func(task_id=write["task_id"])
-    assert (await g.codex_session_list())["sessions"] == []
+    async with running(g):
+        await state(g, receipt["task_id"], "succeeded")
+    assert (await g.codex_task_result(task_id=receipt["task_id"]))["text"] == "done"
 
 
 async def test_scopes_and_intentional_repeat(site):
@@ -429,8 +421,6 @@ async def test_scopes_and_intentional_repeat(site):
     base = {
         "cwd": str(project),
         "task": "same",
-        "permission_level": "read_only",
-        "target_paths": [str(target)],
     }
     first = await g.codex_delegate(**base)
     assert first["task_id"] == (await g.codex_delegate(**base, wait_timeout_s=0.02))["task_id"]
@@ -450,35 +440,28 @@ async def test_scopes_and_intentional_repeat(site):
         await g.codex_task_result(task_id=first["task_id"], cursor="events.fake.20")
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux Codex writable mount roots")
-async def test_linux_file_target_rejected_before_worker_start(site):
+async def test_stored_legacy_task_does_not_launch_at_new_permissions(site):
     project, trace, _, _, build = site
-    directory = project / "src"
-    directory.mkdir()
-    target = project / "script.py"
-    target.write_text("pass\n")
     g = build()
-    options = {"cwd": str(project), "prompt": "fixture", "permission_level": "repo_edit"}
-    error = "regular file as a writable mount root"
-    for paths in ([str(target)], [str(directory), str(target)]):
-        with pytest.raises(TaskError, match=error):
-            await g.codex_session_start(**options, target_paths=paths)
-    session = await g.codex_session_start(cwd=str(project), permission_level="repo_edit")
-    with pytest.raises(TaskError, match=error):
-        await g.codex_task_submit(
-            bridge_session_id=session["bridge_session_id"],
-            prompt="fixture",
-            idempotency_key="file-target",
-            target_paths=[str(target)],
-        )
-    with g.task_store.transaction(False) as db:
-        assert db.execute("SELECT count(*) FROM tasks").fetchone()[0] == 0
-    assert not calls(trace, "process")
-    read = await g.codex_session_start(
-        cwd=str(project), prompt="read", permission_level="read_only", target_paths=[str(target)]
+    receipt = await g.codex_delegate(cwd=str(project), task="old work")
+    old = json.dumps(
+        {
+            "cwd": str(project),
+            "permission_level": "read_only",
+            "sandbox_mode": "read_only",
+            "target_paths": [],
+        }
     )
-    write = await g.codex_session_start(**options, target_paths=[str(directory)])
-    assert read["status"] == write["status"] == "queued"
+    with g.task_store.transaction() as db:
+        db.execute("UPDATE tasks SET scope=?", (old,))
+        db.execute("UPDATE sessions SET scope=?", (old,))
+    async with running(g):
+        end = await state(g, receipt["task_id"], "failed")
+        assert "retired" in end["error"] and not calls(trace, "process")
+    with pytest.raises(TaskError, match="retired"):
+        await g.codex_session_continue(
+            bridge_session_id=receipt["bridge_session_id"], prompt="continue"
+        )
 
 
 async def test_explicit_cancel_timeout_and_restart(site):
@@ -532,11 +515,15 @@ async def test_crash_after_claim_or_turn_and_saved_result(site):
     g = build()
     a = await g.codex_session_start(cwd=str(project), prompt="first")
     assert g.task_store.claim()["id"] == a["task_id"]  # power loss before PID and thread ID
-    b = await g.codex_session_start(cwd=str(project), prompt="crash", idempotency_key="crash")
+    other = project.parent / "unrelated"
+    other.mkdir()
+    b = await g.codex_session_start(cwd=str(other), prompt="crash", idempotency_key="crash")
     c = await g.codex_session_start(cwd=str(project), prompt="ok")
     new = build()
     async with running(new):
         await state(new, a["task_id"], "interrupted")
+        assert (await new.codex_task_status(task_id=c["task_id"]))["status"] == "queued"
+        resolve_interrupted(new.task_store, a["task_id"], True)
         await state(new, b["task_id"], "interrupted")
         await state(new, c["task_id"], "succeeded")
     restarted = build()
@@ -603,6 +590,59 @@ async def test_explicit_import_legacy_migration_and_auth(site):
         )
         assert (await state(g, a["task_id"], "succeeded"))["codex_session_id"] == native
         assert not calls(trace, "thread/start")
+    cfg.history_projects.clear()
+    save_config(cfg, path)
+    with pytest.raises(TaskError, match="history access"):
+        await g.codex_task_result(task_id=a["task_id"])
+    with pytest.raises(TaskError, match="history access"):
+        await g.codex_task_submit(
+            bridge_session_id=created["bridge_session_id"], prompt="continue", idempotency_key="x"
+        )
+
+
+@pytest.mark.parametrize("decision", ["allow", "deny", "cancel", "restart"])
+async def test_operator_review_via_cli_or_expiration(site, monkeypatch, decision):
+    from codex_chatgpt_bridge import cli, task_approvals
+    from codex_chatgpt_bridge.mcp import call_tool
+
+    project, trace, _, path, build = site
+    (trace / "managed-user-only").touch()
+    g = build()
+    async with running(g):
+        receipt = await g.codex_delegate(cwd=str(project), task="human-review-fixture")
+        tid = receipt["task_id"]
+        async with asyncio.timeout(8):
+            while not (pending := (await g.codex_task_status(task_id=tid))["pending_approvals"]):
+                await asyncio.sleep(0.03)
+        rid = pending[0]["approval_id"]
+        status = await call_tool(g, {"name": "codex_task_status", "arguments": {"task_id": tid}})
+        card = {"task_id": tid, "card_key": status["_meta"]["experimentCardKey"]}
+        if decision in {"allow", "deny"}:
+            monkeypatch.setattr("sys.argv", ["bridge", "--config", str(path), "review", rid])
+            monkeypatch.setattr("builtins.input", lambda _: "y" if decision == "allow" else "n")
+            cli.main()
+            await state(g, tid, "succeeded")
+            assert calls(trace, "human_response")[0]["decision"] == (
+                "accept" if decision == "allow" else "decline"
+            )
+        elif decision == "cancel":
+            await g.codex_task_cancel(task_id=tid)
+            await state(g, tid, "cancelled")
+        else:
+            await g.runtime.close()
+            g.task_store.recover()
+            await state(g, tid, "interrupted")
+        with pytest.raises(TaskError):
+            task_approvals.decide(g.task_store, rid, "allow")
+        with pytest.raises(TaskError):
+            await call_tool(
+                g,
+                {
+                    "name": "experiment_card_decide",
+                    "arguments": {**card, "approval_id": rid, "decision": "allow"},
+                },
+            )
+        assert not (await g.codex_task_status(task_id=tid))["pending_approvals"]
 
 
 async def test_readers_overlap_and_writers_wait_across_workers(site):
@@ -610,16 +650,18 @@ async def test_readers_overlap_and_writers_wait_across_workers(site):
     g, standby = build(), build()
     async with running(g), running(standby):
         # Separate submissions and dispatchers share the database. Read-only work may overlap.
+        other_project = project.parent / "second"
+        other_project.mkdir()
         first, second = await asyncio.gather(
             g.codex_session_start(cwd=str(project), prompt="stall", idempotency_key="r1"),
-            standby.codex_session_start(cwd=str(project), prompt="stall", idempotency_key="r2"),
+            standby.codex_session_start(
+                cwd=str(other_project), prompt="stall", idempotency_key="r2"
+            ),
         )
         await asyncio.gather(
             state(g, first["task_id"], "running"), state(g, second["task_id"], "running")
         )
-        writer = await standby.codex_session_start(
-            cwd=str(project), permission_level="repo_edit", prompt="writer"
-        )
+        writer = await standby.codex_session_start(cwd=str(project), prompt="writer")
         assert (await g.codex_task_status(task_id=writer["task_id"]))["status"] == "queued"
         assert len(calls(trace, "process")) == 2
         (trace / "release").touch()
@@ -634,19 +676,16 @@ async def test_revocation_between_profile_and_model_turn(site):
     child.mkdir()
     (trace / "delay-binding").touch()
     async with running(g):
-        receipt = await g.codex_session_start(
-            cwd=str(project), permission_level="repo_edit", prompt="no execution"
-        )
+        receipt = await g.codex_session_start(cwd=str(project), prompt="no execution")
 
         async def launched():
             return calls(trace, "process")
 
         await eventually(launched)
-        cfg.grants.append(BridgeGrant(path=child, read=False, write=False, execute=False))
+        cfg.enable_codex_tasks = False
         save_config(cfg, path)
         (trace / "allow-binding").touch()
-        failed = await state(g, receipt["task_id"], "failed")
-        assert "Permissions changed" in failed["error"]
+        await eventually(lambda: stored_failure(g, receipt["task_id"]))
         assert calls(trace, "turn") == []
 
 
@@ -654,9 +693,7 @@ async def test_scoped_native_reconciliation(site):
     project, trace, _, _, build = site
     g = build()
     async with running(g):
-        task = await g.codex_session_start(
-            cwd=str(project), prompt="crash", permission_level="repo_edit"
-        )
+        task = await g.codex_session_start(cwd=str(project), prompt="crash")
         tid = task["task_id"]
         uncertain = await state(g, tid, "interrupted")
         native = uncertain["codex_session_id"]
@@ -777,14 +814,11 @@ async def test_running_permission_revoked_stops_worker(site):
     project, trace, cfg, path, build = site
     g = build()
     async with running(g):
-        task = await g.codex_session_start(
-            cwd=str(project), prompt="stall", permission_level="repo_edit"
-        )
+        task = await g.codex_session_start(cwd=str(project), prompt="stall")
         await state(g, task["task_id"], "running")
-        cfg.grants[0].write = False
+        cfg.enable_codex_tasks = False
         save_config(cfg, path)
-        fail = await state(g, task["task_id"], "failed")
-        assert "denies" in fail["error"]
+        await eventually(lambda: stored_failure(g, task["task_id"]))
         assert process_identity(calls(trace, "process")[0]["pid"]) is None
 
 
@@ -851,3 +885,59 @@ async def test_model_settings_follow_task_across_resume_and_retry(site):
         ("fixture-default", "xhigh"),
         ("fixture-default", "low"),
     ]
+
+
+@pytest.mark.parametrize(
+    "decision,expected", [("allow", "accept"), ("deny", "decline"), ("deny", "cancel")]
+)
+async def test_task_card_replies_to_the_original_native_request(site, decision, expected):
+    from codex_chatgpt_bridge.mcp import call_tool
+
+    project, trace, _, _, build = site
+    (trace / "managed-user-only").touch()
+    g = build()
+
+    async def tool(name, **arguments):
+        return await call_tool(g, {"name": name, "arguments": arguments})
+
+    async with running(g):
+        prompt = "cancel-only-fixture" if expected == "cancel" else "human-review-fixture"
+        result = await tool("codex_delegate", cwd=str(project), task=prompt)
+        tid = result["structuredContent"]["task_id"]
+        token = result["_meta"]["experimentCardKey"]
+        args = {"task_id": tid, "card_key": token}
+        assert token not in str(result["content"]) and token not in str(result["structuredContent"])
+
+        async def pending():
+            data = (await tool("experiment_card_refresh", **args))["structuredContent"]
+            return data["approvals"]
+
+        approvals = await eventually(pending)
+        assert len(approvals) == 1 and "fixture-only" in approvals[0]["details"]
+        choice = {"approval_id": approvals[0]["id"], "decision": decision}
+        if expected == "cancel":
+            assert approvals[0]["deny"] and not approvals[0]["allow"]
+            with pytest.raises(TaskError, match="did not offer"):
+                await tool("experiment_card_decide", **args, **dict(choice, decision="allow"))
+        other = await tool("codex_delegate", cwd=str(project), task="other task")
+        other_id = other["structuredContent"]["task_id"]
+        with pytest.raises(TaskError):
+            await tool("experiment_card_decide", **dict(args, task_id=other_id), **choice)
+        with pytest.raises(TaskError):
+            await tool(
+                "experiment_card_decide",
+                task_id=other_id,
+                card_key=other["_meta"]["experimentCardKey"],
+                **choice,
+            )
+        with pytest.raises(TaskError):
+            await tool("experiment_card_decide", **dict(args, card_key="0" * 64), **choice)
+        answers = await asyncio.gather(
+            *(tool("experiment_card_decide", **args, **choice) for _ in range(2)),
+            return_exceptions=True,
+        )
+        assert sum(isinstance(r, TaskError) for r in answers) == 1
+        await state(g, tid, "succeeded")
+        final = (await tool("experiment_card_refresh", **args))["structuredContent"]
+        assert final["watch"] is False and not final["approvals"]
+        assert [r["decision"] for r in calls(trace, "human_response")] == [expected]

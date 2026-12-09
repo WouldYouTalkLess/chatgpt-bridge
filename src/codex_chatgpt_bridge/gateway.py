@@ -3,34 +3,29 @@
 from __future__ import annotations
 
 import asyncio
-import json
+import fcntl
 import os
 import shutil
 import stat
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .codex_sessions import default_session_store_path
 from .config import (
     BridgeConfig,
     BridgeGrant,
     TrustMode,
-    add_grant,
     config_write_directory,
     default_config_path,
     load_config,
     update_config,
 )
-from .git_init import GitInit
 from .history import CodexHistory
-from .history_tools import HISTORY_TOOLS
-from .orca_artifacts import repository
 from .security import (
     PRIVATE_GLOBS,
     conda_runtime_paths,
-    is_relative_to,
     is_sensitive_path,
     private_global_path,
     read_exclusions,
@@ -38,7 +33,7 @@ from .security import (
 )
 from .task_service import TaskService
 from .task_store import TaskError
-from .task_tools import task_names
+from .task_tools import visible_tool_names
 
 JsonObject = dict[str, Any]
 BridgeError = TaskError
@@ -99,6 +94,7 @@ class LocalGateway(TaskService):
         """Return basic bridge status without leaking file contents."""
 
         cfg = self.task_config()
+        options = self.tool_options(cfg)
         return {
             "status": "ok",
             "host": self._config.host,
@@ -107,17 +103,13 @@ class LocalGateway(TaskService):
             "tool_profile": self._config.tool_profile,
             "grant_count": len(cfg.grants),
             "global_read": self._config.global_read,
-            "global_file_review": self._config.global_file_review,
             "conda_read_prefixes": [str(p) for p in self._config.conda_read_prefixes],
             "auth_required": True,
-            "codex_tasks_enabled": self._config.enable_codex_tasks,
-            "orca_tasks_enabled": self._config.enable_codex_tasks and cfg.orca_configured,
-            "task_network_access": cfg.task_network_access,
-            "task_private_network_access": cfg.task_network_access
-            and cfg.task_private_network_access,
+            "codex_tasks_enabled": options["enable_codex_tasks"],
+            "orca_tasks_enabled": options["enable_codex_tasks"] and cfg.orca_configured,
+            "codex_permissions": "local_project_settings",
             "history_projects": self.history.projects,
-            "tools": self._visible_tool_names(cfg)
-            + (list(HISTORY_TOOLS) if self.history.projects else []),
+            "tools": sorted(visible_tool_names(**options)),
         }
 
     def directory_grants_enabled(self, config: BridgeConfig) -> bool:
@@ -127,29 +119,15 @@ class LocalGateway(TaskService):
             and bool(config.directory_grant_roots)
         )
 
-    def _visible_tool_names(self, config: BridgeConfig) -> list[str]:
-        names = ["bridge_status"]
-        if self._config.tool_profile == "full":
-            names.extend(
-                [
-                    *(
-                        []
-                        if self._config.global_read
-                        else ["set_bridge_mode", "grant_path", "revoke_grant"]
-                    ),
-                    "list_grants",
-                    "search_files",
-                    "read_file",
-                    "write_file",
-                ]
-            )
-            if self.directory_grants_enabled(config):
-                names.append("grant_directory")
-                if self.config.enable_codex_tasks and config.enable_codex_tasks:
-                    names.append("git_init")
-        if self._config.enable_codex_tasks:
-            names.extend(task_names(self._config.tool_profile, config.orca_configured))
-        return names
+    def tool_options(self, config: BridgeConfig) -> dict:
+        return {
+            "enable_codex_tasks": self.config.enable_codex_tasks and config.enable_codex_tasks,
+            "tool_profile": self.config.tool_profile,
+            "history_enabled": bool(self.history.projects),
+            "local_grant_admin": self.config.global_read or config.global_read,
+            "orca_enabled": config.orca_configured,
+            "directory_grants_enabled": self.directory_grants_enabled(config),
+        }
 
     async def list_grants(self) -> JsonObject:
         """List configured grants."""
@@ -159,7 +137,6 @@ class LocalGateway(TaskService):
             "trust_mode": config.trust_mode,
             "full_delegate": config.trust_mode == "full_delegate",
             "global_read": config.global_read,
-            "global_file_review": config.global_file_review,
             "conda_read_prefixes": [str(p) for p in config.conda_read_prefixes],
             "grants": [
                 {
@@ -168,8 +145,6 @@ class LocalGateway(TaskService):
                     "read": grant.read,
                     "write": grant.write,
                     "execute": grant.execute,
-                    "review_git_changes": grant.review_git_changes,
-                    "default_approval_mode": grant.default_approval_mode,
                 }
                 for grant in config.grants
             ],
@@ -198,32 +173,31 @@ class LocalGateway(TaskService):
         *,
         path: str,
         name: str | None = None,
-        read: bool = True,
-        write: bool = False,
-        execute: bool = False,
+        read: bool | None = None,
+        write: bool | None = None,
+        execute: bool | None = None,
+        update_mode: Literal["replace", "merge"] = "replace",
     ) -> JsonObject:
-        """Grant a local path at runtime and persist the config."""
+        """Replace a grant, or update only the supplied permissions on its exact path."""
+        root = Path(path).expanduser().resolve()
 
         def change(config: BridgeConfig) -> BridgeConfig:
-            return add_grant(
-                config,
-                path=Path(path),
-                name=name,
-                read=read,
-                write=write,
-                execute=execute,
+            grant = BridgeGrant(path=root)
+            if update_mode == "merge":
+                existing = config.grant_for(root)
+                if existing and existing.resolved_path == root:
+                    grant = existing.model_copy(update={"path": root})
+            fields = {"name": name, "read": read, "write": write, "execute": execute}
+            return config.with_grant(
+                grant.model_copy(update={k: v for k, v in fields.items() if v is not None})
             )
 
         _, config = self._update_runtime_config(change)
-        grant = config.grants[-1]
+        grant = config.grant_for(root)
         return {
-            "grant": {
-                "name": grant.name,
-                "path": str(grant.resolved_path),
-                "read": grant.read,
-                "write": grant.write,
-                "execute": grant.execute,
-            }
+            "grant": grant.model_dump(
+                mode="json", include={"path", "name", "read", "write", "execute"}
+            )
         }
 
     async def revoke_grant(self, *, path: str) -> JsonObject:
@@ -244,98 +218,11 @@ class LocalGateway(TaskService):
         path: str,
         write: bool = False,
         execute: bool = False,
-        review_git_changes: bool = False,
     ) -> JsonObject:
         """Apply an additive grant to an existing directory within the approved roots."""
-        return await asyncio.to_thread(
-            self._grant_directory, path, write, execute, review_git_changes
-        )
+        return await asyncio.to_thread(self._grant_directory, path, write, execute)
 
-    async def git_init(
-        self, *, path: str, initial_branch: str = "main", idempotency_key: str | None = None
-    ) -> JsonObject:
-        """Submit the exact init intent for official review; return its execution receipt."""
-        if not self.config.enable_codex_tasks or not self.task_config().enable_codex_tasks:
-            raise BridgeError("Git initialization requires the official task reviewer")
-        plan = self.git_init_plan(path, initial_branch, self.task_config())
-        receipt = await self._submit(
-            operation="git_init",
-            cwd=path,
-            permission_level="repo_edit",
-            approval_mode="auto_review",
-            init_identity=(plan.device, plan.inode),
-            idempotency_key=idempotency_key,
-            init_branch=initial_branch,
-            execution_timeout_s=180,
-            raw_prompt="Call bridge_project.reviewed_git once with these exact arguments: "
-            + json.dumps(plan.arguments),
-        )
-        # Short calls retain the original success response. Longer reviews are durable
-        # and expose their task ID so an HTTP timeout cannot be mistaken for a failure.
-        task_id = receipt["task_id"]
-        until = asyncio.get_running_loop().time() + 3
-        while True:
-            status = await self.codex_task_status(task_id=task_id)
-            if status.get("initialized"):
-                return {"path": path, "initial_branch": initial_branch, "initialized": True}
-            if status["status"] in {"failed", "cancelled", "abandoned", "succeeded"}:
-                raise BridgeError(
-                    status.get("error") or "No successful reviewed initialization receipt"
-                )
-            if asyncio.get_running_loop().time() >= until or status["status"] == "interrupted":
-                return {
-                    "path": path,
-                    "initial_branch": initial_branch,
-                    "initialized": None,
-                    "task_id": task_id,
-                    "status": status["status"],
-                }
-            await asyncio.sleep(0.1)
-
-    def git_init_plan(self, path: str, initial_branch: str, config: BridgeConfig) -> GitInit:
-        if not self.directory_grants_enabled(config):
-            raise BridgeError("Git initialization is managed locally")
-        try:
-            root = Path(path)
-            if not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir():
-                raise BridgeError("Git initialization requires an existing canonical directory")
-        except (OSError, RuntimeError, ValueError):
-            raise BridgeError(
-                "Git initialization requires an existing canonical directory"
-            ) from None
-        if not any(root.is_relative_to(base) for base in config.directory_grant_roots):
-            raise BridgeError("Directory is outside the approved grant roots")
-        state_paths = set(self.private_state_paths())
-        excluded = read_exclusions(config) | state_paths
-        metadata = root / ".git"
-        if (
-            is_sensitive_path(root)
-            or any(part.lower() in {".git", ".codex", ".agents"} for part in root.parts)
-            or private_global_path(root, excluded)
-            or any(p.is_relative_to(root) for p in state_paths)
-            or any(p.is_relative_to(metadata) for p in excluded)
-        ):
-            raise BridgeError("This path cannot receive Git metadata")
-        grant = self._matching_grant(root, config.grants)
-        if (
-            not grant
-            or grant.resolved_path != root
-            or grant.path.expanduser() != root
-            or not (grant.read and grant.write and grant.execute)
-        ):
-            raise BridgeError(
-                "Git initialization requires an explicit read, write and execute grant"
-            )
-        if any(
-            g.resolved_path.is_relative_to(metadata) and not (g.read and g.write and g.execute)
-            for g in config.grants
-        ):
-            raise BridgeError("A restricted grant overlaps Git metadata")
-        return GitInit.plan(root, initial_branch)
-
-    def _grant_directory(
-        self, path: str, write: bool, execute: bool, review_git_changes: bool
-    ) -> JsonObject:
+    def _grant_directory(self, path: str, write: bool, execute: bool) -> JsonObject:
         try:
             raw = Path(path).expanduser()
         except RuntimeError:
@@ -365,83 +252,27 @@ class LocalGateway(TaskService):
             ):
                 raise BridgeError("This path cannot receive a directory grant")
 
-            # Ordinary folders do not need Git. When granting an actual checkout,
-            # retain the existing protection for linked Git metadata.
-            marker = root / ".git"
-            if review_git_changes and raw != root:
-                raise BridgeError("Git review grants require a canonical directory path")
-            if marker.exists() or marker.is_symlink():
-                try:
-                    common = repository(root)
-                except TaskError:
-                    raise BridgeError("Unable to validate the Git checkout metadata") from None
-                if private_global_path(common, excluded) or not any(
-                    common.is_relative_to(base) for base in config.directory_grant_roots
-                ):
-                    raise BridgeError("Git metadata is outside the approved grant roots")
-                if review_git_changes and (common != marker or not marker.is_dir()):
-                    raise BridgeError("Git review grants require the primary repository root")
-
-            existing = self._matching_grant(root, config.grants)
+            existing = config.grant_for(root)
             if existing and not existing.read:
                 raise BridgeError("The local policy denies access to this directory")
             effective_write = write or bool(existing and existing.write)
             effective_execute = execute or bool(existing and existing.execute)
-            effective_git_review = review_git_changes or bool(
-                existing and existing.review_git_changes
-            )
-            if review_git_changes:
-                if not (effective_write and effective_execute):
-                    raise BridgeError("Git review requires read, write and execute permissions")
-                if (
-                    private_global_path(marker, excluded)
-                    or any(p.is_relative_to(marker) for p in excluded)
-                    or any(
-                        g.resolved_path.is_relative_to(marker)
-                        and not (g.read and g.write and g.execute)
-                        for g in config.grants
-                    )
-                ):
-                    raise BridgeError("Git metadata overlaps a protected path or restricted grant")
             if existing and existing.resolved_path == root:
-                granted = existing.model_copy(
-                    update={
-                        "path": root,
-                        "write": effective_write,
-                        "execute": effective_execute,
-                        "review_git_changes": effective_git_review,
-                    }
-                )
-                grants = [granted if item is existing else item for item in config.grants]
-                return config.model_copy(update={"grants": grants})
-            updated = add_grant(
-                config,
-                path=root,
-                name=root.name,
-                read=True,
-                write=effective_write,
-                execute=effective_execute,
-                review_git_changes=effective_git_review,
-                default_approval_mode=existing.default_approval_mode if existing else "never",
+                grant = existing
+            else:
+                grant = BridgeGrant(path=root, name=root.name)
+            granted = grant.model_copy(
+                update={
+                    "path": root,
+                    "write": effective_write,
+                    "execute": effective_execute,
+                }
             )
-            granted = updated.grants[-1]
-            return updated
+            return config.with_grant(granted)
 
         before, after = self._persist_runtime_config(change)
         assert granted is not None
-        return {
-            "grant": {
-                "name": granted.name,
-                "path": str(granted.path),
-                "read": granted.read,
-                "write": granted.write,
-                "execute": granted.execute,
-                "default_approval_mode": granted.default_approval_mode,
-                "review_git_changes": granted.review_git_changes,
-                "review_write_paths": granted.review_write_paths,
-            },
-            "changed": before.grants != after.grants,
-        }
+        return {"grant": granted.model_dump(mode="json"), "changed": before.grants != after.grants}
 
     async def read_file(self, *, path: str, max_chars: int | None = None) -> JsonObject:
         """Read an approved UTF-8 file."""
@@ -458,6 +289,7 @@ class LocalGateway(TaskService):
             with os.fdopen(fd, encoding="utf-8", errors="replace") as stream:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     raise BridgeError("read_file requires a regular file")
+                fcntl.flock(fd, fcntl.LOCK_SH)
                 if Path("/proc/self/fd").is_dir():
                     actual = Path(os.readlink(f"/proc/self/fd/{fd}"))
                     if actual != resolved:
@@ -487,25 +319,33 @@ class LocalGateway(TaskService):
         config = self._file_config()
         resolved = self._authorize(path, config, write=True)
         if config.global_read:
-            grant = self._matching_grant(resolved, config.grants)
+            grant = config.grant_for(resolved)
             if grant is None or not grant.write or grant.path.expanduser() != grant.resolved_path:
                 raise BridgeError("A canonical project write grant is required")
             await asyncio.to_thread(
-                self._write_in_grant, grant.resolved_path, resolved, content, create_parents
+                self._write_in_grant,
+                grant.resolved_path,
+                resolved,
+                content,
+                create_parents,
+                single_link=True,
             )
         else:
             if create_parents:
                 await asyncio.to_thread(resolved.parent.mkdir, parents=True, exist_ok=True)
             if not resolved.parent.exists():
                 raise BridgeError(f"parent directory does not exist: {resolved.parent}")
-            await asyncio.to_thread(resolved.write_text, content, encoding="utf-8")
+            await asyncio.to_thread(self._write_in_grant, resolved.parent, resolved, content, False)
         return {"path": str(resolved), "bytes": len(content.encode("utf-8"))}
 
     @staticmethod
-    def _write_in_grant(root, path, content, create_parents):
+    def _write_in_grant(root, path, content, create_parents, *, single_link=False):
         """Pin directories before creating entries and verify the opened file before truncation."""
-        if path == root or not path.is_relative_to(root):
+        if not path.is_relative_to(root):
             raise BridgeError("A file beneath the project write grant is required")
+        if path == root:
+            # An exact file grant authorizes this one entry in the existing parent.
+            root = path.parent
         flags = os.O_DIRECTORY | os.O_NOFOLLOW
         parent = os.open(root, flags)
         try:
@@ -516,7 +356,7 @@ class LocalGateway(TaskService):
                 child = os.open(component, flags, dir_fd=parent)
                 os.close(parent)
                 parent = child
-            if Path(os.readlink(f"/proc/self/fd/{parent}")) != path.parent:
+            if not os.path.samestat(os.fstat(parent), path.parent.stat()):
                 raise BridgeError("Project directory changed during write")
             fd = os.open(
                 path.name,
@@ -525,10 +365,14 @@ class LocalGateway(TaskService):
                 dir_fd=parent,
             )
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                # Open without O_TRUNC so competing readers and writers finish first.
+                fcntl.flock(fd, fcntl.LOCK_EX)
                 info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                if not stat.S_ISREG(info.st_mode):
+                    raise BridgeError("Write requires a regular file")
+                if single_link and info.st_nlink != 1:
                     raise BridgeError("Write requires a regular project file with a single link")
-                if Path(os.readlink(f"/proc/self/fd/{fd}")) != path:
+                if not os.path.samestat(info, path.stat(follow_symlinks=False)):
                     raise BridgeError("Project file changed during write")
                 os.ftruncate(fd, 0)
                 stream.write(content)
@@ -596,17 +440,17 @@ class LocalGateway(TaskService):
             return resolved
         if resolved.is_relative_to(
             config_write_directory(self._config_path)
-        ) or resolved.is_relative_to(self.git_workflows.root):
+        ) or resolved.is_relative_to(self.git_workflow_root):
             raise BridgeError("Access to a protected Bridge path is denied")
         if config.global_read:
             excluded = read_exclusions(config) | set(self.private_state_paths())
             if private_global_path(resolved, excluded):
                 raise BridgeError("Access to a protected host or Bridge path is denied")
-            if write and any(p in {".git", ".codex", ".agents"} for p in resolved.parts):
-                raise BridgeError("Direct writes to protected project metadata are denied")
+        if write and {".git", ".codex", ".agents"}.intersection(resolved.parts):
+            raise BridgeError("Direct writes to protected project metadata are denied")
         if is_sensitive_path(resolved):
             raise BridgeError(f"refusing sensitive-looking path: {resolved}")
-        grant = self._matching_grant(resolved, config.grants)
+        grant = config.grant_for(resolved)
         if grant is None:
             if (
                 read
@@ -628,13 +472,6 @@ class LocalGateway(TaskService):
         if execute and not grant.execute:
             raise BridgeError(f"execute is not allowed for grant: {grant.resolved_path}")
         return resolved
-
-    @staticmethod
-    def _matching_grant(path: Path, grants: list[BridgeGrant]) -> BridgeGrant | None:
-        matches = [grant for grant in grants if is_relative_to(path, grant.resolved_path)]
-        if not matches:
-            return None
-        return max(matches, key=lambda grant: len(grant.resolved_path.parts))
 
     def _update_runtime_config(
         self, change: Callable[[BridgeConfig], BridgeConfig]

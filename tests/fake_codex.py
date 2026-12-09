@@ -61,18 +61,18 @@ def project_job_fixture(config, common, existing_job=None):
             definitions = {t["name"]: t for t in rpc("tools/list")["tools"]}
             receipt = None
             if existing_job is None:
-                assert config["tools"]["project_job_start"]["approval_mode"] == "approve"
+                assert "tools" not in config
                 receipt = call(
                     "project_job_start",
                     {"argv": ["/bin/true"], "idempotency_key": "fixture-job", "timeout_s": 60},
                 )
                 job_id = receipt["job_id"]
             else:
-                assert "project_job_start" not in definitions
+                assert "project_job_status" in definitions
                 job_id = existing_job
             views = {}
             for name in ("project_job_status", "project_job_result", "project_job_logs"):
-                assert config["tools"][name]["approval_mode"] == "approve"
+                assert "tools" not in config
                 assert definitions[name]["annotations"]["readOnlyHint"] is True
                 assert definitions[name]["annotations"]["destructiveHint"] is False
                 views[name] = call(name, {"job_id": job_id})
@@ -88,9 +88,6 @@ def project_job_fixture(config, common, existing_job=None):
             )
             forbidden = rpc("tools/call", name="project_job_cancel", arguments={"job_id": job_id})
             assert forbidden["isError"], forbidden
-            if existing_job is not None:
-                forbidden = rpc("tools/call", name="project_job_start", arguments={})
-                assert forbidden["isError"], forbidden
             if approval == "never":
                 forbidden = rpc("tools/call", name="reviewed_project_exec", arguments={})
                 assert forbidden["isError"], forbidden
@@ -110,6 +107,14 @@ for line in sys.stdin:
         if not (trace / "implicit-defaults").exists():
             config.update(model="fixture-default", model_reasoning_effort="xhigh")
         response(req, config=config)
+    elif m == "configRequirements/read":
+        assert p is None
+        response(
+            req,
+            requirements={"allowedApprovalsReviewers": ["user"]}
+            if (trace / "managed-user-only").exists()
+            else None,
+        )
     elif m == "model/list":
         response(
             req,
@@ -126,14 +131,17 @@ for line in sys.stdin:
     elif m == "thread/read":
         response(req, thread={"id": p["threadId"], "cwd": cwd})
     elif m in {"thread/start", "thread/resume"}:
-        assert p["config"]["mcp_servers.fixture.enabled"] is False
+        assert "mcp_servers.fixture.enabled" not in p["config"]
+        assert not {"approvalPolicy", "permissions", "sandbox"} & p.keys()
         project_tools = p["config"].get("mcp_servers.bridge_project")
-        approval = p["approvalPolicy"]
-        reviewer = p.get("approvalsReviewer")
+        approval = "on-request"
+        reviewer = p.get("approvalsReviewer", "user")
+        if (trace / "managed-user-only").exists():
+            assert reviewer == "user"
         if (trace / "delay-binding").exists():
             while not (trace / "allow-binding").exists():
                 time.sleep(0.015)
-        profile = p["permissions"]
+        profile = ":workspace"
         native = p.get("threadId", str(uuid4()))
         model = p.get("model", "fixture-default")
         effort = p["config"].get("model_reasoning_effort", "low")
@@ -141,6 +149,7 @@ for line in sys.stdin:
             m,
             native=native,
             profile=profile,
+            reviewer=reviewer,
             cwd=cwd,
             model=model,
             effort=effort,
@@ -160,17 +169,38 @@ for line in sys.stdin:
             **({"approvalsReviewer": reviewer} if reviewer else {}),
         )
     elif m == "turn/start":
+        assert p["threadId"] == native
         assert (
-            p["threadId"] == native
-            and p["permissions"] == profile
-            and p["approvalPolicy"] == approval
+            not {"approvalPolicy", "permissions", "sandboxPolicy", "approvalsReviewer"} & p.keys()
         )
         prompt = p["input"][0]["text"]
         turn = str(uuid4())
         common = {"threadId": native, "turnId": turn}
-        write("turn", native=native, prompt=prompt, model=p.get("model"), effort=p.get("effort"))
+        write(
+            "turn",
+            native=native,
+            prompt=prompt,
+            model=p.get("model"),
+            effort=p.get("effort"),
+            approval=approval,
+            native_environment=p.get("environments") != [],
+        )
         note("turn/started", threadId=native, turn={"id": turn})
         response(req, turn={"id": turn})
+        if prompt in {"human-review-fixture", "cancel-only-fixture"}:
+            operation = {"command": "fixture-only", "cwd": cwd}
+            if prompt == "cancel-only-fixture":
+                operation["availableDecisions"] = ["cancel"]
+            emit(
+                {
+                    "id": "fixture-confirm",
+                    "method": "item/commandExecution/requestApproval",
+                    "params": {**common, **operation},
+                }
+            )
+            reply = json.loads(next(sys.stdin))
+            assert reply["id"] == "fixture-confirm"
+            write("human_response", decision=reply["result"]["decision"])
         if "project-job-fixture" in prompt:
             project_job_fixture(project_tools, common)
         elif prompt.startswith("project-job-query-fixture "):

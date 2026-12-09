@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -12,7 +13,6 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from .git_operation import direct_git
 from .task_policy import can_start_project_job
 from .task_store import TaskError, canonical, conflicts, digest, reconcile_jobs
 from .task_tools import JobId, JobLogs
@@ -59,15 +59,23 @@ class ProjectJobs:
         executable = shutil.which(cfg.codex_executable)
         if not executable:
             raise TaskError("Codex executable is unavailable")
-        return {
-            "policy": self.gateway.check_execution(task),
-            "executable": str(Path(executable).resolve()),
-            "network_access": cfg.task_network_access,
-            "private_network_access": cfg.task_private_network_access,
-        }
+        self.gateway.check_execution(task)
+        with self.store.transaction(False) as db:
+            row = db.execute(
+                "SELECT data FROM events WHERE task=? AND kind='native_settings' "
+                "ORDER BY seq DESC LIMIT 1",
+                (task["id"],),
+            ).fetchone()
+        profile = json.loads(row["data"]).get("permission_profile") if row else None
+        if not row or (profile is not None and not isinstance(profile, str)):
+            raise TaskError("Codex did not confirm settings for this experiment")
+        return {"executable": str(Path(executable).resolve()), "permission_profile": profile}
 
     def launch(self, job_id, budget):
         unit = "codex-bridge-job-" + job_id
+        # The user service manager can have a different PATH and Codex installation
+        # from the Bridge service. Keep configuration discovery consistent with the turn.
+        locations = ("CODEX_HOME", "HOME", "PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "TMPDIR")
         try:
             result = subprocess.run(
                 [
@@ -77,7 +85,11 @@ class ProjectJobs:
                     "--collect",
                     "--unit=" + unit,
                     "--property=Type=exec",
-                    "--property=NoNewPrivileges=yes",
+                    *(
+                        f"--setenv={name}={os.environ[name]}"
+                        for name in locations
+                        if name in os.environ
+                    ),
                     "--property=UMask=0077",
                     "--property=KillMode=control-group",
                     "--property=TimeoutStopSec=5",
@@ -118,7 +130,6 @@ class ProjectJobs:
             or len(canonical(argv).encode()) > 48000
         ):
             raise TaskError("Invalid background command arguments")
-        direct_git(argv, {})  # Reject reviewed mutations before registering an ordinary job.
         if not isinstance(key, str) or not key.strip() or len(key) > 160:
             raise TaskError("Provide a stable idempotency key of 1 to 160 characters")
         if type(timeout) is not int or not 1 <= timeout <= 86400:
@@ -139,7 +150,7 @@ class ProjectJobs:
             if task["state"] != "running" or task["attempt"] != bound_task["attempt"]:
                 raise TaskError("Job submission requires the owning running project turn")
             if not can_start_project_job(json.loads(task["scope"])):
-                raise TaskError("Job submission requires a local workspace-write project turn")
+                raise TaskError("Job submission requires a native Codex project turn")
             permissions = self.permissions(task)
             if permissions != expected_permissions:
                 raise TaskError("Project command permissions changed during the turn")
@@ -255,7 +266,7 @@ class ProjectJobs:
             task = self.store.task(db, row["task"])
             if bound_task is not None and task["session"] != current["session"]:
                 raise TaskError("Project job unavailable")
-            self.gateway.check_scope(json.loads(task["scope"]), inspect=True)
+            self.gateway.check_execution(task, inspect=True)
             reconcile_jobs(db, job_id if bound_task is not None else None)
             row = lookup(db, job_id)
             if operation == "cancel" and row["state"] in ACTIVE:

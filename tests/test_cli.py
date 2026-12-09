@@ -8,6 +8,17 @@ from codex_chatgpt_bridge.cli import main
 from codex_chatgpt_bridge.config import BridgeConfig, load_config, save_config
 
 
+def test_cli_init_is_ready_for_delegation(tmp_path, monkeypatch):
+    path = tmp_path / "config.toml"
+    monkeypatch.setattr(sys, "argv", ["bridge", "--config", str(path), "init"])
+    main()
+    cfg = load_config(path)
+    assert cfg.enable_codex_tasks and cfg.grants == []
+    assert (
+        "task_network_access" not in path.read_text() and "max_file_chars" not in path.read_text()
+    )
+
+
 def test_cli_set_mode_updates_config(
     tmp_path: Path,
     monkeypatch,

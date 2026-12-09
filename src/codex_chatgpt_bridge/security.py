@@ -155,7 +155,7 @@ HOME_PRIVATE = (
 )
 # Stable, shallow globs cover ephemeral host-side IPC and Bridge installer credentials.
 PRIVATE_GLOBS = (
-    "/tmp/bridge-review-*",
+    "/tmp/bridge-job-tools-*",
     "/tmp/bridge-git-txn-*",
     "/tmp/codex-bridge-*",
     "/tmp/codex-daemon-*",

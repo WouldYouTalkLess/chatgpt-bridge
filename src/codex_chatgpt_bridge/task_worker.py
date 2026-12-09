@@ -8,14 +8,13 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 from contextlib import suppress
-from pathlib import Path
 from uuid import UUID
 
-from . import review_mcp
+from . import task_approvals
+from .job_tools import ProjectTurn
 from .task_mounts import PRIVATE_MOUNT_NAMES, MountTargets
-from .task_policy import can_start_project_job, network_args
-from .task_review import ProjectTurn, ReviewedTurn
 from .task_store import TaskError
 from .task_store import process_identity as process_identity
 
@@ -29,18 +28,6 @@ TOOL_KINDS = {
     "imageView",
 }
 FRAME_LIMIT = 32 * 1024 * 1024
-JOB_START_INSTRUCTIONS = (
-    "For a long foreground command, use bridge_project.project_job_start with a stable "
-    "idempotency_key and authorized timeout_s. Preserve per-seat budgets and any shared "
-    "absolute deadline_at. Save and report its job_id as submitted. The job uses the ordinary "
-    "task permissions. "
-)
-JOB_QUERY_INSTRUCTIONS = (
-    "Use bridge_project.project_job_status, project_job_logs and project_job_result to inspect "
-    "jobs in this Bridge session. Use next_cursor for incremental logs and wait for ready=true "
-    "before treating an experiment as finished or starting the next serial job. Check exit_code "
-    "and status; avoid rapid polling. The caller can also query these job IDs. "
-)
 
 
 class Uncertain(TaskError):
@@ -75,10 +62,10 @@ def rpc_rejection(method, error):
 
 
 class AppWorker:
-    def __init__(self, executable="codex", *, network_access=False, private_network_access=False):
-        self.network_access = network_access
-        self.private_network_access = private_network_access
+    def __init__(self, executable="codex"):
         self.mount_targets = MountTargets()
+        self.approval_waiters = {}
+        self.file_changes = {}
         self.executable = executable
         self.proc = None
         self.sequence = 0
@@ -90,7 +77,6 @@ class AppWorker:
         self.turn_failure = None
         self.sent_turn = False
         self.profile = None
-        self.review = None
         self.project_tools = None
 
     async def send(self, frame):
@@ -105,12 +91,46 @@ class AppWorker:
         if not isinstance(obj, dict):
             raise Uncertain("Invalid Codex protocol frame")
         if "method" in obj and "id" in obj:
-            await self.send(
-                {"id": obj["id"], "error": {"code": -32601, "message": "Client action unavailable"}}
-            )
+            params = obj.get("params") or {}
+            request_id = obj["id"]
+            if (
+                obj["method"] in task_approvals.METHODS
+                and self.turn
+                and params.get("threadId") == self.thread
+                and params.get("turnId") == self.turn
+            ):
+                if request_id in self.approval_waiters:
+                    raise Uncertain("Duplicate native approval request")
+                self.approval_waiters[request_id] = asyncio.create_task(
+                    self.relay_approval(request_id, obj["method"], params, sink)
+                )
+            else:
+                await self.send(
+                    {
+                        "id": request_id,
+                        "error": {"code": -32601, "message": "Client action unavailable"},
+                    }
+                )
         elif "method" in obj:
             await self.notification(obj["method"], obj.get("params") or {}, sink)
         return obj
+
+    async def relay_approval(self, request_id, method, params, sink):
+        try:
+            try:
+                result = await task_approvals.wait_for_human(
+                    sink, method, params, self.file_changes.get(params.get("itemId"))
+                )
+                reply = {"result": result}
+            except TaskError as exc:
+                reply = {"error": {"code": -32602, "message": str(exc)}}
+            except (sqlite3.Error, ValueError, KeyError, OSError):
+                reply = {"error": {"code": -32603, "message": "Could not relay the native request"}}
+            await self.send({"id": request_id, **reply})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            self.approval_waiters.pop(request_id, None)
 
     async def rpc(self, method, params, sink):
         self.sequence += 1
@@ -128,6 +148,11 @@ class AppWorker:
     async def notification(self, method, params, sink):
         if not self.thread or params.get("threadId") != self.thread or not self.sent_turn:
             return
+        if method == "serverRequest/resolved":
+            waiter = self.approval_waiters.get(params.get("requestId"))
+            if waiter:
+                waiter.cancel()
+            return
         turn = params.get("turn", {})
         turn_id = params.get("turnId") or turn.get("id")
         if not isinstance(turn_id, str) or self.turn is not None and turn_id != self.turn:
@@ -139,11 +164,30 @@ class AppWorker:
             return
         if self.project_tools:
             self.project_tools.notice(method, params)
-        if method in {"item/started", "item/completed"}:
+        if method in {"item/autoApprovalReview/started", "item/autoApprovalReview/completed"}:
+            review = params.get("review") or {}
+            review_id = params.get("reviewId")
+            if isinstance(review_id, str) and review_id:
+                data = {"review_id": review_id, "status": review.get("status")}
+                if isinstance(review.get("rationale"), str):
+                    data["reason"] = sink.redact(review["rationale"])[:900]
+                if params.get("decisionSource") in {"agent", "user"}:
+                    data["decision_source"] = params["decisionSource"]
+                kind = "review_started" if method.endswith("/started") else "review_completed"
+                sink.output(kind, data)
+        elif method in {"item/started", "item/completed"}:
             item = params.get("item", {})
             kind = item.get("type")
+            if kind == "fileChange" and isinstance(item.get("id"), str):
+                if method == "item/started":
+                    self.file_changes[item["id"]] = item.get("changes")
+                else:
+                    self.file_changes.pop(item["id"], None)
             if kind in TOOL_KINDS:
-                sink.output("tool", {"type": kind, "phase": method.split("/")[1]})
+                data = {"type": kind, "phase": method.split("/")[1]}
+                if kind == "commandExecution" and type(item.get("exitCode")) is int:
+                    data["exit_code"] = item["exitCode"]
+                sink.output("tool", data)
             if kind == "agentMessage" and method == "item/completed":
                 txt = item.get("text")
                 phase = item.get("phase")
@@ -190,71 +234,13 @@ class AppWorker:
 
     async def run(self, task, sink):
         scope = json.loads(task["scope"])
-        self.profile = "bridge_" + task["attempt"].replace("-", "")
-        filesystem = sink.filesystem()
+        sink.filesystem()
         executable = shutil.which(self.executable)
         if not executable:
             raise TaskError("Codex executable not found")
-        # Standalone Codex re-execs this binary inside its command sandbox.
-        filesystem[str(Path(executable).resolve())] = "read"
-        # Use one profile for thread creation, resume and every turn.
-        conf = (
-            "permissions."
-            + self.profile
-            + ".filesystem={"
-            + ", ".join(json.dumps(k) + " = " + json.dumps(v) for k, v in filesystem.items())
-            + "}"
-        )
-        args = [
-            self.executable,
-            "app-server",
-            "--listen",
-            "stdio://",
-            "-c",
-            conf,
-            *network_args(
-                self.profile,
-                self.network_access,
-                private_network_access=self.private_network_access,
-            ),
-            "-c",
-            "default_permissions=" + json.dumps(self.profile),
-            "-c",
-            "features.apps=false",
-            "-c",
-            "features.multi_agent=false",
-        ]
-        auto = scope.get("approval_mode") == "auto_review"
-        approval = "on-request" if auto else "never"
-        if auto:
-            self.review = ReviewedTurn(
-                scope,
-                sink,
-                executable,
-                network_access=self.network_access,
-                private_network_access=self.private_network_access,
-            )
-            self.project_tools = self.review
-            for feature in (
-                "hooks",
-                "plugin_hooks",
-                "plugins",
-                "shell_tool",
-                "unified_exec",
-                "js_repl",
-                "code_mode",
-                "request_permissions_tool",
-            ):
-                args.extend(["-c", "features." + feature + "=false"])
-        elif scope.get("backend", "codex") == "codex":
-            self.project_tools = ProjectTurn(
-                scope,
-                sink,
-                executable,
-                network_access=self.network_access,
-                private_network_access=self.private_network_access,
-            )
-        self.mount_targets.prepare(filesystem)
+        self.project_tools = ProjectTurn(scope, sink, executable)
+        self.mount_targets.prepare({scope["cwd"]: "write"})
+        args = [executable, "app-server", "--listen", "stdio://"]
         self.proc = await asyncio.create_subprocess_exec(
             *args,
             cwd=scope["cwd"],
@@ -274,118 +260,29 @@ class AppWorker:
             sink,
         )
         await self.send({"method": "initialized", "params": {}})
-        # Disable inherited MCP servers in project workers.
         effective = await self.rpc(
             "config/read", {"includeLayers": False, "cwd": scope["cwd"]}, sink
         )
         model, effort = await self.turn_settings(task, effective["config"], sink)
         servers = effective["config"].get("mcp_servers") or {}
-        if any(
-            not name.replace("-", "_").isascii() or not name.replace("-", "_").isidentifier()
-            for name in servers
-        ):
-            raise TaskError("Could not isolate a configured MCP server name")
-        if self.project_tools and review_mcp.SERVER in servers:
-            raise TaskError("Reserved project server name already configured")
-        overrides = {f"mcp_servers.{name}.enabled": False for name in servers}
-        for feature in (
-            "apps",
-            "plugins",
-            "computer_use",
-            "browser_use",
-            "browser_use_external",
-            "multi_agent",
-            "multi_agent_v2",
-            "skill_mcp_dependency_install",
-        ):
-            overrides["features." + feature] = False
-        overrides["shell_environment_policy.inherit"] = "core"
-        overrides["web_search"] = "disabled"
-        opts = {
-            "cwd": scope["cwd"],
-            "permissions": self.profile,
-            "approvalPolicy": approval,
-            "runtimeWorkspaceRoots": [scope["cwd"]],
-            "config": overrides,
-            "selectedCapabilityRoots": [],
-        }
+        while self.project_tools.server_name in servers:
+            self.project_tools.server_name += "_jobs"
+        overrides = {}
+        opts = {"cwd": scope["cwd"], "config": overrides}
+        # Prefer native Auto-review for unattended delegations. An explicit project
+        # setting or managed restriction takes precedence over the Bridge default.
+        reviewer = effective["config"].get("approvals_reviewer") or "auto_review"
+        requirements = await self.rpc("configRequirements/read", None, sink)
+        allowed = (requirements.get("requirements") or {}).get("allowedApprovalsReviewers")
+        if allowed is None or reviewer in allowed:
+            opts["approvalsReviewer"] = reviewer
         if model is not None:
             opts["model"] = model
         if effort is not None:
             overrides["model_reasoning_effort"] = effort
-        review_turn = {}
-        if self.project_tools:
-            overrides["mcp_servers." + review_mcp.SERVER] = await self.project_tools.start()
-            opts["developerInstructions"] = (
-                JOB_START_INSTRUCTIONS if can_start_project_job(scope) else ""
-            ) + JOB_QUERY_INSTRUCTIONS
-        if self.review:
-            # The reviewer has no local execution environment. Every project command
-            # uses the broker's independent named permission profile.
-            review_turn = {"approvalsReviewer": "auto_review", "environments": []}
-            local = [
-                k
-                for k, v in filesystem.items()
-                if v == "read" and k.startswith(scope["cwd"] + "/") and not k.endswith("/.git")
-            ]
-            opts.update(
-                approvalsReviewer="auto_review",
-                developerInstructions=(
-                    "Run read-only Git inspection via project_exec. For each Git mutation or "
-                    "remote operation use bridge_project.reviewed_git with argv, worktree, "
-                    "branch, full expected_head and justification. For add, first commit or local "
-                    "identity on an unborn primary branch set expected_head to explicit null. "
-                    "For merge --ff-only specify "
-                    "the full target SHA and include affected_paths from git diff --name-only "
-                    "when practical. For switch NAME also supply its full target_head. "
-                    "Use reviewed_git for git worktree add under its additional local grant. "
-                    "Compatible Git syntax is default. For git add prefer -- and exact files; "
-                    "broader add selections (-A, -u, directory or .) require exact affected_paths. "
-                    "For commit include all staged_paths; repeated -m/--message is supported. "
-                    "New local branches and lightweight tags can be created at a pinned commit "
-                    "in the primary worktree; local user.name/user.email changes use reviewed_git. "
-                    "For native repository config operations declare config_keys, e.g. "
-                    "remote.origin.url and remote.origin.fetch for git remote add origin URL. "
-                    "Use create_ref with a full name and target for an additive ref effect. "
-                    "Pull takes --ff-only, --no-rebase or --rebase, HTTPS URL and refs/heads/NAME. "
-                    "Supply explicit HTTPS destinations for remote "
-                    "requests. Report the review and execution outcomes. "
-                    "For a multi-stage merge, rebase or cherry-pick, use reviewed_git with "
-                    "transaction_action=start, a new transaction_id and full commit IDs. "
-                    "Inspect the private state with git_transaction_inspect, then use "
-                    "reviewed_git transaction_action=step with the observed revision and native "
-                    "Git argv or [apply_patch, patch] with exact affected_paths. Reuse the "
-                    "original worktree, branch and expected_head across steps. When ready, "
-                    "request transaction_action=publish with exact affected_paths, omitting argv. "
-                    "No ordinary project file writes target the private candidate. "
-                    + JOB_START_INSTRUCTIONS
-                    + JOB_QUERY_INSTRUCTIONS
-                    + "Use bridge_project.project_exec for short project commands, including "
-                    'reads and file patches. Use project_exec argv ["apply_patch", "<patch>"] '
-                    "for ordinary edits, including nested worktrees, using paths relative to the "
-                    "task cwd or absolute paths. The built-in apply_patch tool has no execution "
-                    "environment in this mode. Only for extra locally reviewed write paths use "
-                    "bridge_project.reviewed_project_exec "
-                    "with exact argv, absolute write_path and justification. For Git worktrees "
-                    "use git worktree add (--detach | -b NEW_BRANCH) [--no-checkout] DEST "
-                    "(HEAD | FULL_COMMIT_SHA), with in-project paths and write_path "
-                    "cwd/.git/worktrees. Report the tool outcome. Project read-only paths: "
-                )
-                + json.dumps(local)
-                + (
-                    " For one explicitly requested file change outside the project, use "
-                    "bridge_project.reviewed_file_change with the exact path, operation and "
-                    "justification. Every change requires a fresh official review. The project "
-                    "target list bounds normal commands; never request a parent mount."
-                    if scope.get("global_file_review")
-                    else ""
-                ),
-            )
-        if "git_init_branch" in scope:
-            opts["developerInstructions"] = (
-                "Use only bridge_project.reviewed_git with the exact arguments in the prompt. "
-                "Report the result of the official review and tool execution."
-            )
+        overrides[
+            "mcp_servers." + self.project_tools.server_name
+        ] = await self.project_tools.start()
         existing = task["native"]
         if existing:
             saved = (
@@ -393,10 +290,9 @@ class AppWorker:
             ).get("thread", {})
             if saved.get("id") != existing or saved.get("cwd") != scope["cwd"]:
                 raise TaskError("Native session is no longer in the authorized project")
-            opts.pop("selectedCapabilityRoots", None)
             opts.update(threadId=existing, excludeTurns=True)
         else:
-            opts.update(ephemeral=False, threadSource="exec", **review_turn)
+            opts.update(ephemeral=False, threadSource="exec")
         reply = await self.rpc("thread/resume" if existing else "thread/start", opts, sink)
         meta = reply.get("thread") or {}
         self.thread = native_uuid(meta.get("id"))
@@ -404,15 +300,21 @@ class AppWorker:
         if (
             reply.get("cwd") != scope["cwd"]
             or meta.get("cwd") != scope["cwd"]
-            or active.get("id") != self.profile
-            or reply.get("approvalPolicy") != approval
-            or auto
-            and reply.get("approvalsReviewer") != "auto_review"
             or existing is not None
             and self.thread != existing
         ):
-            raise TaskError("Codex did not confirm the authorized thread and permission profile")
+            raise TaskError("Codex did not confirm the original thread and working directory")
+        self.profile = active.get("id")
+        self.project_tools.permission_profile = self.profile
         sink.bind(self.thread)
+        sink.output(
+            "native_settings",
+            {
+                "permission_profile": self.profile,
+                "approval_policy": reply.get("approvalPolicy"),
+                "approvals_reviewer": reply.get("approvalsReviewer"),
+            },
+        )
         if (model is not None and reply["model"] != model) or (
             effort is not None and reply["reasoningEffort"] != effort
         ):
@@ -427,22 +329,11 @@ class AppWorker:
         sink.before_turn()
         self.sent_turn = True
         prompt = task["prompt"]
-        if scope["target_paths"]:
-            label = (
-                "Ordinary project write targets (external file changes require separate review)"
-                if scope.get("global_file_review")
-                else "Approved target paths for this task"
-            )
-            prompt += "\n\n" + label + ": " + json.dumps(scope["target_paths"], ensure_ascii=False)
         resp = await self.rpc(
             "turn/start",
             {
                 "threadId": self.thread,
                 "cwd": scope["cwd"],
-                "permissions": self.profile,
-                "runtimeWorkspaceRoots": [scope["cwd"]],
-                "approvalPolicy": approval,
-                **review_turn,
                 **({"model": model} if model is not None else {}),
                 **({"effort": effort} if effort is not None else {}),
                 "input": [{"type": "text", "text": prompt, "text_elements": []}],
@@ -457,10 +348,6 @@ class AppWorker:
             raise Uncertain("Codex reported conflicting turn IDs")
         while self.outcome is None:
             await self.frame(sink)
-        if self.review and (self.review.error or self.review.reviews):
-            raise TaskError(self.review.error or "Official review did not finish")
-        if "git_init_branch" in scope and not self.review.initialized:
-            raise TaskError("No successful reviewed initialization receipt")
         if self.outcome == "completed":
             return self.final or self.last_message
         if self.outcome in {"failed", "interrupted"}:
@@ -469,6 +356,11 @@ class AppWorker:
 
     async def stop(self):
         """Reap this worker's group before reporting cancellation or releasing a write lock."""
+        waiters = list(self.approval_waiters.values())
+        for waiter in waiters:
+            waiter.cancel()
+        if waiters:
+            await asyncio.gather(*waiters, return_exceptions=True)
         if self.project_tools:
             await self.project_tools.close()
         proc = self.proc

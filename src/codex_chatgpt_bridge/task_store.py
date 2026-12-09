@@ -45,13 +45,13 @@ def process_identity(pid):
         return None
 
 
-def reconcile_jobs(db, job_id=None):
+def reconcile_jobs(db, job_id=None, *, task_id=None):
     # Claim-before-exec and the conditional update fence off a late unit start.
     # Never replay an unknown outcome. PID identity includes the Linux boot ID.
     for row in db.execute(
         "SELECT id,state,created,pid,identity FROM project_jobs "
-        "WHERE state IN ('queued','running') AND (? IS NULL OR id=?)",
-        (job_id, job_id),
+        "WHERE state IN ('queued','running') AND (? IS NULL OR id=?) AND (? IS NULL OR task=?)",
+        (job_id, job_id, task_id, task_id),
     ):
         current = process_identity(row["pid"]) if row["pid"] else None
         lost = (row["state"] == "queued" and time.time() - row["created"] > 45) or (
@@ -104,6 +104,12 @@ CREATE TABLE IF NOT EXISTS events (
  seq INTEGER PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), at TEXT NOT NULL,
  kind TEXT NOT NULL, data TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS task_approvals (
+ id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id),
+ attempt TEXT NOT NULL REFERENCES attempts(id),
+ method TEXT NOT NULL, details TEXT NOT NULL, decision TEXT, content TEXT, options TEXT
+);
+CREATE INDEX IF NOT EXISTS task_approval_task ON task_approvals(task);
 CREATE INDEX IF NOT EXISTS task_events ON events(task,seq);
 CREATE TABLE IF NOT EXISTS project_jobs (
  id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id),
@@ -146,6 +152,9 @@ class TaskStore:
         with self.transaction() as db:
             db.executescript(DDL)
         with self.transaction() as db:
+            columns = db.execute("PRAGMA table_info(task_approvals)")
+            if "options" not in {r["name"] for r in columns}:
+                db.execute("ALTER TABLE task_approvals ADD COLUMN options TEXT")
             if not db.execute("SELECT 1 FROM meta WHERE key='legacy-v1'").fetchone():
                 if self.legacy and self.legacy.exists():
                     for r in CodexSessionStore(self.legacy).list():
@@ -267,27 +276,6 @@ class TaskStore:
         a = db.execute("SELECT * FROM attempts WHERE id=?", (t["attempt"],)).fetchone()
         scope = json.loads(t["scope"])
         orca = {}
-        if "git_init_branch" in scope:
-            receipt = db.execute(
-                "SELECT 1 FROM events WHERE task=? AND kind='project_command' "
-                "AND json_extract(data,'$.operation')='git_init' "
-                "AND json_extract(data,'$.reviewed')=1 "
-                "AND json_extract(data,'$.review_id') IS NOT NULL "
-                "AND json_extract(data,'$.succeeded')=1 LIMIT 1",
-                (t["id"],),
-            ).fetchone()
-            scope["initialized"] = True if receipt else None
-            if not receipt and t["state"] in {"failed", "cancelled", "abandoned", "succeeded"}:
-                # A stopped worker may have installed .git before it could log
-                # the receipt. Only a task with no approved init was unable to publish.
-                approved = db.execute(
-                    "SELECT 1 FROM events WHERE task=? AND kind='review_completed' "
-                    "AND json_extract(data,'$.operation')='git_init' "
-                    "AND json_extract(data,'$.status')='approved' LIMIT 1",
-                    (t["id"],),
-                ).fetchone()
-                if not approved:
-                    scope["initialized"] = False
         if scope.get("backend") == "orca":
             row = db.execute(
                 "SELECT receipt,completion,output IS NOT NULL AS has_output,"
@@ -316,6 +304,16 @@ class TaskStore:
             "task_id": t["id"],
             "bridge_session_id": t["session"],
             "codex_session_id": t["native"],
+            "pending_approvals": [
+                {"approval_id": row["id"], "method": row["method"], "summary": row["summary"]}
+                for row in db.execute(
+                    "SELECT id,method,substr(details,1,2000) AS summary FROM task_approvals "
+                    "WHERE task=? AND decision IS NULL",
+                    (t["id"],),
+                )
+            ]
+            if t["state"] == "running"
+            else [],
             "project_job_ids": [
                 r[0]
                 for r in db.execute(
@@ -369,6 +367,7 @@ class TaskStore:
         existing,
         scope_for,
         check,
+        check_record,
         prompt,
         deadline,
         native=None,
@@ -385,10 +384,10 @@ class TaskStore:
                 if old["signature"] != sig:
                     raise TaskError("Idempotency key conflicts with different parameters")
                 s = self.session(db, old["session"], owner)
-                check(json.loads(s["scope"]))
+                check_record(s, inspect=True)
                 if old["task"]:
                     t = self.task(db, old["task"], owner)
-                    check(json.loads(t["scope"]))
+                    check_record(t, inspect=True)
                     result = self.view(db, t)
                 else:
                     result = self.session_view(db, s)
@@ -401,6 +400,8 @@ class TaskStore:
                 )
                 return result
             s = self.session(db, existing, owner) if existing else None
+            if s:
+                check_record(s, inspect=True)
             scope = scope_for(json.loads(s["scope"]) if s else None)
             check(scope)
             when = now()
@@ -506,7 +507,8 @@ class TaskStore:
     def finish(self, db, t, state, *, reason=None, result=None):
         if t["state"] in TERMINAL and t["state"] != "interrupted":
             return
-        if json.loads(t["scope"]).get("approval_mode") == "auto_review":
+        db.execute("DELETE FROM task_approvals WHERE task=?", (t["id"],))
+        if t["attempt"]:
             pending = {}
             for event in db.execute(
                 "SELECT kind,data FROM events WHERE task=? AND kind IN "

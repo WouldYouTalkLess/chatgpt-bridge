@@ -1,34 +1,23 @@
 """Short MCP task operations, their validation models and advertised capabilities."""
 
-from typing import Annotated, Literal
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .config import ApprovalMode
+from .config import ToolProfile
+from .history_tools import HISTORY_TOOLS
 
 Key = Annotated[str, Field(min_length=1, max_length=160)]
 ID = Annotated[str, Field(min_length=1, max_length=96)]
 PathArg = Annotated[str, Field(min_length=1, max_length=4096)]
 Prompt = Annotated[str, Field(min_length=1, max_length=20000)]
-Level = Literal["read_only", "local_file_write", "repo_edit", "shell_command"]
-Sandbox = Literal["read_only", "workspace_write"]
 
 
 class Inputs(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class Scope(Inputs):
-    approval_mode: ApprovalMode | None = Field(
-        None,
-        description="Omit for the project default. Existing sessions retain their mode.",
-    )
-    permission_level: Level | None = None
-    sandbox_mode: Sandbox | None = None
-    target_paths: list[PathArg] | None = Field(None, max_length=32)
-
-
-class SubmitOptions(Scope):
+class SubmitOptions(Inputs):
     model: str | None = Field(
         None,
         min_length=1,
@@ -83,10 +72,9 @@ class Delegate(SubmitOptions):
 class Run(SubmitOptions):
     prompt: Prompt
     cwd: PathArg
-    sandbox_mode: Sandbox = "read_only"
 
 
-class Import(Scope):
+class Import(Inputs):
     cwd: PathArg
     codex_session_id: ID
     idempotency_key: Key
@@ -199,7 +187,8 @@ TOOLS = {
     "codex_task_status": (
         TaskId,
         "Get task status",
-        "Return the current state, timestamps and attempt ID immediately. An interrupted "
+        "Return the current state, timestamps, attempt ID and pending_approvals. The experiment "
+        "card can show progress and collect one-time human decisions. An interrupted "
         "attempt requires local review.",
     ),
     "codex_task_events": (
@@ -250,7 +239,9 @@ TOOLS = {
         Delegate,
         "Delegate a project task",
         "Submit one user-authorized local project task. Returns a durable receipt "
-        "immediately. Use the same key on retry and codex_task_result for final text.",
+        "immediately. Use the same key on retry and codex_task_result for final text. "
+        "For background experiments, check project_job_status for started_at before reporting "
+        "that a job has started.",
     ),
     "codex_task_run": (
         Run,
@@ -328,3 +319,38 @@ def definitions():
                 "additionalProperties": True,
             }
     return result
+
+
+def visible_tool_names(
+    enable_codex_tasks: bool,
+    *,
+    tool_profile: ToolProfile = "full",
+    history_enabled: bool = False,
+    local_grant_admin: bool = False,
+    orca_enabled: bool = False,
+    directory_grants_enabled: bool = False,
+) -> set[str]:
+    """Return the tool names visible to ChatGPT for the selected profile."""
+
+    names = {"bridge_status"}
+    if tool_profile == "full":
+        names.update(
+            {
+                "set_bridge_mode",
+                "grant_path",
+                "revoke_grant",
+                "list_grants",
+                "search_files",
+                "read_file",
+                "write_file",
+            }
+        )
+        if directory_grants_enabled:
+            names.add("grant_directory")
+    if enable_codex_tasks:
+        names.update(task_names(tool_profile, orca_enabled))
+    if local_grant_admin:
+        names.difference_update({"set_bridge_mode", "grant_path", "revoke_grant"})
+    if history_enabled:
+        names.update(HISTORY_TOOLS)
+    return names

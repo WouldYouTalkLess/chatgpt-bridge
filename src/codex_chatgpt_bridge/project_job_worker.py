@@ -11,7 +11,6 @@ from pathlib import Path
 
 from .config import load_config
 from .gateway import LocalGateway
-from .git_operation import direct_git
 from .project_command import spawn_project_command
 from .project_jobs import LOG_LIMIT, lookup
 from .task_mounts import MountTargets
@@ -93,8 +92,8 @@ async def supervise(gateway, job_id):
         task = store.task(db, row["task"])
     permissions = json.loads(row["permissions"])
     root = Path(json.loads(task["scope"])["cwd"])
-    proc = drain = None
     mounts = MountTargets()
+    proc = drain = None
     state, reason, code = "interrupted", "Supervisor stopped before confirming the outcome", None
     try:
         while True:
@@ -111,13 +110,8 @@ async def supervise(gateway, job_id):
                 raise TaskError("Project permissions changed during the job")
             if proc is None:
                 argv = json.loads(row["argv"])
-                effective = dict(permissions)
-                direct = direct_git(argv, effective["policy"])
-                if direct:
-                    argv, effective["policy"] = direct
-                    effective.update(network_access=False, private_network_access=False)
-                mounts.prepare(effective["policy"])
-                proc = await spawn_project_command(root=root, argv=argv, **effective)
+                mounts.prepare({str(root): "write"})
+                proc = await spawn_project_command(root=root, argv=argv, **permissions)
                 drain = asyncio.create_task(JobOutput(store, job_id).drain(proc.stdout))
             if drain.done():
                 drain.result()

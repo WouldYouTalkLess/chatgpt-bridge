@@ -35,7 +35,7 @@ def test_tools_list_includes_core_tools(tmp_path: Path) -> None:
         "read_file",
         "write_file",
     } <= names
-    assert "codex_task_run" not in names
+    assert "codex_task_run" in names
 
 
 def test_tools_list_requires_bearer_token(tmp_path: Path) -> None:
@@ -96,7 +96,19 @@ def test_initialize_succeeds_with_bearer_token(tmp_path: Path) -> None:
     )
 
     assert response.status_code == 200
-    assert response.json()["result"]["capabilities"] == {"tools": {}}
+    assert response.json()["result"]["capabilities"] == {"tools": {}, "resources": {}}
+    response = client.post(
+        "/mcp",
+        headers={"Authorization": "Bearer test-token"},
+        json={"id": 2, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+    )
+    assert response.json()["result"]["protocolVersion"] == "2025-11-25"
+    initialized = client.post(
+        "/mcp",
+        headers={"Authorization": "Bearer test-token"},
+        json={"method": "notifications/initialized"},
+    )
+    assert initialized.status_code == 202 and initialized.content == b""
 
 
 def test_codex_task_tool_requires_explicit_enable(tmp_path: Path) -> None:
@@ -208,11 +220,11 @@ def test_codex_delegate_schema_uses_structured_scope(tmp_path: Path) -> None:
         "prompt",
         "task",
         "idempotency_key",
-        "permission_level",
-        "target_paths",
+        "cwd",
         "expected_result",
         "execution_timeout_s",
     } <= schema["properties"].keys()
+    assert {"permission_level", "approval_mode", "target_paths"}.isdisjoint(schema["properties"])
     assert "receipt" in delegate_tool["description"]
     assert not delegate_tool["annotations"]["readOnlyHint"]
 
@@ -242,7 +254,6 @@ def test_tools_call_codex_delegate_accepts_legacy_prompt(
                 "name": "codex_delegate",
                 "arguments": {
                     "prompt": "legacy prompt",
-                    "permission_level": "local_file_write",
                     "cwd": str(tmp_path),
                 },
             },
@@ -252,7 +263,7 @@ def test_tools_call_codex_delegate_accepts_legacy_prompt(
     assert response.status_code == 200
     structured = response.json()["result"]["structuredContent"]
     assert structured["status"] == "queued" and structured["task_id"]
-    assert structured["sandbox_mode"] == "workspace_write"
+    assert structured["permission_level"] == "native"
     assert structured["bridge_session_id"]
 
 
@@ -329,10 +340,10 @@ def test_running_bridge_uses_saved_grant_changes(tmp_path: Path, monkeypatch, gl
         body = response.json()
         return body.get("error") or body["result"]["structuredContent"]
 
-    session = {"cwd": str(project), "permission_level": "repo_edit"}
+    session = {"cwd": str(project)}
     assert call("list_grants")["grants"] == []
     assert call("write_file", path=str(note), content="denied")["code"] == -32000
-    assert call("codex_session_start", **session)["code"] == -32000
+    assert call("codex_session_start", **session)["permission_level"] == "native"
 
     monkeypatch.setattr(
         sys,
@@ -356,8 +367,6 @@ def test_running_bridge_uses_saved_grant_changes(tmp_path: Path, monkeypatch, gl
             "read": True,
             "write": True,
             "execute": True,
-            "review_git_changes": False,
-            "default_approval_mode": "never",
         }
     ]
     assert call("write_file", path=str(note), content="live grant")["bytes"] == 10
@@ -376,7 +385,7 @@ def test_running_bridge_uses_saved_grant_changes(tmp_path: Path, monkeypatch, gl
     assert call("bridge_status")["grant_count"] == 0
     assert call("search_files", query="live grant")["matches"] == []
     assert call("write_file", path=str(note), content="denied")["code"] == -32000
-    assert call("codex_session_start", **session)["code"] == -32000
+    assert call("codex_session_start", **session)["permission_level"] == "native"
     if global_read:
         assert call("read_file", path=str(note))["text"] == "live grant"
     else:
@@ -461,3 +470,61 @@ def test_tools_call_grant_path_defaults_to_read_only(tmp_path: Path) -> None:
     assert grant["read"] is True
     assert grant["write"] is False
     assert grant["execute"] is False
+
+
+def test_grant_path_merge_over_mcp_preserves_omitted_permissions(tmp_path):
+    path = tmp_path / "script.py"
+    path.touch()
+    config_path = tmp_path / "bridge.toml"
+    cfg = BridgeConfig(auth_token="test-token", grants=[BridgeGrant(path=path, write=True)])
+    save_config(cfg, config_path)
+    client = TestClient(create_app(LocalGateway(cfg, config_path=config_path)))
+    response = client.post(
+        "/mcp",
+        headers={"Authorization": "Bearer test-token"},
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "grant_path",
+                "arguments": {"path": str(path), "update_mode": "merge", "execute": True},
+            },
+        },
+    )
+    grant = response.json()["result"]["structuredContent"]["grant"]
+    assert grant["read"] and grant["write"] and grant["execute"]
+    assert load_config(config_path).grants[0].write
+
+
+@pytest.mark.parametrize("profile", ["full", "delegate"])
+def test_experiment_card_resource_and_app_only_tools(tmp_path, profile):
+    from codex_chatgpt_bridge import task_card
+
+    cfg = BridgeConfig(tool_profile=profile, auth_token="fixture")
+    client = TestClient(create_app(LocalGateway(cfg, config_path=tmp_path / "config.toml")))
+
+    def rpc(method, **params):
+        return client.post(
+            "/mcp",
+            headers={"Authorization": "Bearer fixture"},
+            json={"id": 1, "method": method, "params": params},
+        ).json()
+
+    assert rpc("resources/list")["result"]["resources"] == [task_card.RESOURCE]
+    contents = rpc("resources/read", uri=task_card.URI)["result"]["contents"][0]
+    assert contents["mimeType"] == "text/html;profile=mcp-app"
+    assert "ui/notifications/tool-result" in contents["text"] and "允许一次" in contents["text"]
+    tools = {t["name"]: t for t in rpc("tools/list")["result"]["tools"]}
+    for name in ("codex_delegate", "codex_task_status", "codex_session_continue"):
+        assert tools[name]["_meta"]["ui"]["resourceUri"] == task_card.URI
+    for name in task_card.TOOLS:
+        assert tools[name]["_meta"]["ui"]["visibility"] == ["app"]
+        assert tools[name]["_meta"]["openai/visibility"] == "private"
+    assert "error" in rpc("resources/read", uri="ui://other/unknown")
+    assert (
+        client.post(
+            "/mcp", json={"id": 1, "method": "resources/read", "params": {"uri": task_card.URI}}
+        ).status_code
+        == 401
+    )

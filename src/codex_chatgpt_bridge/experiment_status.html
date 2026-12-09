@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>实验状态</title>
+<style>
+:root { color-scheme:light dark; font:14px/1.5 system-ui,sans-serif; --muted:#596669; --line:#d6dede; --ok:#066755; --attention:#8a4b09 }
+@media(prefers-color-scheme:dark){:root{--muted:#b4bebe;--line:#414f4d;--ok:#83d9bc;--attention:#f4bd76}}
+* { box-sizing:border-box }
+body { margin:0; padding:16px; color:CanvasText; background:Canvas }
+h2,h3,p { margin:0 } h2 { font-size:17px } h3 { font-size:14px }
+header,.actions { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap }
+#status { font-weight:650; color:var(--ok) } #status.waiting { color:var(--attention) }
+small,.sub { color:var(--muted); overflow-wrap:anywhere } .sub { font-size:13px }
+section,article { border-top:1px solid var(--line); margin-top:12px; padding-top:12px }
+pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:17em; overflow:auto; font:13px/1.5 ui-monospace,monospace }
+textarea { display:block; width:100%; min-height:4em; margin:4px 0 8px; font:inherit }
+.actions { justify-content:flex-start } button { cursor:pointer; border-radius:7px; padding:6px 12px; font:inherit; border:1px solid var(--line); background:Canvas; color:CanvasText }
+button.primary { background:#086753; color:white; border-color:#086753 } button:disabled { opacity:.55; cursor:default }
+#notice:not(:empty) { margin-top:10px; color:var(--attention) } #error:not(:empty) { margin-top:6px }
+</style>
+<header><h2>实验状态</h2><span id="status" role="status">正在连接…</span></header>
+<small id="task"></small><p id="error"></p>
+<div id="approvals"></div><div id="jobs"></div>
+<p id="notice" role="status"></p>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+function node(tag, text, cls) {
+  const el = document.createElement(tag);
+  if (text != null) el.textContent = text;
+  if (cls) el.className = cls;
+  return el;
+}
+const taskLabels = {queued:"委托已排队", starting:"正在启动委托", running:"委托执行中",
+  cancelling:"正在取消委托", succeeded:"委托已完成", failed:"委托失败",
+  cancelled:"委托已取消", interrupted:"委托已中断", abandoned:"委托已结束"};
+const jobLabels = {queued:"作业已登记，等待启动", running:"作业运行中", succeeded:"作业已完成",
+  failed:"作业失败", cancelled:"作业已取消", timed_out:"作业超时", interrupted:"作业已中断"};
+const types = {command:"执行命令", file_change:"修改文件", permissions:"申请权限", mcp:"工具请求"};
+const rpc = new Map();
+let sequence = 0, revision = 0, card = null, busy = false, deciding = false;
+let timer, lastApprovals, lastJobs, watch = true;
+const post = message => window.parent.postMessage({jsonrpc:"2.0", ...message}, "*");
+function request(method, params) {
+  const id = ++sequence;
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => { rpc.delete(id); reject(new Error("主机响应超时")); }, 15000);
+    rpc.set(id, message => {
+      clearTimeout(timeout);
+      if (message.error) reject(new Error(message.error.message));
+      else resolve(message.result);
+    });
+    post({id, method, params});
+  });
+}
+function schedule(delay = 3500) {
+  clearTimeout(timer);
+  if (card && watch && !document.hidden) timer = setTimeout(() => update(), delay);
+}
+function renderApproval(a) {
+  const section = node("section");
+  section.append(node("h3", "需要确认 · " + (types[a.type] || a.type)));
+  section.append(node("pre", a.details));
+  const form = node("textarea");
+  if (a.form) {
+    const label = node("label", "表单答复（JSON 对象）");
+    label.append(form);
+    form.placeholder = "{}";
+    section.append(label);
+  }
+  const actions = node("div", null, "actions");
+  function button(text, decision) {
+    const button = node("button", text, decision === "allow" ? "primary" : "");
+    button.type = "button";
+    button.addEventListener("click", () => {
+      let content = null;
+      if (a.form && decision === "allow") {
+        try {
+          content = JSON.parse(form.value.trim() || "{}");
+          if (!content || Array.isArray(content) || typeof content !== "object") throw new Error();
+        } catch {
+          $("notice").textContent = "请填写有效的 JSON 对象后再允许。";
+          return;
+        }
+      }
+      update({approval_id:a.id, decision, content});
+    });
+    actions.append(button);
+  }
+  if (a.allow) button("允许一次", "allow");
+  if (a.deny) button("拒绝", "deny");
+  section.append(actions);
+  return section;
+}
+function render(v) {
+  const waiting = v.approvals.length > 0;
+  $("status").textContent = waiting ? "等待你确认" : (taskLabels[v.status] || v.status);
+  $("status").className = waiting ? "waiting" : "";
+  $("error").textContent = v.error || "";
+  const approvals = JSON.stringify(v.approvals);
+  if (approvals !== lastApprovals) {
+    $("approvals").replaceChildren(...v.approvals.map(renderApproval));
+    lastApprovals = approvals;
+  }
+  const jobs = JSON.stringify(v.jobs);
+  if (jobs !== lastJobs) {
+    $("jobs").replaceChildren(...v.jobs.map(j => {
+      const section = node("article");
+      section.append(node("h3", jobLabels[j.status] || j.status), node("small", "作业 " + j.job_id));
+      if (j.started_at) {
+        const time = node("time", new Date(j.started_at).toLocaleString());
+        time.dateTime = j.started_at;
+        const line = node("p", "作业进程启动时间 ", "sub");
+        line.append(time);
+        section.append(line);
+      }
+      if (j.exit_code != null) section.append(node("p", "退出码 " + j.exit_code, "sub"));
+      if (j.error) section.append(node("p", j.error));
+      return section;
+    }));
+    lastJobs = jobs;
+  }
+  watch = v.watch;
+}
+async function update(answer) {
+  if (!card || deciding || (!answer && (busy || document.hidden))) return;
+  const current = ++revision;
+  deciding = Boolean(answer);
+  clearTimeout(timer);
+  busy = true;
+  if (answer) document.querySelectorAll("button").forEach(b => b.disabled = true);
+  const bound = card;
+  try {
+    const result = await request("tools/call", {
+      name:answer ? "experiment_card_decide" : "experiment_card_refresh",
+      arguments:{...bound, ...answer}
+    });
+    if (current !== revision || bound !== card) return;
+    if (result.isError || result.structuredContent?.task_id !== bound.task_id) {
+      throw new Error(result.content?.[0]?.text || "无法读取当前任务");
+    }
+    render(result.structuredContent);
+    $("notice").textContent = answer ? (answer.decision === "allow" ? "已允许一次。" : "已拒绝。") : "";
+  } catch (err) {
+    if (bound === card && current === revision) {
+      $("notice").textContent = (answer ? "请核对最新状态，答复未获确认。" : "状态刷新失败，稍后重试。") + " " + err.message;
+    }
+  } finally {
+    if (current === revision) {
+      busy = deciding = false;
+      document.querySelectorAll("button").forEach(b => b.disabled = false);
+      schedule(bound === card ? 3500 : 0);
+    }
+  }
+}
+window.addEventListener("message", event => {
+  if (event.source !== window.parent || event.data?.jsonrpc !== "2.0") return;
+  const m = event.data;
+  if (rpc.has(m.id) && !m.method) {
+    const reply = rpc.get(m.id);
+    rpc.delete(m.id);
+    reply(m);
+  } else if (m.method === "ui/notifications/tool-result") {
+    const output = m.params?.structuredContent;
+    const token = m.params?._meta?.experimentCardKey;
+    if (!output?.task_id || !token) {
+      $("status").textContent = output?.bridge_session_id ? "会话已创建，等待提交任务" : "暂无任务状态";
+      return;
+    }
+    if (card?.task_id !== output.task_id || card.card_key !== token) {
+      card = {task_id:output.task_id, card_key:token};
+      $("task").textContent = "任务 " + output.task_id;
+      $("approvals").replaceChildren();
+      $("jobs").replaceChildren();
+      lastApprovals = lastJobs = null;
+      watch = true;
+    }
+    schedule(0);
+  } else if (m.method === "ui/resource-teardown") {
+    clearTimeout(timer);
+    card = null;
+    post({id:m.id, result:{}});
+  }
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) clearTimeout(timer);
+  else update();
+});
+request("ui/initialize", {
+  appInfo:{name:"bridge-experiment-status", version:"1.0.0"}, appCapabilities:{},
+  protocolVersion:"2026-01-26"
+}).then(() => {
+  post({method:"ui/notifications/initialized", params:{}});
+  new ResizeObserver(() => post({method:"ui/notifications/size-changed",
+    params:{height:Math.ceil(document.body.getBoundingClientRect().height)}})).observe(document.body);
+}).catch(() => { $("status").textContent = "请在对话中查询任务状态"; });
+</script>
+</html>

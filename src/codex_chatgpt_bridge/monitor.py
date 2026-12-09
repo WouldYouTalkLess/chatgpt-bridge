@@ -13,7 +13,6 @@ from . import __version__
 from .config import load_config
 from .history_text import HistoryText
 from .project_jobs import iso
-from .task_policy import review_project
 from .task_store import DEFAULT_OWNER, TERMINAL, TaskError, canonical, now
 
 MONITOR_PATH = "/monitor/overview"
@@ -162,7 +161,7 @@ def monitor_overview(gateway, cfg):
     def labels(row, scope):
         if row["id"] not in task_labels:
             root = Path(scope["cwd"])
-            grant = review_project(cfg, root)
+            grant = cfg.grant_for(root)
             project = short_title(grant.name if grant and grant.name else root.name, redact)
             title = short_title(row["title"], redact) or short_title(row["prompt"], redact)
             task_labels[row["id"]] = (title or f"Task {row['id'][:8]}", project)

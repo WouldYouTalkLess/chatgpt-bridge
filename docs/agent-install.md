@@ -19,8 +19,8 @@ When acting as the installing agent, do not stop after the package and service a
 1. The local CLI is installed.
 2. The local config exists.
 3. The local service is running.
-4. The user has been asked which local project or folders ChatGPT may access.
-5. The requested grants have been added.
+4. If the user needs direct file tools, the requested files and folders have been identified.
+5. Any requested direct-file or Orca grants have been added. Codex delegation works with the local project settings.
 6. The ChatGPT web connector has been created or a clear browser-access blocker has been reported.
 7. If ChatGPT web cannot reach localhost directly, a stable HTTPS tunnel has been configured.
 8. The connector has been verified by calling `list_grants` or `bridge_status`, or the user has been given the exact remaining manual step if automation is unavailable.
@@ -32,8 +32,8 @@ When acting as the installing agent, do not stop after the package and service a
 3. Use Python 3.11 or newer.
 4. Run `codex-chatgpt-bridge init`.
 5. Install the local service if the OS supports it.
-6. Ask the user which folders or projects ChatGPT should be able to access.
-7. For each folder, ask whether it should be read-only, read/write, or read/write/execute.
+6. For a delegation-only install, continue to service startup. For direct file access, identify the requested folders.
+7. For direct file tools, use the requested read or write access. Orca dispatch also requires an execute grant in restricted mode.
 8. Add only the grants the user explicitly chose.
 9. Start the bridge with `codex-chatgpt-bridge run` or the installed service.
 10. If ChatGPT cannot reach localhost directly, use a stable HTTPS tunnel. Prefer OpenAI
@@ -73,12 +73,12 @@ Run these mode/profile commands after install, reinstall, `init`, or any config 
 assume the service is still in delegate mode until `bridge_status` proves it.
 
 1. Run `codex-chatgpt-bridge set-mode full_delegate`.
-2. Run `codex-chatgpt-bridge enable-codex-tasks`.
+2. Check `bridge_status.codex_tasks_enabled`. New configurations enable delegation. Retain an existing explicit opt-out unless the user requests delegation.
 3. Run `codex-chatgpt-bridge set-tool-profile delegate` when the user wants ChatGPT web to dispatch local Codex as the device agent with minimal repeated MCP approvals.
 4. Restart the local service.
 5. Refresh the existing ChatGPT connector and review the session and task actions.
 6. In a new web chat select the app, call `bridge_status`, and verify the configured trust mode and tools.
-7. Use an explicit project scope and stable idempotency key. Save the returned task and session IDs. Poll events and results, then reuse the session for follow-ups. [Durable task API and recovery](durable-tasks.md)
+7. Use the existing project’s absolute directory and stable idempotency key. Save the returned task and session IDs. Poll events and results, then reuse the session for follow-ups. [Durable task API and recovery](durable-tasks.md)
 
 ## ChatGPT Developer Mode Notes
 

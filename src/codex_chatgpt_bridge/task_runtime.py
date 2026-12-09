@@ -34,7 +34,8 @@ class AttemptSink:
         return policy
 
     async def start_project_job(self, args, runner):
-        permissions = {"policy": self.filesystem(), **runner}
+        self.filesystem()
+        permissions = runner
         if self.runtime.start_job is None:
             raise TaskError("Durable project jobs are unavailable")
         return await asyncio.to_thread(self.runtime.start_job, self.task, args, permissions)
@@ -44,34 +45,6 @@ class AttemptSink:
         if self.runtime.query_job is None:
             raise TaskError("Durable project job queries are unavailable")
         return await asyncio.to_thread(self.runtime.query_job, self.task, operation, args, policy)
-
-    def reviewed_filesystem(self, path):
-        self.filesystem()
-        return self.runtime.authorize(self.task, review_path=path)
-
-    def reviewed_git(self, args, *, locked=False):
-        self.filesystem()
-        with self.store.transaction(False) as db:
-            t = self.store.task(db, self.task["id"])
-            if t["state"] != "running" or t["attempt"] != self.task["attempt"]:
-                raise StopRequested("Reviewed Git action requires its owning running task")
-        return self.runtime.authorize(self.task, git_change=args, locked=locked)
-
-    def inspect_git_transaction(self, args):
-        self.filesystem()
-        with self.store.transaction(False) as db:
-            t = self.store.task(db, self.task["id"])
-            if t["state"] != "running" or t["attempt"] != self.task["attempt"]:
-                raise StopRequested("Git inspection requires its owning running task")
-        return self.runtime.authorize(self.task, git_inspection=args)
-
-    def reviewed_file(self, args):
-        self.filesystem()
-        with self.store.transaction() as db:
-            t = self.store.task(db, self.task["id"])
-            if t["state"] != "running" or t["attempt"] != self.task["attempt"]:
-                raise StopRequested("Reviewed file operation no longer owns a running task")
-        return self.runtime.authorize(self.task, file_change=args)
 
     def process_started(self, pid):
         with self.store.transaction() as db:

@@ -9,7 +9,7 @@ import pytest
 
 from codex_chatgpt_bridge.config import BridgeConfig, BridgeGrant
 from codex_chatgpt_bridge.task_mounts import MountTargets
-from codex_chatgpt_bridge.task_policy import authorize, scope_for
+from codex_chatgpt_bridge.task_policy import authorize, orca_scope
 from codex_chatgpt_bridge.task_store import TaskError
 from codex_chatgpt_bridge.task_worker import AppWorker, rpc_rejection
 
@@ -22,12 +22,14 @@ def test_real_workspace_mounts(tmp_path):
     project.mkdir()
     (project / ".codex").mkdir()
     (project / ".codex" / "private").write_text("fixture")
+    (project / ".env").write_text("fixture")
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
     neighbor = tmp_path / "neighbor"
     neighbor.mkdir()
     cfg = BridgeConfig(
         enable_codex_tasks=True, grants=[BridgeGrant(path=project, write=True, execute=True)]
     )
-    fs = authorize(cfg, scope_for(None, cwd=str(project), sandbox_mode="workspace_write"))
+    fs = authorize(cfg, orca_scope(str(project)))
     binary = str(Path(shutil.which("codex")).resolve())
     fs[binary] = "read"
     conf = (
@@ -47,6 +49,7 @@ def test_real_workspace_mounts(tmp_path):
             done
             if (printf bad > .config/gh) 2>/dev/null; then exit 25; fi
             if cat .codex/private >/dev/null 2>&1; then exit 23; fi
+            if cat .env >/dev/null 2>&1; then exit 26; fi
             if (printf bad > "$1/file") 2>/dev/null; then exit 24; fi
         """
         result = subprocess.run(
@@ -74,12 +77,16 @@ def test_real_workspace_mounts(tmp_path):
             timeout=20,
         )
         assert result.returncode == 0, result.stderr
+        visible = subprocess.check_output(
+            ["git", "-C", str(project), "ls-files", "--others"], text=True
+        ).splitlines()
+        assert visible == [".codex/private", ".env", "ordinary"]
         assert (project / "ordinary").read_text() == "OK"
         assert not (neighbor / "file").exists()
     finally:
         worker.mount_targets.close()
     assert not (project / ".agents").exists() and not (project / ".aws").exists()
-    assert sorted(p.name for p in project.iterdir()) == [".codex", "ordinary"]
+    assert sorted(p.name for p in project.iterdir()) == [".codex", ".env", ".git", "ordinary"]
     assert (project / ".codex" / "private").read_text() == "fixture"
 
 
@@ -125,9 +132,7 @@ def test_arbitrary_writable_subdirectories_own_git_mount_placeholders(tmp_path):
     cfg = BridgeConfig(
         enable_codex_tasks=True, grants=[BridgeGrant(path=project, write=True, execute=True)]
     )
-    scope = scope_for(
-        None, cwd=str(project), permission_level="repo_edit", target_paths=[str(p) for p in targets]
-    )
+    scope = {**orca_scope(str(project)), "target_paths": [str(p) for p in targets]}
     policy = authorize(cfg, scope)
     for target in targets:
         assert policy[str(target / ".git")] == "read"
@@ -146,12 +151,7 @@ def test_arbitrary_writable_subdirectories_own_git_mount_placeholders(tmp_path):
     with pytest.raises(TaskError, match="Git metadata is read-only"):
         authorize(
             cfg,
-            scope_for(
-                None,
-                cwd=str(project),
-                permission_level="repo_edit",
-                target_paths=[str(targets[0] / ".git")],
-            ),
+            {**orca_scope(str(project)), "target_paths": [str(targets[0] / ".git")]},
         )
 
 
@@ -198,12 +198,7 @@ def test_real_scoped_mounts_cleanup_all_writable_subdirectories(tmp_path):
     )
     policy = authorize(
         cfg,
-        scope_for(
-            None,
-            cwd=str(project),
-            permission_level="repo_edit",
-            target_paths=[str(p) for p in targets],
-        ),
+        {**orca_scope(str(project)), "target_paths": [str(p) for p in targets]},
     )
     binary = str(Path(os.getenv("BRIDGE_TEST_CODEX") or shutil.which("codex")).resolve())
     policy[binary] = "read"

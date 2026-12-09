@@ -6,7 +6,7 @@ It is for people who want the ChatGPT web experience to act as the researcher, p
 
 This is an unofficial local-first bridge. It is not an OpenAI API wrapper, and it does not move your project into a remote sandbox.
 
-> Alpha status: the default mode is intentionally conservative. No local files are exposed until the user grants folders or explicitly enables full delegate mode.
+> New installations enable authenticated Codex delegation with local project settings. Direct MCP file tools start with an empty grant list.
 
 ## What It Can Do
 
@@ -65,7 +65,6 @@ Create config and start the bridge:
 
 ```bash
 codex-chatgpt-bridge init
-codex-chatgpt-bridge grant ~/Projects/my-app --name my-app
 codex-chatgpt-bridge run
 ```
 
@@ -138,7 +137,7 @@ Ask ChatGPT web to review local code and delegate fixes:
 Ask ChatGPT web to use Codex as a local device agent:
 
 ```text
-@Codex ChatGPT Bridge call codex_delegate with permission_level=repo_edit.
+@Codex ChatGPT Bridge call codex_delegate with cwd set to my project directory.
 Task: update the CLI help text, add tests, and run the test suite.
 Expected result: tests pass and the diff contains only the requested change.
 ```
@@ -180,96 +179,34 @@ Existing deployments can use the legacy stdio transport through
 `orca_mcp_command`. New submissions use `orca_cli_command` when both are configured.
 Keep the old transport available while legacy tasks are still running.
 
-## Modes
+## Delegation and file access
 
-### Restricted Mode
+An authenticated `codex_delegate` call takes the existing project's absolute `cwd` and a `task`. Supply `expected_result` for review criteria and a stable `idempotency_key` for retries. The service starts the configured local Codex executable in that directory. Codex resolves filesystem access (including external data and `/tmp`), network, tools, and the approval policy using the service account's Codex configuration. Git uses the actual working tree and its native locks. A new Bridge installation enables delegation. An explicit `enable_codex_tasks = false` disables it.
 
-Restricted mode is the default. ChatGPT can only access folders the user grants:
+New and resumed delegations default to Codex Auto-review for eligible approval requests. Explicit local reviewer settings and administrator requirements take precedence. The experiment card on the task receipt refreshes while open. It shows the delegation and each background job separately. When Codex requests a human decision, inspect the operation in the card and click allow once or deny. Reopen it using `codex_task_status` and the task ID. On clients without card support, the host CLI accepts `codex-chatgpt-bridge review APPROVAL_ID`. The task waits for that decision within its execution deadline. Sessions created with a retired Bridge permission profile retain their recorded results. Start a fresh delegation to use the native settings.
+
+### Direct MCP file tools
+
+With the default `restricted` mode, grant access when ChatGPT needs to use `read_file`, `search_files` or `write_file` directly:
 
 ```bash
-codex-chatgpt-bridge grant ~/Projects/my-app --name my-app
 codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write
-codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write --execute
 ```
 
-Grant changes in the running service's config file take effect on subsequent tool calls and task permission checks without a service restart. A previously launched process keeps the sandbox it started with.
-
-To let the full-profile MCP connector authorize existing directories from a chat,
-set the allowed roots in the Bridge TOML configuration:
-
-```toml
-directory_grant_roots = ["/srv/projects"]
-```
-
-Then ask ChatGPT to authorize an existing absolute directory within those roots.
-The `grant_directory` tool grants read access. A Git repository is not required.
-Request write and execute explicitly (execute is needed for local Codex
-dispatch). To permit individually reviewed Git mutations and remote actions, also
-explicitly request `review_git_changes: true` for the canonical primary repository
-directory (or a directory that will be initialized); read, write and execute are
-required. Start a `repo_edit` session with `approval_mode: "auto_review"` for
-these operations. The tool preserves existing project approvals and approval
-defaults, and the current
-`global_read` and `global_file_review` settings continue to apply. Private
-host paths, Git metadata, and directories outside the allowed roots remain protected.
-For a merge, rebase, or cherry-pick that needs several turns, use the durable
-Git transaction mode described in [Durable tasks](docs/durable-tasks.md).
-The former `git_repo_grant_roots` configuration key is accepted for compatibility
-when `directory_grant_roots` is absent; subsequent config saves use the new key.
-An empty list disables new grants through this tool. Refresh the plugin tool
-list to discover the tool after configuring a root.
-
-To initialize a new local Git repository from ChatGPT, first authorize the exact
-directory with read, write and execute permissions, then call `git_init` with
-its absolute path (and optionally `initial_branch`, which defaults to `main`).
-This tool is available in restricted/full-profile mode with configured grant
-roots. It only creates new `.git` metadata in the authorized directory, refuses
-existing metadata, and never stages files, creates a commit, or modifies grants.
-Existing Git mutation and review restrictions remain in effect.
-
-Each grant can allow:
-
-- `read`: search and read files.
-- `write`: write files through bridge tools.
-- `execute`: ask local Codex to work in that directory.
-
-Even inside grants, restricted mode blocks paths that look like secrets, including `.env`, `.ssh`, private keys, certificates, token files, and credential-like names.
-
-### Full Delegate Mode
-
-Full delegate mode is for a trusted personal machine where you explicitly want ChatGPT web to act as the planning brain and local Codex as the local device agent.
-
-```bash
-codex-chatgpt-bridge set-mode full_delegate
-codex-chatgpt-bridge enable-codex-tasks
-codex-chatgpt-bridge set-tool-profile delegate
-```
-
-The existing file tools in `full_delegate` can access paths available to the bridge account. Managed Codex tasks still run inside the requested project permission profile and default to read-only.
-
-Use this only when the connector URL is private and you trust the ChatGPT session that will call it.
-
-Return to safer defaults:
-
-```bash
-codex-chatgpt-bridge set-mode restricted
-codex-chatgpt-bridge set-tool-profile full
-codex-chatgpt-bridge disable-codex-tasks
-```
+`grant_path` manages a file or directory entry. Set `directory_grant_roots = ["/srv/projects"]` to expose `grant_directory` for existing directories within those roots. Directory grants add read access and may add write or execute. Orca uses execute grants. `global_read`, `global_read_exclude` and `conda_read_prefixes` control direct reads. Grant changes apply to subsequent calls. Setting `trust_mode = "full_delegate"` gives direct file tools broad access under the service account. Setting `tool_profile = "delegate"` presents the task-oriented tools to ChatGPT. History and Orca each have their own optional configuration. [Architecture and locking](docs/bridge-simplification.md)
 
 ## Tools
 
 - `bridge_status`: check bridge health and available capabilities.
 - `set_bridge_mode`: switch between restricted grants and full delegate mode.
-- `grant_path`: add a persisted read, write, or execute grant from ChatGPT.
+- `grant_path`: set a grant for a file or directory. The default replaces the exact grant. With `update_mode: "merge"`, omitted permissions are preserved.
 - `grant_directory`: add a persistent grant for an existing directory within locally configured grant roots.
-- `git_init` submits an officially reviewed initialization in an explicitly granted directory. A pending review returns a task ID. Poll `codex_task_status` for the initialization receipt.
 - `revoke_grant`: remove a persisted grant from ChatGPT.
 - `list_grants`: show approved directories and permissions.
 - `search_files`: search readable grants with ripgrep.
 - `read_file`: read a UTF-8 text file inside a readable grant.
 - `write_file`: write text inside a writable grant.
-- `codex_task_run`: ask local Codex to work in an executable grant. Hidden and disabled by default.
+- `codex_task_run`: submit a prompt in the specified local project with the project’s native Codex settings.
 - `codex_delegate`: submit a project task and return its durable receipt.
 - `codex_session_start`: start a persistent local Codex session for project work.
 - `codex_session_continue`: continue a recorded local Codex session.
@@ -329,7 +266,7 @@ pytest
 
 这是一个非官方的 local-first 桥。它不是 OpenAI API 包装器，也不会把你的项目搬到远程沙盒里。
 
-> 当前是 alpha 版本：默认模式非常保守。除非用户授权目录，或明确开启 full delegate，否则不会暴露本地文件。
+> 新安装默认启用已认证的 Codex 委托，沿用本机项目设置。ChatGPT 直接调用文件工具时，初始授权列表为空。
 
 ## 它能做什么
 
@@ -388,7 +325,6 @@ pip install -e ".[dev]"
 
 ```bash
 codex-chatgpt-bridge init
-codex-chatgpt-bridge grant ~/Projects/my-app --name my-app
 codex-chatgpt-bridge run
 ```
 
@@ -461,89 +397,41 @@ codex-chatgpt-bridge tunnel-doctor --url <connector-url> --log <tunnel-log>
 让 ChatGPT 网页端把 Codex 当成本地设备 agent：
 
 ```text
-@Codex ChatGPT Bridge 调用 codex_delegate，permission_level=repo_edit。
+@Codex ChatGPT Bridge 调用 codex_delegate，cwd 填项目的绝对路径。
 任务：更新 CLI help 文案、补测试、运行测试套件。
 预期结果：测试通过，diff 只包含这个请求相关的改动。
 ```
 
 长任务提交后，保存会话和任务 ID。之后可以按任务 ID 查状态、进度和最终结果，在原会话中继续提交下一项工作。[持久任务和完整调用示例](docs/durable-tasks.md)
 
-## 两种模式
+## Codex 委托与文件访问
 
-### Restricted 模式
+已认证的 ChatGPT 调用 `codex_delegate` 时只需传已有项目的绝对目录 `cwd` 和任务 `task`。可用 `expected_result` 指定如何验收，用 `idempotency_key` 在断线后找回同一次提交。Bridge 在该目录启动本机 Codex。项目外数据、`/tmp`、联网、工具、Git 和触发审批的条件都使用服务账号在该目录的 Codex 设置。Git 直接操作工作树并管理自己的索引和引用锁。新配置默认启用 Codex 委托，已有配置中显式设置的 `enable_codex_tasks = false` 继续生效。
 
-Restricted 是默认模式。ChatGPT 只能访问用户授权过的目录：
+新建和续接委托默认使用 Codex 自动审核。本机显式指定的审核方和管理员要求优先。任务回执附带「实验状态」卡片，打开时会刷新委托、待审请求和后台作业。Codex 要求本人确认时，可在卡片查看操作，点击「允许一次」或「拒绝」。之后在原对话按任务号调用 `codex_task_status` 即可重新打开卡片。客户端不支持卡片时，也可在主机运行 `codex-chatgpt-bridge review APPROVAL_ID`。任务在原执行期限内等待。旧 Bridge 权限会话保留记录，切换到原生设置需新建委托。
+
+### ChatGPT 直接使用文件工具
+
+默认 `restricted` 模式下，ChatGPT 直接使用 `read_file`、`search_files` 或 `write_file` 时按文件授权访问。例如：
 
 ```bash
-codex-chatgpt-bridge grant ~/Projects/my-app --name my-app
 codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write
-codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write --execute
 ```
 
-更新运行中服务的配置文件后，后续工具调用和任务权限检查会读取最新的项目授权，无需重启服务。已经启动的进程沿用启动时的沙箱权限。
-
-要在 ChatGPT 对话中通过 MCP 授权普通文件夹或 Git 仓库，在 Bridge TOML 中设置允许授权的目录范围：
-
-```toml
-directory_grant_roots = ["/srv/projects"]
-```
-
-`grant_directory` 接收该范围内已存在目录的绝对路径，默认只读，写入与执行必须明确请求。
-如需允许逐次审批的 Git 写入和远程操作，在主仓库的规范绝对路径（或待初始化目录）上
-显式传入 `review_git_changes: true`，并确保已授权读、写和执行。执行 Git 修改时新建
-`repo_edit`、`approval_mode: "auto_review"` 会话；原审批默认值不变，单次 Git 操作仍需官方审批。
-原有授权和敏感路径保护保持不变。旧配置项 `git_repo_grant_roots` 在新配置项未设置时仍可读取，
-后续保存时自动使用新名称。空列表关闭该工具。
-
-要从 ChatGPT 初始化本地 Git 仓库，先给目标目录明确授予读、写和执行权限，
-再通过 `git_init` 传入绝对路径和可选的 `initial_branch`（默认 `main`）。初始化使用专用 Auto-review 任务。若返回 `task_id`，请用 `codex_task_status` 查询 `initialized`。
-该工具仅在 restricted 模式、full 工具配置且设置了 Grant Root 时提供，
-只创建新的 `.git` 元数据，不重新初始化已有仓库，也不会暂存文件、创建提交或修改授权。
-普通任务对 Git 元数据的只读限制和已有 Git 审批机制保持不变。
-
-每个授权可以包含：
-
-- `read`：搜索和读取文件。
-- `write`：通过 bridge 工具写文件。
-- `execute`：让本地 Codex 在该目录工作。
-
-即使在授权目录内，restricted 模式也会拦截看起来像密钥的路径，例如 `.env`、`.ssh`、私钥、证书、token 文件和 credential 类文件名。
-
-### Full Delegate 模式
-
-Full delegate 用于你信任的个人机器：你明确希望 ChatGPT 网页端做总控大脑，本地 Codex 做本地设备 agent。
-
-```bash
-codex-chatgpt-bridge set-mode full_delegate
-codex-chatgpt-bridge enable-codex-tasks
-codex-chatgpt-bridge set-tool-profile delegate
-```
-
-在 `full_delegate` 下，原有文件工具可以访问本机 bridge 账户可访问的路径。托管 Codex 任务仍使用项目权限配置，默认只读。
-
-只有在 connector URL 保密，并且你信任会调用它的 ChatGPT session 时才使用这个模式。
-
-恢复安全默认值：
-
-```bash
-codex-chatgpt-bridge set-mode restricted
-codex-chatgpt-bridge set-tool-profile full
-codex-chatgpt-bridge disable-codex-tasks
-```
+`grant_path` 管理单个文件或目录条目。`directory_grant_roots = ["/srv/projects"]` 允许对话通过 `grant_directory` 给指定范围内已存在的目录追加授权，默认可读，可追加写入或执行。Orca 使用执行授权。`global_read`、`global_read_exclude` 与 `conda_read_prefixes` 调整直接读取范围。修改授权后，后续文件调用读取最新配置。`trust_mode = "full_delegate"` 可让文件工具使用服务账号的广泛访问权限。`tool_profile = "delegate"` 让 ChatGPT 使用面向任务的工具列表。历史查询与 Orca 各自按需启用。[架构与并发机制](docs/bridge-simplification.md)
 
 ## 可用工具
 
 - `bridge_status`：查看 bridge 健康状态和可用能力。
 - `set_bridge_mode`：在 restricted 和 full delegate 之间切换。
-- `grant_path`：从 ChatGPT 添加持久化读、写或执行授权。
+- `grant_path`：给文件或目录设置授权。默认替换该路径的精确条目。传 `update_mode: "merge"` 可只修改指定的权限字段。
 - `grant_directory`：在本地配置允许的范围内，给已存在的普通文件夹或 Git 仓库添加持久化授权。
-- `git_init`：在明确授予读、写和执行权限的目录中初始化空 Git 仓库。
 - `revoke_grant`：从 ChatGPT 删除持久化授权。
 - `list_grants`：查看已授权目录和权限。
 - `search_files`：用 ripgrep 搜索可读授权目录。
 - `read_file`：读取可读授权目录内的 UTF-8 文本文件。
 - `write_file`：写入可写授权目录内的文本文件。
-- `codex_task_run`：让本地 Codex 在可执行授权目录中完成任务。默认隐藏且禁用。
+- `codex_task_run`：让本机 Codex 按项目的原生设置处理提示词。
 - `codex_delegate`：提交项目工作并返回可查询的持久回执。
 - `codex_session_start`：启动一个可持续的本地 Codex session。
 - `codex_session_continue`：继续一个已记录的本地 Codex session。

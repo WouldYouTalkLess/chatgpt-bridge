@@ -28,9 +28,6 @@ class BridgeGrant(BaseModel):
     read: bool = True
     write: bool = False
     execute: bool = False
-    review_git_changes: bool = False
-    review_write_paths: list[str] = Field(default_factory=list)
-    default_approval_mode: ApprovalMode = "never"
 
     @property
     def resolved_path(self) -> Path:
@@ -52,16 +49,13 @@ class BridgeConfig(BaseModel):
     orca_mcp_command: list[str] = Field(default_factory=list)
     orca_cli_command: str | None = Field(None, min_length=1)
     orca_accept_tasks: bool = True
-    task_network_access: bool = False
-    task_private_network_access: bool = False
     global_read: bool = False
-    global_file_review: bool = False
     global_read_exclude: list[Path] = Field(default_factory=list)
     directory_grant_roots: list[Path] = Field(
         default_factory=list,
         validation_alias=AliasChoices("directory_grant_roots", "git_repo_grant_roots"),
     )
-    enable_codex_tasks: bool = False
+    enable_codex_tasks: bool = True
     conda_read_prefixes: list[Path] = Field(default_factory=list)
     history_projects: list[Path] = Field(default_factory=list)
     max_file_chars: int = 200_000
@@ -71,6 +65,29 @@ class BridgeConfig(BaseModel):
     @property
     def orca_configured(self) -> bool:
         return bool(self.orca_cli_command or self.orca_mcp_command)
+
+    def grant_for(self, path: Path) -> BridgeGrant | None:
+        """Return the most specific grant covering a canonical path."""
+        return max(
+            (g for g in self.grants if path.is_relative_to(g.resolved_path)),
+            key=lambda g: len(g.resolved_path.parts),
+            default=None,
+        )
+
+    def with_grant(self, grant: BridgeGrant) -> BridgeConfig:
+        """Upsert one exact path, preserving order and normalizing duplicate entries."""
+        root = grant.resolved_path
+        grants = []
+        found = False
+        for existing in self.grants:
+            if existing.resolved_path != root:
+                grants.append(existing)
+            elif not found:
+                grants.append(grant)
+                found = True
+        if not found:
+            grants.append(grant)
+        return self.model_copy(update={"grants": grants})
 
     @field_validator("directory_grant_roots")
     @classmethod
@@ -93,8 +110,6 @@ class BridgeConfig(BaseModel):
             raise ValueError("orca_mcp_command requires nonempty argv elements")
         if self.orca_cli_command is not None and "\x00" in self.orca_cli_command:
             raise ValueError("orca_cli_command must be an executable path")
-        if self.global_file_review and not self.global_read:
-            raise ValueError("global_file_review requires restricted global_read")
         if self.global_read:
             if self.trust_mode != "restricted":
                 raise ValueError("global_read requires restricted mode")
@@ -202,9 +217,6 @@ def add_grant(
     read: bool,
     write: bool,
     execute: bool,
-    review_write_paths: list[str] | None = None,
-    review_git_changes: bool = False,
-    default_approval_mode: ApprovalMode = "never",
 ) -> BridgeConfig:
     """Return a config with a grant added or replaced by resolved path."""
 
@@ -214,62 +226,30 @@ def add_grant(
         read=read,
         write=write,
         execute=execute,
-        review_write_paths=review_write_paths or [],
-        review_git_changes=review_git_changes,
-        default_approval_mode=default_approval_mode,
     )
-    grant_path = grant.resolved_path
-    grants = [item for item in config.grants if item.resolved_path != grant_path]
-    grants.append(grant)
-    return config.model_copy(update={"grants": grants})
+    return config.with_grant(grant)
 
 
-def _quote(value: str) -> str:
+def _quote(value) -> str:
     return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
 def _to_toml(config: BridgeConfig) -> str:
+    # Keep the installation credentials stable. Store only non-default optional settings.
     lines = [
         f"host = {_quote(config.host)}",
         f"port = {config.port}",
         f"auth_token = {_quote(config.auth_token)}",
         f"connector_secret = {_quote(config.connector_secret)}",
-        f"trust_mode = {_quote(config.trust_mode)}",
-        f"tool_profile = {_quote(config.tool_profile)}",
-        f"codex_executable = {_quote(config.codex_executable)}",
-        f"task_network_access = {str(config.task_network_access).lower()}",
-        f"task_private_network_access = {str(config.task_private_network_access).lower()}",
-        f"global_read = {str(config.global_read).lower()}",
-        f"global_file_review = {str(config.global_file_review).lower()}",
-        "global_read_exclude = ["
-        + ", ".join(_quote(str(p)) for p in config.global_read_exclude)
-        + "]",
-        f"enable_codex_tasks = {str(config.enable_codex_tasks).lower()}",
-        "history_projects = [" + ", ".join(_quote(str(p)) for p in config.history_projects) + "]",
-        f"max_file_chars = {config.max_file_chars}",
-        f"max_write_chars = {config.max_write_chars}",
-        "",
     ]
-    if config.conda_read_prefixes:
-        lines.append(
-            "conda_read_prefixes = ["
-            + ", ".join(_quote(str(p)) for p in config.conda_read_prefixes)
-            + "]"
-        )
-    if config.orca_mcp_command:
-        lines.append(
-            "orca_mcp_command = [" + ", ".join(_quote(arg) for arg in config.orca_mcp_command) + "]"
-        )
-    if config.orca_cli_command:
-        lines.append(f"orca_cli_command = {_quote(config.orca_cli_command)}")
-    if not config.orca_accept_tasks:
-        lines.append("orca_accept_tasks = false")
-    if config.directory_grant_roots:
-        lines.append(
-            "directory_grant_roots = ["
-            + ", ".join(_quote(str(path)) for path in config.directory_grant_roots)
-            + "]"
-        )
+    overrides = config.model_dump(
+        mode="json",
+        exclude_defaults=True,
+        exclude={"host", "port", "auth_token", "connector_secret", "grants"},
+    )
+    for key, value in overrides.items():
+        lines.append(f"{key} = {_quote(value)}")
+    lines.append("")
     for grant in config.grants:
         lines.append("[[grants]]")
         lines.append(f"path = {_quote(str(grant.resolved_path))}")
@@ -278,15 +258,5 @@ def _to_toml(config: BridgeConfig) -> str:
         lines.append(f"read = {str(grant.read).lower()}")
         lines.append(f"write = {str(grant.write).lower()}")
         lines.append(f"execute = {str(grant.execute).lower()}")
-        if grant.default_approval_mode != "never":
-            lines.append(f"default_approval_mode = {_quote(grant.default_approval_mode)}")
-        if grant.review_git_changes:
-            lines.append("review_git_changes = true")
-        if grant.review_write_paths:
-            lines.append(
-                "review_write_paths = ["
-                + ", ".join(_quote(p) for p in grant.review_write_paths)
-                + "]"
-            )
         lines.append("")
     return "\n".join(lines)

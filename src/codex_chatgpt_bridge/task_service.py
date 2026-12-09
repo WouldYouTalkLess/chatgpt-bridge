@@ -10,13 +10,10 @@ from pathlib import Path
 from uuid import uuid4
 
 from .config import config_write_directory
-from .git_workflow import GitWorkflowStore
 from .orca_artifacts import denied_paths, read_snapshot
 from .orca_task import OrcaWorker
 from .project_jobs import ProjectJobs
-from .reviewed_file import FileChange
-from .reviewed_git import GitChange
-from .task_policy import authorize, project_approval_default, scope_for
+from .task_policy import authorize, native_scope, orca_scope
 from .task_runtime import TaskRuntime
 from .task_store import DEFAULT_OWNER, TERMINAL, TaskError, TaskStore, audit, now
 from .task_worker import AppWorker, native_uuid, process_identity
@@ -39,16 +36,12 @@ def bookmark(cursor, task, kind):
 class TaskService:
     def init_tasks(self, path, legacy, config_reader):
         self.task_store = TaskStore(path, legacy, self.history.text.redact)
-        self.git_workflows = GitWorkflowStore(self.task_store.path.parent / "git-transactions")
+        self.git_workflow_root = self.task_store.path.absolute().parent / "git-transactions"
         self.task_config = config_reader
 
         def worker_from_config():
             cfg = self.task_config()
-            return AppWorker(
-                cfg.codex_executable,
-                network_access=cfg.task_network_access,
-                private_network_access=cfg.task_private_network_access,
-            )
+            return AppWorker(cfg.codex_executable)
 
         def orca_from_config():
             cfg = self.task_config()
@@ -73,26 +66,24 @@ class TaskService:
             self.task_store.legacy,
             state,
             state.with_suffix(".worker.lock"),
-            self.git_workflows.root,
+            self.git_workflow_root,
         ]
         private += [Path(str(state) + suffix) for suffix in ("-journal", "-wal", "-shm")]
         return [p.resolve() for p in private if p is not None]
 
-    def check_scope(self, scope, *, inspect=False, review_path=None, config=None):
+    def check_scope(self, scope, *, inspect=False, config=None):
         cfg = self.task_config() if config is None else config
-        if "git_init_branch" in scope:
-            if (
-                not cfg.enable_codex_tasks
-                or review_path is not None
-                or scope["approval_mode"] != "auto_review"
-            ):
-                raise TaskError("Initialization requires a dedicated reviewed task")
-            plan = self.git_init_plan(scope["cwd"], scope["git_init_branch"], cfg)
-            if [plan.device, plan.inode] != list(scope["git_init_identity"]):
-                raise TaskError("Initialization directory identity changed")
-            # The reviewer and native child need no access to the project's contents.
-            return {":minimal": "read"}
-        policy = authorize(cfg, scope, inspect=inspect, review_path=review_path)
+        if scope.get("permission_level") == "native":
+            if not cfg.enable_codex_tasks:
+                raise TaskError("Local Codex tasks are disabled")
+            if not inspect and native_scope(scope["cwd"])["cwd"] != scope["cwd"]:
+                raise TaskError("Project directory changed since submission")
+            return {}
+        if not inspect and scope.get("backend") != "orca":
+            raise TaskError(
+                "This session used a retired Bridge permission profile. Start a new delegation."
+            )
+        policy = authorize(cfg, scope, inspect=inspect)
         targets = [Path(p) for p in scope["target_paths"] or [scope["cwd"]]]
         for path in self.private_state_paths():
             if path in targets:
@@ -115,52 +106,17 @@ class TaskService:
         if cwd not in {str(p.resolve()) for p in cfg.history_projects}:
             raise TaskError("Project history access is not authorized")
 
-    def check_execution(
-        self,
-        task,
-        *,
-        review_path=None,
-        file_change=None,
-        git_change=None,
-        git_inspection=None,
-        locked=False,
-    ):
+    def check_execution(self, task, *, inspect=False):
         scope = json.loads(task["scope"])
         cfg = self.task_config()
         if task["legacy"] == 2:
             self.check_history_grant(scope["cwd"], config=cfg)
-        policy = self.check_scope(scope, review_path=review_path, config=cfg)
-        if "git_init_branch" in scope:
-            if file_change is not None or git_inspection is not None:
-                raise TaskError("Only the requested initialization is authorized")
-            if git_change is not None:
-                plan = self.git_init_plan(scope["cwd"], scope["git_init_branch"], cfg)
-                if git_change != plan.arguments or os.path.lexists(plan.worktree / ".git"):
-                    raise TaskError("Initialization arguments or repository state changed")
-                return plan
-            return policy
-        if git_change is not None:
-            if isinstance(git_change, dict) and (
-                "transaction_id" in git_change or "transaction_action" in git_change
-            ):
-                return self.git_workflows.authorize(
-                    cfg, scope, policy, task["session"], git_change, locked=locked
-                )
-            return GitChange.authorize(cfg, scope, policy, git_change, locked=locked)
-        if git_inspection is not None:
-            return self.git_workflows.inspect(cfg, scope, policy, task["session"], git_inspection)
-        if file_change is not None:
-            change = FileChange.parse(file_change)
-            change.authorize(cfg, scope, self.private_state_paths())
-            return change
-        return policy
+        return self.check_scope(scope, inspect=inspect, config=cfg)
 
     async def _submit(
         self,
         *,
         operation,
-        init_branch=None,
-        init_identity=None,
         existing=None,
         raw_prompt=None,
         idempotency_key=None,
@@ -204,8 +160,6 @@ class TaskService:
         }
         if raw_prompt is None and (model is not None or reasoning_effort is not None):
             raise TaskError("Model and reasoning effort apply to a task; supply a prompt")
-        if operation == "git_init":
-            intent["init_identity"] = init_identity
         # Keep pre-upgrade intent signatures stable when both options are omitted.
         if model is not None:
             intent["model"] = model
@@ -213,49 +167,31 @@ class TaskService:
             intent["reasoning_effort"] = reasoning_effort
         if approval_mode is not None:
             intent["approval_mode"] = approval_mode
-        if native and approval_mode == "auto_review":
-            raise TaskError("Start a new reviewed session instead of importing a native thread")
         prompt = raw_prompt
         if expected_result and prompt:
             prompt += "\n\nExpected result:\n" + expected_result
 
         def make_scope(parent):
-            if parent and "git_init_branch" in parent:
-                raise TaskError("Start a new project task after initialization")
             if parent and parent.get("backend") == "orca":
                 raise TaskError("Start a fresh Orca task with orca_task_submit")
-            scope = scope_for(
-                parent,
-                cwd=cwd,
-                permission_level=permission_level,
-                approval_mode=approval_mode,
-                sandbox_mode=sandbox_mode,
-                target_paths=target_paths,
-            )
-            if operation == "git_init":
-                if os.path.lexists(Path(scope["cwd"]) / ".git"):
-                    raise TaskError("Git metadata already exists; refusing to reinitialize")
-                return {**scope, "git_init_branch": init_branch, "git_init_identity": init_identity}
             if operation == "orca":
                 config = self.task_config()
                 if not config.orca_configured or not config.orca_accept_tasks:
                     raise TaskError("Orca is not accepting new tasks")
-                return {**scope, "backend": "orca"}
-            cfg = self.task_config()
-            if (
-                parent is None
-                and native is None
-                and approval_mode is None
-                and project_approval_default(cfg, scope) == "auto_review"
+                return orca_scope(cwd)
+            if parent and parent.get("permission_level") != "native":
+                raise TaskError(
+                    "This session used a retired Bridge permission profile. Start a new delegation."
+                )
+            if any(
+                v is not None for v in (permission_level, sandbox_mode, target_paths, approval_mode)
             ):
-                scope["approval_mode"] = "auto_review"
-            if (
-                not parent
-                and not native
-                and cfg.global_file_review
-                and scope.get("approval_mode") == "auto_review"
-            ):
-                scope["global_file_review"] = True
+                raise TaskError(
+                    "Codex uses the local project settings. Omit the retired permission arguments."
+                )
+            scope = native_scope(cwd or (parent and parent["cwd"]))
+            if parent and parent["cwd"] != scope["cwd"]:
+                raise TaskError("Continue the session in its original project directory")
             return scope
 
         receipt = await asyncio.to_thread(
@@ -267,6 +203,7 @@ class TaskService:
             existing=existing,
             scope_for=make_scope,
             check=self.check_scope,
+            check_record=self.check_execution,
             prompt=prompt,
             deadline=execution_timeout_s,
             native=native,
@@ -298,19 +235,14 @@ class TaskService:
         if not text or not text.strip():
             raise TaskError("task must not be empty")
         if not bridge_session_id and opts.get("cwd") is None:
-            candidates = [g for g in self.task_config().grants if g.execute and g.read]
-            if len(candidates) != 1:
-                raise TaskError("Select an explicit project cwd for this delegation")
-            opts["cwd"] = str(candidates[0].resolved_path)
+            raise TaskError("Select an explicit project cwd for this delegation")
         result = await self._submit(
             operation="delegate", existing=bridge_session_id, raw_prompt=text, **opts
         )
         return {**result, "delegation_mode": "continue" if bridge_session_id else "start"}
 
-    async def codex_task_run(self, *, prompt, cwd, sandbox_mode="read_only", **opts):
-        return await self._submit(
-            operation="run", cwd=cwd, raw_prompt=prompt, sandbox_mode=sandbox_mode, **opts
-        )
+    async def codex_task_run(self, *, prompt, cwd, **opts):
+        return await self._submit(operation="run", cwd=cwd, raw_prompt=prompt, **opts)
 
     async def orca_task_submit(self, *, cwd, prompt, idempotency_key, execution_timeout_s=7200):
         if not idempotency_key:
@@ -385,7 +317,7 @@ class TaskService:
 
     async def codex_session_import(self, *, cwd, codex_session_id, idempotency_key, **opts):
         native = native_uuid(codex_session_id)
-        scope = scope_for(None, cwd=cwd, **opts)
+        scope = native_scope(cwd)
         self.check_scope(scope)
         self.check_history_grant(scope["cwd"])
         await self.history.approve_import(scope["cwd"], native)
@@ -411,7 +343,7 @@ class TaskService:
                 result = []
                 for s in rows[:limit]:
                     try:
-                        self.check_scope(json.loads(s["scope"]), inspect=True)
+                        self.check_execution(s, inspect=True)
                     except TaskError:
                         continue
                     result.append(store.session_view(db, s))
@@ -429,7 +361,7 @@ class TaskService:
             store.setup()
             with store.transaction(False) as db:
                 s = store.session(db, bridge_session_id, DEFAULT_OWNER)
-                self.check_scope(json.loads(s["scope"]), inspect=True)
+                self.check_execution(s, inspect=True)
                 recent = [
                     dict(r)
                     for r in db.execute(
@@ -447,7 +379,7 @@ class TaskService:
         store.setup()
         with store.transaction(write=operation == "cancel") as db:
             t = store.task(db, task_id)
-            self.check_scope(json.loads(t["scope"]), inspect=operation != "cancel")
+            self.check_execution(t, inspect=True)
             status = store.view(db, t)
             if operation == "status":
                 return status
@@ -509,7 +441,7 @@ class TaskService:
         store.setup()
         with store.transaction(False) as db:
             task = store.task(db, task_id)
-            self.check_scope(json.loads(task["scope"]))
+            self.check_execution(task, inspect=True)
             status = store.view(db, task)
             if task["state"] != "interrupted":
                 return status
@@ -541,7 +473,7 @@ class TaskService:
             return {**status, "recovery_note": "No matching terminal turn with a proven outcome"}
         with store.transaction() as db:
             current = store.task(db, task_id)
-            self.check_scope(json.loads(current["scope"]))
+            self.check_execution(current, inspect=True)
             if current["state"] == "interrupted" and current["attempt"] == task["attempt"]:
                 state, result = outcome
                 store.event(db, current, "native_turn_reconciled")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import platform
 import plistlib
@@ -49,6 +50,8 @@ def main() -> None:
         _cmd_set_mode(args)
     elif args.command == "set-tool-profile":
         _cmd_set_tool_profile(args)
+    elif args.command == "review":
+        _cmd_review(args)
     elif args.command == "resolve-interrupted":
         from .task_service import resolve_interrupted
         from .task_store import TaskError, TaskStore
@@ -89,6 +92,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", type=Path, default=default_config_path())
     subparsers = parser.add_subparsers(dest="command")
 
+    review = subparsers.add_parser(
+        "review", help="Inspect and answer a pending native Codex approval"
+    )
+    review.add_argument("approval_id")
+
     recovery = subparsers.add_parser(
         "resolve-interrupted", help="Release a reviewed attempt without retrying it"
     )
@@ -107,17 +115,6 @@ def _build_parser() -> argparse.ArgumentParser:
     grant.add_argument("--no-read", action="store_true")
     grant.add_argument("--write", action="store_true")
     grant.add_argument("--execute", action="store_true")
-    grant.add_argument(
-        "--review-git-changes",
-        action="store_true",
-        help="Permit individually reviewed staging and commits in this repository",
-    )
-    grant.add_argument("--default-approval-mode", choices=["never", "auto_review"], default="never")
-    grant.add_argument(
-        "--review-write-path",
-        action="append",
-        help="Project-relative directory eligible for an individually reviewed write; repeatable",
-    )
 
     run = subparsers.add_parser("run", help="Run the local MCP server")
     run.add_argument("--host", default=None)
@@ -185,10 +182,35 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _cmd_review(args):
+    from . import task_approvals
+    from .task_store import TaskError
+
+    cfg = load_config(args.config, required=True)
+    gateway = LocalGateway(cfg, config_path=args.config)
+    store = gateway.task_store
+    store.setup()
+    try:
+        row = task_approvals.pending(store, args.approval_id)
+        print(f"Task {row['task']} | {row['method']}")
+        # Escape terminal controls from untrusted native tool text.
+        print("".join(c if c == "\n" or c.isprintable() else repr(c)[1:-1] for c in row["details"]))
+        answer = input("Allow this one request? [y/N] ").strip().lower()
+        decision = "allow" if answer == "y" else "deny"
+        content = None
+        if decision == "allow" and row["method"] == "mcpServer/elicitation/request":
+            content = json.loads(
+                input("Requested form values as JSON (blank for none): ") or "null"
+            )
+        task_approvals.decide(store, args.approval_id, decision, content=content)
+    except (TaskError, ValueError, EOFError) as exc:
+        raise SystemExit(str(exc)) from None
+
+
 def _cmd_init(args: argparse.Namespace) -> None:
     path = save_config(BridgeConfig(), args.config)
     print(f"Created secure empty config: {path}")
-    print("Next: codex-chatgpt-bridge grant ~/Projects --write --execute")
+    print("Local Codex delegation is enabled. Direct file tools use separate path grants.")
 
 
 def _cmd_grant(args: argparse.Namespace) -> None:
@@ -200,9 +222,6 @@ def _cmd_grant(args: argparse.Namespace) -> None:
             read=not args.no_read,
             write=bool(args.write),
             execute=bool(args.execute),
-            review_write_paths=args.review_write_path,
-            review_git_changes=args.review_git_changes,
-            default_approval_mode=args.default_approval_mode,
         )
 
     update_config(args.config, change)
