@@ -118,6 +118,7 @@ CREATE TABLE IF NOT EXISTS project_jobs (
  state TEXT NOT NULL, created REAL NOT NULL, deadline REAL NOT NULL, started REAL, finished REAL,
  pid INTEGER, identity TEXT, exit_code INTEGER, reason TEXT, cancel INTEGER NOT NULL DEFAULT 0,
  log TEXT NOT NULL DEFAULT '', log_offset INTEGER NOT NULL DEFAULT 0, log_updated REAL,
+ summary TEXT,
  UNIQUE(session,key_hash)
 );
 CREATE INDEX IF NOT EXISTS project_job_state ON project_jobs(state);
@@ -155,6 +156,9 @@ class TaskStore:
             columns = db.execute("PRAGMA table_info(task_approvals)")
             if "options" not in {r["name"] for r in columns}:
                 db.execute("ALTER TABLE task_approvals ADD COLUMN options TEXT")
+            columns = db.execute("PRAGMA table_info(project_jobs)")
+            if "summary" not in {r["name"] for r in columns}:
+                db.execute("ALTER TABLE project_jobs ADD COLUMN summary TEXT")
             if not db.execute("SELECT 1 FROM meta WHERE key='legacy-v1'").fetchone():
                 if self.legacy and self.legacy.exists():
                     for r in CodexSessionStore(self.legacy).list():

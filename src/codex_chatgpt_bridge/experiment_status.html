@@ -13,6 +13,7 @@ header,.actions { display:flex; align-items:center; justify-content:space-betwee
 #status { font-weight:650; color:var(--ok) } #status.waiting { color:var(--attention) }
 small,.sub { color:var(--muted); overflow-wrap:anywhere } .sub { font-size:13px }
 section,article { border-top:1px solid var(--line); margin-top:12px; padding-top:12px }
+article p { overflow-wrap:anywhere } article .excerpt { white-space:pre-line }
 pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:17em; overflow:auto; font:13px/1.5 ui-monospace,monospace }
 textarea { display:block; width:100%; min-height:4em; margin:4px 0 8px; font:inherit }
 .actions { justify-content:flex-start } button { cursor:pointer; border-radius:7px; padding:6px 12px; font:inherit; border:1px solid var(--line); background:Canvas; color:CanvasText }
@@ -107,7 +108,11 @@ function render(v) {
   if (jobs !== lastJobs) {
     $("jobs").replaceChildren(...v.jobs.map(j => {
       const section = node("article");
-      section.append(node("h3", jobLabels[j.status] || j.status), node("small", "作业 " + j.job_id));
+      section.append(node("h3", jobLabels[j.status] || j.status));
+      if (j.summary) section.append(node("p", j.summary));
+      else if (j.output_excerpt) section.append(node("p", "输出摘录 · " + j.output_excerpt, "sub excerpt"));
+      else section.append(node("p", "未记录作业摘要", "sub"));
+      section.append(node("small", "作业 " + j.job_id));
       if (j.started_at) {
         const time = node("time", new Date(j.started_at).toLocaleString());
         time.dateTime = j.started_at;

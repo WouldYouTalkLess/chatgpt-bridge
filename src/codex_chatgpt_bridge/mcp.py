@@ -204,8 +204,8 @@ async def _handle_mcp_request(
             enabled = gateway.tool_options(gateway.task_config())["enable_codex_tasks"]
             if request.method == "resources/list":
                 result = {"resources": [task_card.RESOURCE] if enabled else []}
-            elif enabled and request.params.get("uri") == task_card.URI:
-                result = {"contents": [task_card.resource()]}
+            elif enabled and request.params.get("uri") in (task_card.URI, task_card.PREVIOUS_URI):
+                result = {"contents": [task_card.resource(request.params["uri"])]}
             else:
                 return _jsonrpc_error(request.id, -32002, "Resource unavailable")
         elif request.method == "initialize":

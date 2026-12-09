@@ -10,6 +10,7 @@ JOB_STATUS = "project_job_status"
 JOB_RESULT = "project_job_result"
 JOB_LOGS = "project_job_logs"
 JOB_QUERIES = {JOB_STATUS: "status", JOB_RESULT: "result", JOB_LOGS: "logs"}
+SUMMARY_LIMIT = 200
 ARGV = {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 128}
 
 
@@ -30,11 +31,19 @@ def definitions(*, query_only=False):
                 "additionalProperties": False,
                 "properties": {
                     "argv": ARGV,
+                    "summary": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": SUMMARY_LIMIT,
+                        "description": "One short sentence in the user's language describing what "
+                        "this specific job will do. Name the check or experiment. Shown on the "
+                        "status card from submission onward. Omit credentials and commands.",
+                    },
                     "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 160},
                     "timeout_s": {"type": "integer", "minimum": 1, "maximum": 86400},
                     "deadline_at": {"type": "string", "format": "date-time"},
                 },
-                "required": ["argv", "idempotency_key", "timeout_s"],
+                "required": ["argv", "summary", "idempotency_key", "timeout_s"],
             },
             "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True},
         }

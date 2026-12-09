@@ -82,6 +82,8 @@ async def test_retry_deadline_lock_and_interruption(site):
 async def test_submission_checks_and_grants(site):
     g, task, _ = site
     for extra in (
+        {"summary": "  "},
+        {"summary": "x" * 201},
         {"deadline_at": datetime.now(UTC).isoformat()},
         {"deadline_at": "2026-05-01"},
         {"timeout_s": True},
@@ -455,12 +457,34 @@ async def test_card_follows_job_after_submitting_turn_ends(site):
     view = refresh()
     assert view["status"] == "succeeded" and view["watch"]
     assert view["jobs"][0]["started_at"] is None
+    assert view["jobs"][0]["summary"] is None and "output_excerpt" not in view["jobs"][0]
     with g.task_store.transaction() as db:
         db.execute(
-            "UPDATE project_jobs SET state='succeeded',started=50,finished=60,exit_code=0 "
+            "UPDATE project_jobs SET state='succeeded',started=50,finished=60,exit_code=0,log=? "
             "WHERE id=?",
-            (job_id,),
+            ("header\ntmp_write PASS\nunix_bind FAIL\n", job_id),
         )
     job = refresh()["jobs"][0]
     assert job["job_id"] == job_id and job["started_at"] == "1970-01-01T00:00:50+00:00"
     assert job["exit_code"] == 0 and not refresh()["watch"]
+    assert job["output_excerpt"] == "tmp_write PASS\nunix_bind FAIL"
+
+
+async def test_job_summary_survives_retries_and_card_refresh(site):
+    from codex_chatgpt_bridge import task_card
+
+    g, task, launched = site
+    first = start(site, summary="检查主机资源\n访问 token=private-value")
+    assert first["summary"] == "检查主机资源 访问 token=[REDACTED]"
+    assert start(site, summary="另一种表述") == first
+    assert launched == [first["job_id"]]
+    view = task_card.call(
+        g,
+        "experiment_card_refresh",
+        {
+            "task_id": task["id"],
+            "card_key": task_card.key(g, task["id"]),
+        },
+    )
+    assert view["jobs"][0]["summary"] == first["summary"]
+    assert "output_excerpt" not in view["jobs"][0]

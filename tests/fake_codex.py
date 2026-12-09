@@ -62,10 +62,17 @@ def project_job_fixture(config, common, existing_job=None):
             receipt = None
             if existing_job is None:
                 assert "tools" not in config
+                assert "summary" in definitions["project_job_start"]["inputSchema"]["required"]
                 receipt = call(
                     "project_job_start",
-                    {"argv": ["/bin/true"], "idempotency_key": "fixture-job", "timeout_s": 60},
+                    {
+                        "argv": ["/bin/true"],
+                        "idempotency_key": "fixture-job",
+                        "timeout_s": 60,
+                        "summary": "检查后台作业是否能启动。",
+                    },
                 )
+                assert receipt["summary"] == "检查后台作业是否能启动。"
                 job_id = receipt["job_id"]
             else:
                 assert "project_job_status" in definitions

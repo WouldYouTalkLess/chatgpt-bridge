@@ -513,6 +513,8 @@ def test_experiment_card_resource_and_app_only_tools(tmp_path, profile):
 
     assert rpc("resources/list")["result"]["resources"] == [task_card.RESOURCE]
     contents = rpc("resources/read", uri=task_card.URI)["result"]["contents"][0]
+    previous = rpc("resources/read", uri=task_card.PREVIOUS_URI)["result"]["contents"][0]
+    assert previous["uri"] == task_card.PREVIOUS_URI and previous["text"] == contents["text"]
     assert contents["mimeType"] == "text/html;profile=mcp-app"
     assert "ui/notifications/tool-result" in contents["text"] and "允许一次" in contents["text"]
     tools = {t["name"]: t for t in rpc("tools/list")["result"]["tools"]}

@@ -11,7 +11,8 @@ from .project_jobs import ACTIVE, receipt
 from .task_store import TERMINAL, TaskError, reconcile_jobs
 from .task_tools import ID, Inputs
 
-URI = "ui://bridge/experiment-status-v1.html"
+PREVIOUS_URI = "ui://bridge/experiment-status-v1.html"
+URI = "ui://bridge/experiment-status-v2.html"
 MIME = "text/html;profile=mcp-app"
 RESOURCE = {"uri": URI, "name": "实验状态", "mimeType": MIME}
 ATTACHED_TO = {
@@ -41,9 +42,9 @@ TOOLS = {
 }
 
 
-def resource():
+def resource(uri=URI):
     html = files(__package__).joinpath("experiment_status.html").read_text(encoding="utf-8")
-    return {**RESOURCE, "text": html, "_meta": {"ui": {"prefersBorder": True}}}
+    return {**RESOURCE, "uri": uri, "text": html, "_meta": {"ui": {"prefersBorder": True}}}
 
 
 def key(gateway, task_id):
@@ -93,14 +94,18 @@ def call(gateway, name, arguments):
             )
 
         reconcile_jobs(db, task_id=task["id"])
-        jobs = [
-            receipt(row)
-            for row in db.execute(
-                "SELECT id,task,session,state,cancel,created,started,deadline,finished,"
-                "log_updated,exit_code,reason FROM project_jobs WHERE task=? ORDER BY created",
-                (task["id"],),
-            )
-        ]
+        jobs = []
+        for row in db.execute(
+            "SELECT id,task,session,state,cancel,created,started,deadline,finished,"
+            "log_updated,exit_code,reason,summary,CASE WHEN summary IS NULL THEN substr(log,-600) "
+            "END AS output_tail FROM project_jobs WHERE task=? ORDER BY created",
+            (task["id"],),
+        ):
+            job = receipt(row)
+            if row["output_tail"]:
+                lines = store.redact(row["output_tail"]).strip().splitlines()
+                job["output_excerpt"] = "\n".join(lines[-2:])[:240]
+            jobs.append(job)
 
         requests = []
         if task["state"] == "running":

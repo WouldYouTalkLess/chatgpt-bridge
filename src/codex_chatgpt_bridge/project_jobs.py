@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from .job_mcp import SUMMARY_LIMIT
 from .task_policy import can_start_project_job
 from .task_store import TaskError, canonical, conflicts, digest, reconcile_jobs
 from .task_tools import JobId, JobLogs
@@ -31,6 +32,7 @@ def receipt(row):
         "task_id": row["task"],
         "bridge_session_id": row["session"],
         "status": row["state"],
+        "summary": row["summary"],
         "cancel_requested": bool(row["cancel"]),
         "created_at": iso(row["created"]),
         "started_at": iso(row["started"]),
@@ -116,6 +118,7 @@ class ProjectJobs:
     def start(self, bound_task, args, expected_permissions):
         if not isinstance(args, dict) or set(args) - {
             "argv",
+            "summary",
             "idempotency_key",
             "timeout_s",
             "deadline_at",
@@ -132,6 +135,11 @@ class ProjectJobs:
             raise TaskError("Invalid background command arguments")
         if not isinstance(key, str) or not key.strip() or len(key) > 160:
             raise TaskError("Provide a stable idempotency key of 1 to 160 characters")
+        summary = args.get("summary")
+        if "summary" in args:
+            if not isinstance(summary, str) or not summary.strip() or len(summary) > SUMMARY_LIMIT:
+                raise TaskError(f"Provide a job summary of 1 to {SUMMARY_LIMIT} characters")
+            summary = " ".join(self.store.redact(summary).split())[:SUMMARY_LIMIT]
         if type(timeout) is not int or not 1 <= timeout <= 86400:
             raise TaskError("timeout_s must be an integer between 1 and 86400")
         cap = None
@@ -192,7 +200,8 @@ class ProjectJobs:
             job_id = str(uuid4())
             db.execute(
                 """INSERT INTO project_jobs(id,task,session,key_hash,signature,argv,
-                       permissions,state,created,deadline) VALUES(?,?,?,?,?,?,?,'queued',?,?)""",
+                       permissions,state,created,deadline,summary)
+                       VALUES(?,?,?,?,?,?,?,'queued',?,?,?)""",
                 (
                     job_id,
                     task["id"],
@@ -203,6 +212,7 @@ class ProjectJobs:
                     canonical(permissions),
                     stamp,
                     deadline,
+                    summary,
                 ),
             )
             self.store.event(
