@@ -136,6 +136,17 @@ CREATE TABLE IF NOT EXISTS experiment_turns (
  resume_from TEXT UNIQUE REFERENCES tasks(id), operator_instruction TEXT,
  UNIQUE(experiment,stage,round,role)
 );
+CREATE TABLE IF NOT EXISTS chrome_experiments (
+ experiment TEXT PRIMARY KEY REFERENCES experiments(id), conversation TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chrome_conversations ON chrome_experiments(conversation);
+CREATE TABLE IF NOT EXISTS chrome_handoffs (
+ task TEXT PRIMARY KEY REFERENCES tasks(id), experiment TEXT NOT NULL REFERENCES chrome_experiments,
+ kind TEXT NOT NULL, receipt TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+ lease TEXT, lease_until REAL, may_send INTEGER NOT NULL DEFAULT 0,
+ next_poll REAL NOT NULL DEFAULT 0, detail TEXT
+);
+CREATE INDEX IF NOT EXISTS chrome_rounds ON chrome_handoffs(experiment);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS orca_tasks (
  task TEXT PRIMARY KEY REFERENCES tasks(id), receipt TEXT NOT NULL,
@@ -491,6 +502,8 @@ class TaskStore:
                 """SELECT q.id,q.session,q.scope,q.state,x.role,e.deadline AS experiment_deadline
                    FROM tasks q LEFT JOIN experiment_turns x ON x.task=q.id
                    LEFT JOIN experiments e ON e.id=x.experiment WHERE q.state='queued'
+                   AND NOT EXISTS (SELECT 1 FROM chrome_handoffs h WHERE h.task=q.id
+                                   AND h.state!='done')
                    AND NOT EXISTS (SELECT 1 FROM tasks earlier WHERE earlier.session=q.session
                    AND earlier.state='queued' AND earlier.seq<q.seq) ORDER BY q.seq"""
             ):

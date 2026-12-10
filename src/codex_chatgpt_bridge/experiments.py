@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from pydantic import Field, ValidationError
 
-from . import task_approvals
+from . import chrome_handoffs, task_approvals
 from .project_jobs import ACTIVE, iso, receipt
 from .task_policy import native_scope
 from .task_store import DEFAULT_OWNER, TERMINAL, TaskError, canonical, digest, reconcile_jobs
@@ -97,6 +97,8 @@ class Experiments:
         *,
         executor_model=None,
         reviewer_model=None,
+        review_backend="codex",
+        conversation_url=None,
     ):
         scope = native_scope(cwd)
         self.gateway.check_scope(scope)
@@ -114,6 +116,13 @@ class Experiments:
         # Preserve retry signatures for experiments created before role models were supported.
         if executor_model is not None or reviewer_model is not None:
             intent.append({"executor_model": executor_model, "reviewer_model": reviewer_model})
+        if review_backend == "chatgpt_chrome":
+            conversation_url = chrome_handoffs.conversation(conversation_url)
+            if reviewer_model is not None:
+                raise TaskError("Select the web reviewer model in the bound ChatGPT conversation")
+            intent.append({"chatgpt_chrome": conversation_url})
+        elif review_backend != "codex" or conversation_url is not None:
+            raise TaskError("conversation_url requires review_backend=chatgpt_chrome")
         sig = digest(canonical(intent))
         self.store.setup()
         with self.store.transaction() as db:
@@ -145,8 +154,12 @@ class Experiments:
                     reviewer_model,
                 ),
             )
+            if conversation_url:
+                db.execute("INSERT INTO chrome_experiments VALUES(?,?)", (eid, conversation_url))
             exp = self.get(db, eid)
-            self.enqueue(db, exp, 1, 1, "executor")
+            task_id = self.enqueue(db, exp, 1, 1, "executor")
+            if conversation_url:
+                chrome_handoffs.create(db, eid, task_id, "bind")
             return self.view(db, exp)
 
     def enqueue(self, db, exp, stage, round_no, role, handoff=""):
@@ -185,12 +198,15 @@ class Experiments:
             "INSERT INTO experiment_turns(experiment,stage,round,role,task) VALUES(?,?,?,?,?)",
             (exp["id"], stage, round_no, role, task["task_id"]),
         )
+        if role == "reviewer" and chrome_handoffs.binding(db, exp["id"]):
+            chrome_handoffs.create(db, exp["id"], task["task_id"], "review")
         return task["task_id"]
 
     def set_state(self, db, exp, state, reason=None):
         db.execute("UPDATE experiments SET state=?,reason=? WHERE id=?", (state, reason, exp["id"]))
 
     def advance(self):
+        self.store.setup()
         # The dispatcher owns the worker lock. HTTP stop and startup/recovery share the DB fence.
         with self.store.transaction(False) as db:
             ids = [r[0] for r in db.execute("SELECT id FROM experiments WHERE state='active'")]
@@ -283,7 +299,7 @@ class Experiments:
             if stop:
                 self.stop(db, exp)
                 exp = self.get(db, eid)
-            return self.view(db, exp)
+            return self.view(db, exp, web_receipt=not stop)
 
     def resume(self, eid, after_task_id, instruction):
         self.store.setup()
@@ -301,6 +317,12 @@ class Experiments:
                 raise TaskError("Select the current paused turn and read its decision request")
             if exp["deadline"] is not None and exp["deadline"] <= time.time():
                 raise TaskError("Experiment deadline has passed")
+            if db.execute(
+                "SELECT 1 FROM chrome_handoffs WHERE experiment=? AND kind='bind' "
+                "AND state!='done'",
+                (eid,),
+            ).fetchone():
+                raise TaskError("Chrome binding was interrupted. Start a new bound experiment")
             jobs = job_rows(db, turn["task"])
             if (
                 turn["state"] not in TERMINAL
@@ -327,7 +349,7 @@ class Experiments:
             self.set_state(db, exp, "active")
             return self.view(db, self.get(db, eid))
 
-    def view(self, db, exp, *, card=False):
+    def view(self, db, exp, *, card=False, web_receipt=False):
         turns = [
             dict(row)
             for row in db.execute(
@@ -396,6 +418,14 @@ class Experiments:
             or task["state"] not in TERMINAL
             or any(j["status"] in ACTIVE for j in jobs),
         }
+        binding = chrome_handoffs.binding(db, exp["id"])
+        view["review_backend"] = "chatgpt_chrome" if binding else "codex"
+        if binding:
+            chrome_handoffs.describe(db, view, current["task_id"], web_receipt)
+            if "web_receipt" in view and current["role"] == "reviewer":
+                view["execution_evidence"] = execution_evidence(
+                    db, executor["task_id"], job_rows(db, executor["task_id"])
+                )
         if card:
             return {**view, "approvals": approvals}
         return {

@@ -43,6 +43,9 @@ codex-chatgpt-bridge = "codex_chatgpt_bridge.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/codex_chatgpt_bridge"]
 
+[tool.hatch.build.targets.wheel.force-include]
+".agents/skills/bridge-chrome-relay" = "codex_chatgpt_bridge/skills/bridge-chrome-relay"
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"

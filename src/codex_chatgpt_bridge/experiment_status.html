@@ -102,11 +102,13 @@ function renderApproval(a) {
 function render(v) {
   const waiting = v.approvals.length > 0;
   const phases = {executor:"实验 Codex 执行中", reviewer:"审查 Codex 核对中",
+    chrome_binding:"等待 Chrome 核对对话与 Bridge", chrome_send:"等待 Chrome 发送阶段结果",
+    chrome_reply:"等待 ChatGPT 网页回复", chrome_uncertain:"正在核对网页中的交接消息",
     waiting_jobs:"等待后台作业结束", paused:"已暂停", stopped:"已停止后续轮次", completed:"全部阶段已验收"};
   $("status").textContent = waiting ? "等待你确认" : (phases[v.phase] || taskLabels[v.status] || v.status);
   $("workflow").hidden = !v.experiment_id;
   if (v.experiment_id) {
-    if (v.status === "active" && ["queued", "starting"].includes(v.current_task_status)) {
+    if (["executor", "reviewer"].includes(v.phase) && ["queued", "starting"].includes(v.current_task_status)) {
       $("status").textContent = (v.phase === "reviewer" ? "审查" : "实验") +
         (v.current_task_status === "queued" ? "回合已排队" : "回合正在启动");
     }
@@ -123,7 +125,7 @@ function render(v) {
     }
   }
   $("status").className = waiting ? "waiting" : "";
-  $("error").textContent = v.error || "";
+  $("error").textContent = v.error || v.chrome_detail || "";
   const approvals = JSON.stringify(v.approvals);
   if (approvals !== lastApprovals) {
     $("approvals").replaceChildren(...v.approvals.map(renderApproval));

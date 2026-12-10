@@ -1,6 +1,6 @@
 """Short MCP task operations, their validation models and advertised capabilities."""
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -100,6 +100,10 @@ class Stage(Inputs):
 
 class ExperimentStart(Inputs):
     cwd: PathArg
+    review_backend: Literal["codex", "chatgpt_chrome"] = "codex"
+    conversation_url: str | None = Field(
+        None, max_length=512, description="Bound ChatGPT conversation URL for chatgpt_chrome."
+    )
     stages: list[Stage] = Field(min_length=1, max_length=32)
     executor_model: ModelId | None = Field(
         None, description="Codex model for execution rounds. Omit for the project default."
@@ -165,14 +169,15 @@ TOOLS = {
     ),
     "experiment_start": (
         ExperimentStart,
-        "Start a dual-agent experiment",
-        "Only for an explicitly requested autonomous executor/reviewer workflow. "
+        "Start a staged experiment",
+        "For an explicitly requested staged workflow. Default: two local Codex roles. "
+        "For ChatGPT web review select chatgpt_chrome and supply the bound conversation URL. "
         "Submit ordered stages and acceptance criteria. Save experiment_id. For an ordinary "
         "delegation use codex_delegate.",
     ),
     "experiment_status": (
         ExperimentId,
-        "Inspect a dual-agent experiment",
+        "Inspect a staged experiment",
         "Return stages, execution and review history, jobs and current human requests.",
     ),
     "experiment_stop": (
