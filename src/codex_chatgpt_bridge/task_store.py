@@ -144,7 +144,7 @@ CREATE TABLE IF NOT EXISTS chrome_handoffs (
  task TEXT PRIMARY KEY REFERENCES tasks(id), experiment TEXT NOT NULL REFERENCES chrome_experiments,
  kind TEXT NOT NULL, receipt TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
  lease TEXT, lease_until REAL, may_send INTEGER NOT NULL DEFAULT 0,
- next_poll REAL NOT NULL DEFAULT 0, detail TEXT, submission_hash TEXT
+ next_poll REAL NOT NULL DEFAULT 0, detail TEXT, submission_hash TEXT, dispatch TEXT
 );
 CREATE INDEX IF NOT EXISTS chrome_rounds ON chrome_handoffs(experiment);
 CREATE TABLE IF NOT EXISTS chrome_notices (
@@ -193,15 +193,33 @@ class TaskStore:
                     db.execute(f"ALTER TABLE experiments ADD COLUMN {column} TEXT")
             columns = {r["name"] for r in db.execute("PRAGMA table_info(chrome_handoffs)")}
             if "submission_hash" not in columns:
-                # Old notifications asked for a JSON chat reply and their receipts were public
-                # in experiment_status. Re-notify unfinished handoffs with fresh private receipts.
                 db.execute("ALTER TABLE chrome_handoffs ADD COLUMN submission_hash TEXT")
+            if "dispatch" not in columns:
+                db.execute("ALTER TABLE chrome_handoffs ADD COLUMN dispatch TEXT")
+                # Retire old browser work without replaying an executor or launching an
+                # unconfirmed first task. Completed turns and their evidence stay in the ledger.
                 db.execute(
-                    "UPDATE chrome_handoffs SET receipt=lower(hex(randomblob(16))),state='pending',"
-                    "lease=NULL,lease_until=NULL,may_send=0,next_poll=0,detail=NULL "
-                    "WHERE state!='done'"
+                    "UPDATE experiments SET state='paused',reason=? WHERE state='active' AND id IN "
+                    "(SELECT experiment FROM chrome_handoffs WHERE kind='bind' AND state!='done')",
+                    ("原网页绑定尚未确认；可指定第一条任务后恢复",),
                 )
-                db.execute("DELETE FROM chrome_notices")
+                obsolete = db.execute(
+                    "SELECT h.task FROM chrome_handoffs h JOIN tasks t ON t.id=h.task "
+                    "WHERE t.state='queued' AND (h.kind='review' OR "
+                    "(h.kind='bind' AND h.state!='done'))"
+                ).fetchall()
+                for row in obsolete:
+                    self.finish(
+                        db,
+                        self.task(db, row["task"]),
+                        "cancelled",
+                        reason="Replaced by ChatGPT-directed dispatch",
+                    )
+                db.execute(
+                    "DELETE FROM chrome_notices WHERE task IN "
+                    "(SELECT task FROM chrome_handoffs WHERE kind IN ('bind','review'))"
+                )
+                db.execute("DELETE FROM chrome_handoffs WHERE kind IN ('bind','review')")
             if not db.execute("SELECT 1 FROM meta WHERE key='legacy-v1'").fetchone():
                 if self.legacy and self.legacy.exists():
                     for r in CodexSessionStore(self.legacy).list():
@@ -516,8 +534,6 @@ class TaskStore:
                 """SELECT q.id,q.session,q.scope,q.state,x.role,e.deadline AS experiment_deadline
                    FROM tasks q LEFT JOIN experiment_turns x ON x.task=q.id
                    LEFT JOIN experiments e ON e.id=x.experiment WHERE q.state='queued'
-                   AND NOT EXISTS (SELECT 1 FROM chrome_handoffs h WHERE h.task=q.id
-                                   AND h.state!='done')
                    AND NOT EXISTS (SELECT 1 FROM tasks earlier WHERE earlier.session=q.session
                    AND earlier.state='queued' AND earlier.seq<q.seq) ORDER BY q.seq"""
             ):

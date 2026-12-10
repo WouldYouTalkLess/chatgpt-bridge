@@ -102,8 +102,7 @@ function renderApproval(a) {
 function render(v) {
   const waiting = v.approvals.length > 0;
   const phases = {executor:"实验 Codex 执行中", reviewer:"审查 Codex 核对中",
-    chrome_binding:"等待 Chrome 核对对话与 Bridge", chrome_send:"等待 Chrome 发送阶段结果",
-    chrome_bind_ack:"通知已送达，等待 ChatGPT 确认绑定", chrome_reply:"通知已送达，等待 ChatGPT 提交评审",
+    chrome_send:"等待 Chrome 发送任务结束通知", chrome_dispatch:"等待 ChatGPT 派下一条任务或结束",
     chrome_uncertain:"正在核对通知是否送达",
     waiting_jobs:"等待后台作业结束", paused:"已暂停", stopped:"已停止后续轮次", completed:"全部阶段已验收"};
   $("status").textContent = waiting ? "等待你确认" : (phases[v.phase] || taskLabels[v.status] || v.status);
@@ -113,8 +112,12 @@ function render(v) {
       $("status").textContent = (v.phase === "reviewer" ? "审查" : "实验") +
         (v.current_task_status === "queued" ? "回合已排队" : "回合正在启动");
     }
-    $("stage").textContent = "阶段 " + v.stage + "/" + v.stage_count + " · 第 " + v.round + " 轮 · " + v.stage_plan.task;
-    $("criteria").textContent = "验收标准 · " + v.stage_plan.acceptance;
+    const direct = v.review_backend === "chatgpt_chrome";
+    if (direct && v.phase === "completed") $("status").textContent = "实验已结束";
+    $("stage").textContent = direct ? "任务 " + v.stage + " · " + v.stage_plan.task : "阶段 " + v.stage + "/" + v.stage_count + " · 第 " + v.round + " 轮 · " + v.stage_plan.task;
+    const decision = v.dispatches?.at(-1);
+    $("criteria").hidden = direct && !decision;
+    $("criteria").textContent = direct ? (decision ? "本轮记录 · " + decision.conclusion : "") : "验收标准 · " + v.stage_plan.acceptance;
     $("stop").hidden = !["active", "paused"].includes(v.status);
     const review = v.latest_review;
     $("review").hidden = !review;

@@ -104,14 +104,23 @@ class ExperimentStart(Inputs):
     conversation_url: str | None = Field(
         None, max_length=512, description="Bound ChatGPT conversation URL for chatgpt_chrome."
     )
-    stages: list[Stage] = Field(min_length=1, max_length=32)
+    stages: list[Stage] | None = Field(
+        None, min_length=1, max_length=32, description="Ordered stages for the two-Codex workflow."
+    )
+    first_task: str | None = Field(
+        None,
+        min_length=1,
+        max_length=20000,
+        pattern=r"\S",
+        description="First instruction to execute in chatgpt_chrome mode.",
+    )
     executor_model: ModelId | None = Field(
         None, description="Codex model for execution rounds. Omit for the project default."
     )
     reviewer_model: ModelId | None = Field(
         None, description="Codex model for review rounds. Omit for the project default."
     )
-    max_reworks: int = Field(1, ge=0, le=10, description="Extra execution rounds per stage.")
+    max_reworks: int = Field(1, ge=0, le=10, description="Extra rounds per two-Codex stage.")
     deadline_at: str | None = Field(None, max_length=64, description="ISO time with timezone.")
     idempotency_key: Key
 
@@ -135,14 +144,26 @@ class Review(Inputs):
         return self
 
 
-class ExperimentSubmitReview(ExperimentId):
-    handoff_id: ID
+class ExperimentDispatch(ExperimentId):
+    after_task_id: ID
     receipt: str = Field(
         pattern=r"^[0-9a-f]{32}$", description="Receipt in the Chrome notification."
     )
-    review: Review | None = Field(
-        description="Null for initial binding, otherwise the stage review."
+    action: Literal["continue", "pause", "complete"]
+    conclusion: str = Field(min_length=1, max_length=4000, pattern=r"\S")
+    next_task: str | None = Field(
+        None,
+        min_length=1,
+        max_length=20000,
+        pattern=r"\S",
+        description="Exact next Codex instruction for continue.",
     )
+
+    @model_validator(mode="after")
+    def check_next_task(self):
+        if (self.action == "continue") != (self.next_task is not None):
+            raise ValueError("Supply next_task exactly when action is continue")
+        return self
 
 
 class ExperimentResume(ExperimentId):
@@ -186,13 +207,13 @@ class JobLogs(JobId):
 
 
 TOOLS = {
-    "experiment_submit_review": (
-        ExperimentSubmitReview,
-        "Submit a ChatGPT web experiment review",
-        "From the notified ChatGPT conversation, acknowledge the initial binding with review=null, "
-        "or submit pass, rework or blocked after inspecting this stage's results. Use the exact "
-        "experiment_id, handoff_id and receipt from the notification. Retrying the same submission "
-        "is safe. An accepted review advances the user's existing plan.",
+    "experiment_dispatch": (
+        ExperimentDispatch,
+        "Dispatch the next experiment task or close the run",
+        "After reading the completed task and its jobs, record your conclusion. Use continue "
+        "with next_task to queue the exact instruction in the same executor session, pause when "
+        "human input is needed, or complete when the goal is met. Use the notification's "
+        "experiment_id, after_task_id and receipt. Identical retries return the original result.",
     ),
     "experiment_resume": (
         ExperimentResume,
@@ -204,8 +225,9 @@ TOOLS = {
         ExperimentStart,
         "Start a staged experiment",
         "For an explicitly requested staged workflow. Default: two local Codex roles. "
-        "For ChatGPT web review select chatgpt_chrome and supply the bound conversation URL. "
-        "Submit ordered stages and acceptance criteria. Save experiment_id. For an ordinary "
+        "For ChatGPT-directed work select chatgpt_chrome and provide conversation_url and "
+        "first_task only. For two local roles provide ordered stages with acceptance criteria. "
+        "Save experiment_id. For an ordinary "
         "delegation use codex_delegate.",
     ),
     "experiment_status": (
@@ -381,7 +403,7 @@ def definitions():
                 in {
                     "experiment_start",
                     "experiment_resume",
-                    "experiment_submit_review",
+                    "experiment_dispatch",
                     "codex_task_submit",
                     "codex_session_continue",
                     "codex_session_start",
@@ -394,7 +416,7 @@ def definitions():
         for name, (model, title, description) in TOOLS.items()
     ]
     for tool in result:
-        if tool["name"] == "experiment_submit_review":
+        if tool["name"] == "experiment_dispatch":
             tool["annotations"]["idempotentHint"] = True
         if tool["name"] in {
             "codex_delegate",

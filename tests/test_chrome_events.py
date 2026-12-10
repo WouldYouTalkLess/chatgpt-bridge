@@ -6,9 +6,9 @@ import sys
 import time
 
 import pytest
-from test_chrome_handoffs import URL, report, start
+from test_chrome_handoffs import URL, decision, dispatch, ready, report, start
 from test_durable_tasks import running
-from test_experiments import phase, tool
+from test_experiments import phase
 
 from codex_chatgpt_bridge.chrome_handoffs import exchange
 
@@ -19,6 +19,7 @@ async def test_notice_replay_queue_ack_and_late_browser(site):
     project, _, _, _, build = site
     g = build()
     eid = await start(g, project, "check")
+    await ready(g, eid)
 
     def call(op, notice=None):
         args = {k: notice[k] for k in ("task", "token")} if notice else {}
@@ -57,6 +58,7 @@ async def test_ssh_stream_drives_desktop_claim_and_web_review(site, monkeypatch,
     project, trace, _, config, build = site
     g = build()
     eid = await start(g, project, "check")
+    await ready(g, eid)
     command = [sys.executable, "-m", "codex_chatgpt_bridge.cli"]
     bin_dir = project.parent / "bin"
     bin_dir.mkdir()
@@ -103,19 +105,14 @@ async def test_ssh_stream_drives_desktop_claim_and_web_review(site, monkeypatch,
         stdout=subprocess.PIPE,
     )
 
-    async def deliver(kind):
+    async def deliver(action):
         line = await asyncio.wait_for(proc.stdout.readline(), timeout=12)
         message = json.loads(line)
         claim, send_report = [shlex.split(s) for s in message.splitlines() if s.startswith("/")]
         work = json.loads(subprocess.check_output(claim))
-        assert work["action"] == "send" and work["packet"]["kind"] == kind
+        assert work["action"] == "send" and work["packet"]["kind"] == "completion"
         assert json.loads(subprocess.check_output(claim))["action"] == "stale"
         assert work["packet"]["receipt"] not in message
-        review = (
-            {"verdict": "pass", "reason": "checked", "evidence": "fixture", "next_action": ""}
-            if kind == "review"
-            else None
-        )
         observation = {"status": "sent"}
         assert (
             subprocess.check_output(
@@ -123,20 +120,16 @@ async def test_ssh_stream_drives_desktop_claim_and_web_review(site, monkeypatch,
             ).strip()
             == b"sent"
         )
-        ack = await tool(
-            g,
-            "experiment_submit_review",
-            experiment_id=eid,
-            handoff_id=work["packet"]["handoff_id"],
-            receipt=work["packet"]["receipt"],
-            review=review,
+        args = decision(
+            work, action, **({"next_task": "Repeat with seed 3"} if action == "continue" else {})
         )
-        assert ack["structuredContent"]["status"] == "accepted"
+        ack = await dispatch(g, args)
+        assert ack["status"] == ("queued" if action == "continue" else "completed")
 
     try:
-        await deliver("bind")
+        await deliver("continue")
         async with running(g):
-            await deliver("review")
+            await deliver("complete")
             await phase(g, eid, "completed")
             assert await asyncio.wait_for(proc.stdout.readline(), timeout=10) == b"completed\n"
             assert await asyncio.wait_for(proc.wait(), timeout=5) == 0
@@ -167,6 +160,7 @@ async def test_idle_subscription_wakes_after_commit_and_closes_on_eof(site):
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(proc.stdout.readline(), 0.2)
         eid = await start(g, project, "check")
+        await ready(g, eid)
         event = json.loads(await asyncio.wait_for(proc.stdout.readline(), 5))
         assert event["action"] == "notice" and event["experiment_id"] == eid
         proc.stdin.write(json.dumps({"ack": event["token"]}).encode() + b"\n")
@@ -183,6 +177,7 @@ async def test_sent_event_stream_waits_for_web_callback_without_another_notice(s
     project, _, _, config, build = site
     g = build()
     eid = await start(g, project, "check")
+    await ready(g, eid)
     work = exchange(g.experiments, URL, experiment_id=eid)
     assert report(g, work, status="sent") == "sent"
     proc = await asyncio.create_subprocess_exec(
@@ -204,14 +199,7 @@ async def test_sent_event_stream_waits_for_web_callback_without_another_notice(s
         )
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(proc.stdout.readline(), 0.25)
-        await tool(
-            g,
-            "experiment_submit_review",
-            experiment_id=eid,
-            handoff_id=work["packet"]["handoff_id"],
-            receipt=work["packet"]["receipt"],
-            review=None,
-        )
+        await dispatch(g, decision(work, "continue", next_task="Compare metrics"))
         async with running(g):
             event = json.loads(await asyncio.wait_for(proc.stdout.readline(), 8))
             assert event["action"] == "notice" and event["task"] != work["packet"]["handoff_id"]

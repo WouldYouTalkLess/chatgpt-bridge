@@ -26,12 +26,13 @@ def binding(db, eid):
     ).fetchone()
 
 
-def create(db, eid, task, kind):
-    db.execute(
-        "INSERT INTO chrome_handoffs(experiment,task,kind,receipt) VALUES(?,?,?,?)",
-        (eid, task, kind, uuid4().hex),
-    )
-    signal_change(db)
+def completed(db, eid, task):
+    if not db.execute("SELECT 1 FROM chrome_handoffs WHERE task=?", (task,)).fetchone():
+        db.execute(
+            "INSERT INTO chrome_handoffs(experiment,task,kind,receipt) VALUES(?,?,'completion',?)",
+            (eid, task, uuid4().hex),
+        )
+        signal_change(db)
 
 
 def describe(db, view, task):
@@ -41,12 +42,8 @@ def describe(db, view, task):
     view["phase"] = {
         "pending": "chrome_send",
         "uncertain": "chrome_uncertain",
-        "sent": "chrome_reply",
+        "sent": "chrome_dispatch",
     }[row["state"]]
-    if row["kind"] == "bind" and row["state"] == "pending":
-        view["phase"] = "chrome_binding"
-    if row["kind"] == "bind" and row["state"] == "sent":
-        view["phase"] = "chrome_bind_ack"
     view["chrome_detail"] = row["detail"]
     view["handoff_id"] = task
 
@@ -80,9 +77,9 @@ def exchange(
                LEFT JOIN chrome_notices n ON n.task=h.task
                JOIN chrome_experiments b ON b.experiment=h.experiment
                JOIN experiments e ON e.id=b.experiment
-               JOIN experiment_turns x ON x.task=h.task JOIN tasks t ON t.id=h.task
+               JOIN experiment_turns x ON x.task=h.task
                WHERE b.conversation=? AND e.state='active' AND h.state!='done'
-               AND t.state='queued'
+               AND h.kind='completion'
                AND (e.deadline IS NULL OR e.deadline>?)
                ORDER BY x.seq LIMIT 1""",
             (url, now),

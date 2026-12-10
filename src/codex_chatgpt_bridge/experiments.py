@@ -15,11 +15,11 @@ from .task_store import DEFAULT_OWNER, TERMINAL, TaskError, canonical, digest, r
 from .task_tools import Review
 
 
-def latest_turn(db, eid):
+def latest_turn(db, eid, *, executor_only=False):
     return db.execute(
         "SELECT x.*,t.state,t.reason FROM experiment_turns x JOIN tasks t ON t.id=x.task "
-        "WHERE experiment=? ORDER BY x.seq DESC LIMIT 1",
-        (eid,),
+        "WHERE experiment=? AND (NOT ? OR x.role='executor') ORDER BY x.seq DESC LIMIT 1",
+        (eid, executor_only),
     ).fetchone()
 
 
@@ -92,6 +92,7 @@ class Experiments:
         reviewer_model=None,
         review_backend="codex",
         conversation_url=None,
+        first_task=None,
     ):
         scope = native_scope(cwd)
         self.gateway.check_scope(scope)
@@ -109,13 +110,30 @@ class Experiments:
         # Preserve retry signatures for experiments created before role models were supported.
         if executor_model is not None or reviewer_model is not None:
             intent.append({"executor_model": executor_model, "reviewer_model": reviewer_model})
+        legacy_request = False
         if review_backend == "chatgpt_chrome":
             conversation_url = chrome_handoffs.conversation(conversation_url)
             if reviewer_model is not None:
-                raise TaskError("Select the web reviewer model in the bound ChatGPT conversation")
-            intent.append({"chatgpt_chrome": conversation_url})
+                raise TaskError("Select the web model in the bound ChatGPT conversation")
+            legacy_request = bool(stages) and first_task is None
+            if legacy_request:
+                # An old start retry may retrieve its original experiment, never create one.
+                intent.append({"chatgpt_chrome": conversation_url})
+            elif not first_task or not first_task.strip() or stages is not None:
+                raise TaskError("chatgpt_chrome requires first_task instead of stages")
+            else:
+                intent = [
+                    scope,
+                    "web_dispatch",
+                    conversation_url,
+                    first_task,
+                    executor_model,
+                    deadline,
+                ]
         elif review_backend != "codex" or conversation_url is not None:
             raise TaskError("conversation_url requires review_backend=chatgpt_chrome")
+        elif not stages or first_task is not None:
+            raise TaskError("The two-Codex mode requires stages; first_task is for chatgpt_chrome")
         sig = digest(canonical(intent))
         self.store.setup()
         with self.store.transaction() as db:
@@ -124,13 +142,17 @@ class Experiments:
                 if old["signature"] != sig:
                     raise TaskError("Experiment key already used for a different plan")
                 return self.view(db, self.get(db, old["id"]))
+            if legacy_request:
+                raise TaskError("chatgpt_chrome requires first_task instead of stages")
             if deadline is not None and deadline <= time.time():
                 raise TaskError("Experiment deadline has passed")
             eid = str(uuid4())
-            sessions = [
-                self.register(db, eid, role, scope=scope)["bridge_session_id"]
-                for role in ("executor", "reviewer")
-            ]
+            executor = self.register(db, eid, "executor", scope=scope)["bridge_session_id"]
+            reviewer = (
+                executor
+                if conversation_url
+                else self.register(db, eid, "reviewer", scope=scope)["bridge_session_id"]
+            )
             db.execute(
                 "INSERT INTO experiments(id,key_hash,signature,plan,max_reworks,deadline,"
                 "executor,reviewer,executor_model,reviewer_model,state) "
@@ -139,10 +161,11 @@ class Experiments:
                     eid,
                     key,
                     sig,
-                    canonical(stages),
+                    canonical(stages or []),
                     max_reworks,
                     deadline,
-                    *sessions,
+                    executor,
+                    reviewer,
                     executor_model,
                     reviewer_model,
                 ),
@@ -150,10 +173,29 @@ class Experiments:
             if conversation_url:
                 db.execute("INSERT INTO chrome_experiments VALUES(?,?)", (eid, conversation_url))
             exp = self.get(db, eid)
-            task_id = self.enqueue(db, exp, 1, 1, "executor")
             if conversation_url:
-                chrome_handoffs.create(db, eid, task_id, "bind")
+                self.queue_web_task(db, exp, 1, first_task)
+            else:
+                self.enqueue(db, exp, 1, 1, "executor")
             return self.view(db, exp)
+
+    def queue_web_task(self, db, exp, number, instruction):
+        task = self.register(
+            db,
+            exp["id"],
+            f"web/{number}",
+            scope=None,
+            session=exp["executor"],
+            prompt=instruction,
+            model=exp["executor_model"],
+            timeout=86400,
+        )
+        db.execute(
+            "INSERT INTO experiment_turns(experiment,stage,round,role,task,operator_instruction) "
+            "VALUES(?,?,1,'executor',?,?)",
+            (exp["id"], number, task["task_id"], self.store.redact(instruction)),
+        )
+        return task["task_id"]
 
     def enqueue(self, db, exp, stage, round_no, role, handoff=""):
         criteria = json.loads(exp["plan"])[stage - 1]
@@ -191,8 +233,6 @@ class Experiments:
             "INSERT INTO experiment_turns(experiment,stage,round,role,task) VALUES(?,?,?,?,?)",
             (exp["id"], stage, round_no, role, task["task_id"]),
         )
-        if role == "reviewer" and chrome_handoffs.binding(db, exp["id"]):
-            chrome_handoffs.create(db, exp["id"], task["task_id"], "review")
         return task["task_id"]
 
     def set_state(self, db, exp, state, reason=None):
@@ -215,7 +255,8 @@ class Experiments:
                         self.set_state(db, exp, "paused", str(exc))
 
     def step(self, db, exp):
-        turn = latest_turn(db, exp["id"])
+        web = chrome_handoffs.binding(db, exp["id"])
+        turn = latest_turn(db, exp["id"], executor_only=bool(web))
         if exp["deadline"] is not None and time.time() >= exp["deadline"]:
             self.stop_turn(db, turn, cancel_running=True)
             self.set_state(db, exp, "paused", "实验已到截止时间")
@@ -225,6 +266,13 @@ class Experiments:
         reconcile_jobs(db, task_id=turn["task"])
         jobs = job_rows(db, turn["task"])
         if any(j["state"] in ACTIVE for j in jobs):
+            return
+        if (
+            web
+            and turn["state"] != "interrupted"
+            and not any(j["state"] == "interrupted" for j in jobs)
+        ):
+            chrome_handoffs.completed(db, exp["id"], turn["task"])
             return
         if turn["state"] != "succeeded" or any(j["state"] == "interrupted" for j in jobs):
             reason = turn["reason"] or next(
@@ -278,7 +326,10 @@ class Experiments:
 
     def stop(self, db, exp):
         if exp["state"] in {"active", "paused"}:
-            self.stop_turn(db, latest_turn(db, exp["id"]), cancel_running=False)
+            turn = latest_turn(
+                db, exp["id"], executor_only=bool(chrome_handoffs.binding(db, exp["id"]))
+            )
+            self.stop_turn(db, turn, cancel_running=False)
             self.set_state(db, exp, "stopped", "已停止后续轮次")
 
     def status(self, eid, *, stop=False):
@@ -290,74 +341,70 @@ class Experiments:
                 exp = self.get(db, eid)
             return self.view(db, exp, include_evidence=not stop)
 
-    def submit_review(self, experiment_id, handoff_id, receipt, review):
+    def dispatch(self, experiment_id, after_task_id, receipt, action, conclusion, next_task=None):
         self.store.setup()
         with self.store.transaction() as db:
             exp = self.get(db, experiment_id)
             row = db.execute(
-                "SELECT * FROM chrome_handoffs WHERE experiment=? AND task=?",
-                (experiment_id, handoff_id),
+                "SELECT * FROM chrome_handoffs WHERE experiment=? AND task=? AND kind='completion'",
+                (experiment_id, after_task_id),
             ).fetchone()
             if not row or not hmac.compare_digest(row["receipt"], receipt):
-                raise TaskError("Invalid Chrome handoff or receipt")
-            if (row["kind"] == "bind") != (review is None):
-                raise TaskError("Supply null for binding or a verdict for a stage review")
-            decision = Review.model_validate(review).model_dump() if review is not None else None
-            signature = digest(canonical(decision))
-            accepted = {
-                "status": "accepted",
-                "experiment_id": experiment_id,
-                "handoff_id": handoff_id,
-            }
+                raise TaskError("Invalid completion notification or receipt")
+            signature = digest(canonical([action, conclusion, next_task]))
             if row["state"] == "done":
                 if signature == row["submission_hash"]:
-                    return accepted
-                raise TaskError("This handoff already has a different submission")
-            turn = latest_turn(db, experiment_id)
+                    return json.loads(row["dispatch"])
+                raise TaskError("This completed task already has a different dispatch")
+            turn = latest_turn(db, experiment_id, executor_only=True)
             if (
                 exp["state"] != "active"
-                or turn["task"] != handoff_id
-                or turn["state"] != "queued"
-                or (exp["deadline"] is not None and exp["deadline"] <= time.time())
+                or turn["task"] != after_task_id
                 or row["state"] not in {"uncertain", "sent"}
+                or (exp["deadline"] is not None and exp["deadline"] <= time.time())
             ):
-                raise TaskError("This Chrome handoff is not awaiting a submission")
-            task = self.store.task(db, handoff_id)
-            if decision is not None:
-                result = {k: self.store.redact(v) for k, v in decision.items()}
-                self.store.finish(db, task, "succeeded", result=canonical(result))
+                raise TaskError("This task is not awaiting a dispatch")
+            conclusion = self.store.redact(conclusion)
+            result = {
+                "experiment_id": experiment_id,
+                "after_task_id": after_task_id,
+                "action": action,
+                "conclusion": conclusion,
+            }
+            if action == "continue":
+                result["task_id"] = self.queue_web_task(db, exp, turn["stage"] + 1, next_task)
+                result["status"] = "queued"
+            else:
+                result["status"] = "paused" if action == "pause" else "completed"
+                self.set_state(db, exp, result["status"], conclusion if action == "pause" else None)
             db.execute(
-                "UPDATE chrome_handoffs SET state='done',submission_hash=?,lease=NULL,"
+                "UPDATE chrome_handoffs SET state='done',submission_hash=?,dispatch=?,lease=NULL,"
                 "lease_until=NULL,next_poll=0,detail=NULL WHERE task=?",
-                (signature, handoff_id),
+                (signature, canonical(result), after_task_id),
             )
-            db.execute("DELETE FROM chrome_notices WHERE task=?", (handoff_id,))
-            self.store.event(db, task, "chrome_handoff_completed")
+            db.execute("DELETE FROM chrome_notices WHERE task=?", (after_task_id,))
+            self.store.event(db, self.store.task(db, after_task_id), "chrome_dispatched")
             chrome_events.signal_change(db)
-            return accepted
+            return result
 
     def resume(self, eid, after_task_id, instruction):
         self.store.setup()
         with self.store.transaction() as db:
             exp = self.get(db, eid)
             previous = db.execute(
-                "SELECT operator_instruction FROM experiment_turns "
-                "WHERE experiment=? AND resume_from=?",
+                "SELECT x.operator_instruction,t.prompt FROM experiment_turns x "
+                "JOIN tasks t ON t.id=x.task "
+                "WHERE x.experiment=? AND x.resume_from=?",
                 (eid, after_task_id),
             ).fetchone()
-            if previous and previous[0] == instruction:
+            if previous and instruction in (previous["operator_instruction"], previous["prompt"]):
                 return self.view(db, exp)
-            turn = latest_turn(db, eid)
+            web = chrome_handoffs.binding(db, eid)
+            turn = latest_turn(db, eid, executor_only=bool(web))
             if exp["state"] != "paused" or turn["task"] != after_task_id:
                 raise TaskError("Select the current paused turn and read its decision request")
             if exp["deadline"] is not None and exp["deadline"] <= time.time():
                 raise TaskError("Experiment deadline has passed")
-            if db.execute(
-                "SELECT 1 FROM chrome_handoffs WHERE experiment=? AND kind='bind' "
-                "AND state!='done'",
-                (eid,),
-            ).fetchone():
-                raise TaskError("Chrome binding was interrupted. Start a new bound experiment")
             jobs = job_rows(db, turn["task"])
             if (
                 turn["state"] not in TERMINAL
@@ -365,6 +412,13 @@ class Experiments:
                 or any(j["state"] in (*ACTIVE, "interrupted") for j in jobs)
             ):
                 raise TaskError("Resolve the unconfirmed task or job before another round")
+            if web:
+                tid = self.queue_web_task(db, exp, turn["stage"] + 1, instruction)
+                db.execute(
+                    "UPDATE experiment_turns SET resume_from=? WHERE task=?", (after_task_id, tid)
+                )
+                self.set_state(db, exp, "active")
+                return self.view(db, self.get(db, eid))
             if turn["role"] == "executor" and turn["state"] == "succeeded":
                 # An operator reconciled the previously unknown execution. Review its actual output.
                 handoff = execution_evidence(db, turn["task"], jobs)
@@ -398,8 +452,9 @@ class Experiments:
         for turn in turns:
             if turn["review"]:
                 turn["review"] = json.loads(turn["review"])
-        current = turns[-1]
+        binding = chrome_handoffs.binding(db, exp["id"])
         executor = next(t for t in reversed(turns) if t["role"] == "executor")
+        current = executor if binding else turns[-1]
         jobs = [receipt(j) for j in job_rows(db, executor["task_id"])]
         task = self.store.task(db, current["task_id"])
         approvals = (
@@ -423,22 +478,25 @@ class Experiments:
             elif current["status"] in TERMINAL and any(j["status"] in ACTIVE for j in jobs):
                 phase = "waiting_jobs"
         plan = json.loads(exp["plan"])
+        current_plan = plan[current["stage"] - 1] if current["stage"] <= len(plan) else {}
+        if binding and current["operator_instruction"]:
+            current_plan = {"task": current["operator_instruction"], "acceptance": ""}
         view = {
             "experiment_id": exp["id"],
             "status": exp["state"],
             "phase": phase,
             "stage": current["stage"],
-            "stage_count": len(plan),
+            "stage_count": None if binding else len(plan),
             "round": current["round"],
-            "stage_plan": plan[current["stage"] - 1],
+            "stage_plan": current_plan,
             "current_task_id": current["task_id"],
             "current_task_status": current["status"],
             "executor_session_id": exp["executor"],
-            "reviewer_session_id": exp["reviewer"],
+            "reviewer_session_id": None if binding else exp["reviewer"],
             "executor_model": exp["executor_model"],
             "reviewer_model": exp["reviewer_model"],
             "deadline_at": iso(exp["deadline"]),
-            "max_reworks": exp["max_reworks"],
+            "max_reworks": None if binding else exp["max_reworks"],
             "latest_review": next(
                 (
                     dict(t["review"], stage=t["stage"], round=t["round"])
@@ -453,11 +511,16 @@ class Experiments:
             or task["state"] not in TERMINAL
             or any(j["status"] in ACTIVE for j in jobs),
         }
-        binding = chrome_handoffs.binding(db, exp["id"])
         view["review_backend"] = "chatgpt_chrome" if binding else "codex"
         if binding:
             chrome_handoffs.describe(db, view, current["task_id"])
-            if include_evidence and "handoff_id" in view and current["role"] == "reviewer":
+            records = db.execute(
+                "SELECT h.dispatch FROM chrome_handoffs h JOIN experiment_turns x ON h.task=x.task "
+                "WHERE h.experiment=? AND h.dispatch IS NOT NULL ORDER BY x.seq",
+                (exp["id"],),
+            )
+            view["dispatches"] = [json.loads(r[0]) for r in records]
+            if include_evidence and current["status"] in TERMINAL:
                 view["execution_evidence"] = {
                     "executor_task_id": executor["task_id"],
                     **execution_evidence(
@@ -468,7 +531,7 @@ class Experiments:
             return {**view, "approvals": approvals}
         return {
             **view,
-            "plan": plan,
+            **({} if binding else {"plan": plan}),
             "turns": turns,
             "pending_approvals": [{"approval_id": a["id"], "type": a["type"]} for a in approvals],
         }
