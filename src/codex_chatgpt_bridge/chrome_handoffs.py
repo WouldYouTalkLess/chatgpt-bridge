@@ -1,6 +1,5 @@
 """Durable handoffs between one ChatGPT conversation and the experiment ledger."""
 
-import json
 import re
 import time
 from uuid import uuid4
@@ -30,12 +29,12 @@ def binding(db, eid):
 def create(db, eid, task, kind):
     db.execute(
         "INSERT INTO chrome_handoffs(experiment,task,kind,receipt) VALUES(?,?,?,?)",
-        (eid, task, kind, str(uuid4())),
+        (eid, task, kind, uuid4().hex),
     )
     signal_change(db)
 
 
-def describe(db, view, task, include_receipt):
+def describe(db, view, task):
     row = db.execute("SELECT * FROM chrome_handoffs WHERE task=?", (task,)).fetchone()
     if not row or row["state"] == "done" or view["status"] != "active":
         return
@@ -46,11 +45,10 @@ def describe(db, view, task, include_receipt):
     }[row["state"]]
     if row["kind"] == "bind" and row["state"] == "pending":
         view["phase"] = "chrome_binding"
+    if row["kind"] == "bind" and row["state"] == "sent":
+        view["phase"] = "chrome_bind_ack"
     view["chrome_detail"] = row["detail"]
     view["handoff_id"] = task
-    if include_receipt:
-        # Only experiment_status returns this value. The browser transport never supplies it.
-        view["web_receipt"] = row["receipt"]
 
 
 def exchange(
@@ -96,6 +94,11 @@ def exchange(
             return {"action": "idle"}
         eid, tid = row["experiment"], row["task"]
         flows.get(db, eid)
+        if row["state"] == "sent" and operation in {"notify", "poll", "take-notice"}:
+            # Keep the conversation reserved while the web tool call is outstanding.
+            if operation == "notify" and row["deadline"] is not None:
+                return {"action": "idle", "wake_at": row["deadline"]}
+            return {"action": "idle"}
         if operation == "ack-notice":
             if task != tid or not token or token != row["token"]:
                 return {"action": "stale"}
@@ -130,23 +133,11 @@ def exchange(
             packet = {
                 "experiment_id": eid,
                 "handoff_id": tid,
+                "receipt": row["receipt"],
                 "kind": row["kind"],
                 "stage": row["stage"],
                 "round": row["round"],
             }
-            if row["kind"] == "review":
-                executor = db.execute(
-                    "SELECT task FROM experiment_turns WHERE experiment=? AND stage=? "
-                    "AND round=? AND role='executor'",
-                    (eid, row["stage"], row["round"]),
-                ).fetchone()[0]
-                packet["executor_task_id"] = executor
-                packet["job_ids"] = [
-                    j[0]
-                    for j in db.execute(
-                        "SELECT id FROM project_jobs WHERE task=? ORDER BY created,id", (executor,)
-                    )
-                ]
             return {"action": "send" if send else "observe", "lease": token, "packet": packet}
 
         if task != tid:
@@ -166,32 +157,9 @@ def exchange(
             return {"action": "stale"}
         state = row["state"]
         status = outcome["status"]
-        delay = 30
+        delay = 0
         detail = None
-        if status == "reply":
-            from .experiments import Review
-
-            reply = outcome.get("reply")
-            if (
-                isinstance(reply, dict)
-                and reply.get("handoff_id") == tid
-                and (reply.get("receipt") == row["receipt"])
-            ):
-                if row["kind"] == "review":
-                    try:
-                        review = Review.model_validate(reply.get("review"))
-                    except ValueError:
-                        raise TaskError("Web reply has an invalid review") from None
-                    text = {k: store.redact(v) for k, v in review.model_dump().items()}
-                    store.finish(db, store.task(db, tid), "succeeded", result=json.dumps(text))
-                elif reply.get("review") is not None:
-                    raise TaskError("Binding reply must contain a null review")
-                state = "done"
-                store.event(db, store.task(db, tid), "chrome_handoff_completed")
-            else:
-                state = "sent"
-                detail = "网页答复与本轮回执不符，等待原对话给出匹配答复"
-        elif status == "sent":
+        if status == "sent":
             state = "sent"
         elif status == "unavailable_before_send" and state == "uncertain" and row["may_send"]:
             # The driver explicitly observed that it did not attempt submission.
@@ -209,7 +177,7 @@ def exchange(
         db.execute(
             "UPDATE chrome_handoffs SET state=?,lease=NULL,lease_until=NULL,"
             "next_poll=?,detail=? WHERE task=?",
-            (state, now + delay, detail, tid),
+            (state, now + delay if delay else 0, detail, tid),
         )
         signal_change(db)
         return {"action": state, "experiment_id": eid}

@@ -144,7 +144,7 @@ CREATE TABLE IF NOT EXISTS chrome_handoffs (
  task TEXT PRIMARY KEY REFERENCES tasks(id), experiment TEXT NOT NULL REFERENCES chrome_experiments,
  kind TEXT NOT NULL, receipt TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
  lease TEXT, lease_until REAL, may_send INTEGER NOT NULL DEFAULT 0,
- next_poll REAL NOT NULL DEFAULT 0, detail TEXT
+ next_poll REAL NOT NULL DEFAULT 0, detail TEXT, submission_hash TEXT
 );
 CREATE INDEX IF NOT EXISTS chrome_rounds ON chrome_handoffs(experiment);
 CREATE TABLE IF NOT EXISTS chrome_notices (
@@ -191,6 +191,17 @@ class TaskStore:
             for column in ("executor_model", "reviewer_model"):
                 if column not in columns:
                     db.execute(f"ALTER TABLE experiments ADD COLUMN {column} TEXT")
+            columns = {r["name"] for r in db.execute("PRAGMA table_info(chrome_handoffs)")}
+            if "submission_hash" not in columns:
+                # Old notifications asked for a JSON chat reply and their receipts were public
+                # in experiment_status. Re-notify unfinished handoffs with fresh private receipts.
+                db.execute("ALTER TABLE chrome_handoffs ADD COLUMN submission_hash TEXT")
+                db.execute(
+                    "UPDATE chrome_handoffs SET receipt=lower(hex(randomblob(16))),state='pending',"
+                    "lease=NULL,lease_until=NULL,may_send=0,next_poll=0,detail=NULL "
+                    "WHERE state!='done'"
+                )
+                db.execute("DELETE FROM chrome_notices")
             if not db.execute("SELECT 1 FROM meta WHERE key='legacy-v1'").fetchone():
                 if self.legacy and self.legacy.exists():
                     for r in CodexSessionStore(self.legacy).list():

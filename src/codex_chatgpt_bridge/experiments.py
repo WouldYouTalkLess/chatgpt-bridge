@@ -1,25 +1,18 @@
 """Optional, ordered experiments over two durable Codex sessions."""
 
+import hmac
 import json
 import time
 from datetime import datetime
-from typing import Literal
 from uuid import uuid4
 
-from pydantic import Field, ValidationError
+from pydantic import ValidationError
 
 from . import chrome_events, chrome_handoffs, task_approvals
 from .project_jobs import ACTIVE, iso, receipt
 from .task_policy import native_scope
 from .task_store import DEFAULT_OWNER, TERMINAL, TaskError, canonical, digest, reconcile_jobs
-from .task_tools import Inputs
-
-
-class Review(Inputs):
-    verdict: Literal["pass", "rework", "blocked"]
-    reason: str = Field(min_length=1, max_length=3000)
-    evidence: str = Field(min_length=1, max_length=4000)
-    next_action: str = Field(max_length=3000)
+from .task_tools import Review
 
 
 def latest_turn(db, eid):
@@ -249,13 +242,7 @@ class Experiments:
         result = db.execute("SELECT result FROM tasks WHERE id=?", (turn["task"],)).fetchone()[0]
         try:
             review = Review.model_validate_json(result or "")
-            if (
-                not review.evidence.strip()
-                or not review.reason.strip()
-                or (review.verdict != "pass" and not review.next_action.strip())
-            ):
-                raise ValueError
-        except (ValidationError, ValueError):
+        except ValidationError:
             self.set_state(db, exp, "paused", "审查答复缺少有效的结论、依据或后续操作")
             return
         db.execute(
@@ -301,7 +288,53 @@ class Experiments:
             if stop:
                 self.stop(db, exp)
                 exp = self.get(db, eid)
-            return self.view(db, exp, web_receipt=not stop)
+            return self.view(db, exp, include_evidence=not stop)
+
+    def submit_review(self, experiment_id, handoff_id, receipt, review):
+        self.store.setup()
+        with self.store.transaction() as db:
+            exp = self.get(db, experiment_id)
+            row = db.execute(
+                "SELECT * FROM chrome_handoffs WHERE experiment=? AND task=?",
+                (experiment_id, handoff_id),
+            ).fetchone()
+            if not row or not hmac.compare_digest(row["receipt"], receipt):
+                raise TaskError("Invalid Chrome handoff or receipt")
+            if (row["kind"] == "bind") != (review is None):
+                raise TaskError("Supply null for binding or a verdict for a stage review")
+            decision = Review.model_validate(review).model_dump() if review is not None else None
+            signature = digest(canonical(decision))
+            accepted = {
+                "status": "accepted",
+                "experiment_id": experiment_id,
+                "handoff_id": handoff_id,
+            }
+            if row["state"] == "done":
+                if signature == row["submission_hash"]:
+                    return accepted
+                raise TaskError("This handoff already has a different submission")
+            turn = latest_turn(db, experiment_id)
+            if (
+                exp["state"] != "active"
+                or turn["task"] != handoff_id
+                or turn["state"] != "queued"
+                or (exp["deadline"] is not None and exp["deadline"] <= time.time())
+                or row["state"] not in {"uncertain", "sent"}
+            ):
+                raise TaskError("This Chrome handoff is not awaiting a submission")
+            task = self.store.task(db, handoff_id)
+            if decision is not None:
+                result = {k: self.store.redact(v) for k, v in decision.items()}
+                self.store.finish(db, task, "succeeded", result=canonical(result))
+            db.execute(
+                "UPDATE chrome_handoffs SET state='done',submission_hash=?,lease=NULL,"
+                "lease_until=NULL,next_poll=0,detail=NULL WHERE task=?",
+                (signature, handoff_id),
+            )
+            db.execute("DELETE FROM chrome_notices WHERE task=?", (handoff_id,))
+            self.store.event(db, task, "chrome_handoff_completed")
+            chrome_events.signal_change(db)
+            return accepted
 
     def resume(self, eid, after_task_id, instruction):
         self.store.setup()
@@ -351,7 +384,7 @@ class Experiments:
             self.set_state(db, exp, "active")
             return self.view(db, self.get(db, eid))
 
-    def view(self, db, exp, *, card=False, web_receipt=False):
+    def view(self, db, exp, *, card=False, include_evidence=False):
         turns = [
             dict(row)
             for row in db.execute(
@@ -423,11 +456,14 @@ class Experiments:
         binding = chrome_handoffs.binding(db, exp["id"])
         view["review_backend"] = "chatgpt_chrome" if binding else "codex"
         if binding:
-            chrome_handoffs.describe(db, view, current["task_id"], web_receipt)
-            if "web_receipt" in view and current["role"] == "reviewer":
-                view["execution_evidence"] = execution_evidence(
-                    db, executor["task_id"], job_rows(db, executor["task_id"])
-                )
+            chrome_handoffs.describe(db, view, current["task_id"])
+            if include_evidence and "handoff_id" in view and current["role"] == "reviewer":
+                view["execution_evidence"] = {
+                    "executor_task_id": executor["task_id"],
+                    **execution_evidence(
+                        db, executor["task_id"], job_rows(db, executor["task_id"])
+                    ),
+                }
         if card:
             return {**view, "approvals": approvals}
         return {

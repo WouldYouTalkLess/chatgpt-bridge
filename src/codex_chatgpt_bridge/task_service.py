@@ -70,6 +70,11 @@ class TaskService:
     async def experiment_status(self, *, experiment_id):
         return await asyncio.to_thread(self.experiments.status, experiment_id)
 
+    async def experiment_submit_review(self, **args):
+        accepted = await asyncio.to_thread(self.experiments.submit_review, **args)
+        self.runtime.wake.set()
+        return accepted
+
     async def experiment_stop(self, *, experiment_id):
         return await asyncio.to_thread(self.experiments.status, experiment_id, stop=True)
 

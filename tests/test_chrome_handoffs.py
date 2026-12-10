@@ -1,15 +1,18 @@
+import asyncio
 import json
 import subprocess
 import sys
 import time
 
 import pytest
+from fastapi.testclient import TestClient
 from test_durable_tasks import calls, running
 from test_experiments import phase, plan, tool
 
 from codex_chatgpt_bridge.chrome_handoffs import conversation, exchange
 from codex_chatgpt_bridge.chrome_relay import browser_prompt, observe
 from codex_chatgpt_bridge.config import save_config
+from codex_chatgpt_bridge.mcp import create_app
 from codex_chatgpt_bridge.task_store import TaskError
 
 URL = "https://chatgpt.com/c/10000000-0000-0000-0000-000000000001"
@@ -51,7 +54,9 @@ async def answer(g, work, verdict=None, evidence="confirmed"):
         "structuredContent"
     ]
     assert p["handoff_id"] == status["current_task_id"]
-    assert status["web_receipt"] not in browser_prompt(URL, work)
+    assert p["receipt"] not in json.dumps(status) and "experiment_submit_review" in browser_prompt(
+        URL, work
+    )
     review = None
     if verdict:
         assert status["execution_evidence"]["executor_report"]
@@ -61,9 +66,121 @@ async def answer(g, work, verdict=None, evidence="confirmed"):
             reason="checked",
             next_action="" if verdict == "pass" else "inspect metric",
         )
-    reply = dict(handoff_id=p["handoff_id"], receipt=status["web_receipt"], review=review)
-    assert report(g, work, status="reply", reply=reply) == "done"
-    return reply
+    submission = dict(
+        experiment_id=p["experiment_id"],
+        handoff_id=p["handoff_id"],
+        receipt=p["receipt"],
+        review=review,
+    )
+    ack = (await tool(g, "experiment_submit_review", **submission))["structuredContent"]
+    assert ack == {
+        "status": "accepted",
+        "experiment_id": p["experiment_id"],
+        "handoff_id": p["handoff_id"],
+    }
+    return submission
+
+
+async def test_direct_submission_is_bound_atomic_and_idempotent(site):
+    project, _, _, _, build = site
+    g = build()
+    eid = await start(g, project, "stage")
+    bind = poll(g)
+    submission = dict(
+        experiment_id=eid,
+        handoff_id=bind["packet"]["handoff_id"],
+        receipt=bind["packet"]["receipt"],
+        review=None,
+    )
+    verdict = dict(verdict="pass", reason="checked", evidence="metric", next_action="")
+    with pytest.raises(TaskError, match="binding"):
+        await tool(g, "experiment_submit_review", **(submission | {"review": verdict}))
+    # A fast web callback can arrive before the Mac records the send.
+    first, retry = await asyncio.gather(
+        *(tool(g, "experiment_submit_review", **submission) for _ in range(2))
+    )
+    assert first == retry and first["structuredContent"]["status"] == "accepted"
+    assert report(g, bind, status="sent") == "idle"
+    async with running(g):
+        await phase(g, eid, "chrome_send")
+        stage = poll(g)
+        args = dict(
+            experiment_id=eid,
+            handoff_id=stage["packet"]["handoff_id"],
+            receipt=stage["packet"]["receipt"],
+            review=verdict,
+        )
+        with pytest.raises(TaskError, match="receipt"):
+            await tool(g, "experiment_submit_review", **(args | {"receipt": submission["receipt"]}))
+        with pytest.raises(ValueError, match="Invalid arguments"):
+            await tool(
+                g, "experiment_submit_review", **(args | {"review": verdict | {"evidence": " "}})
+            )
+        with pytest.raises(TaskError, match="Unknown Chrome handoff outcome"):
+            report(g, stage, status="reply", reply=args)
+        assert report(g, stage, status="sent") == "sent"
+        await tool(g, "experiment_submit_review", **args)
+        done = await phase(g, eid, "completed")
+    assert len(done["turns"]) == 2 and done["latest_review"]["verdict"] == "pass"
+    restored = build()
+    assert (await tool(restored, "experiment_submit_review", **args))["structuredContent"][
+        "status"
+    ] == "accepted"
+    with pytest.raises(TaskError, match="different submission"):
+        await tool(
+            restored,
+            "experiment_submit_review",
+            **(args | {"review": verdict | {"reason": "changed"}}),
+        )
+
+
+async def test_legacy_delivered_message_gets_new_direct_notification(site):
+    project, _, _, _, build = site
+    g = build()
+    eid = await start(g, project, "stage")
+    old = poll(g)
+    assert report(g, old, status="sent") == "sent"
+    # Reproduce a pre-upgrade table without the new column and with an already sent message.
+    with g.task_store.transaction() as db:
+        db.execute("ALTER TABLE chrome_handoffs RENAME COLUMN submission_hash TO legacy_fixture")
+    g = build()
+    new = poll(g)
+    assert new["action"] == "send" and new["packet"]["handoff_id"] == old["packet"]["handoff_id"]
+    assert new["packet"]["receipt"] != old["packet"]["receipt"]
+    assert report(g, old, status="sent") == "stale"
+    with pytest.raises(TaskError, match="receipt"):
+        await answer(g, old)
+    await answer(g, new)
+    assert g.task_store.claim()["id"] == new["packet"]["handoff_id"]
+    assert (await g.experiment_status(experiment_id=eid))["round"] == 1
+
+
+async def test_chatgpt_connector_discovers_and_calls_direct_review(site):
+    project, _, cfg, _, build = site
+    g = build()
+    client = TestClient(create_app(g))
+
+    def rpc(method, **params):
+        return client.post(
+            f"/mcp/{cfg.connector_secret}", json={"id": 1, "method": method, "params": params}
+        ).json()
+
+    spec = next(
+        t for t in rpc("tools/list")["result"]["tools"] if t["name"] == "experiment_submit_review"
+    )
+    assert spec["annotations"]["idempotentHint"] and not spec["annotations"]["readOnlyHint"]
+    eid = await start(g, project, "stage")
+    work = poll(g)
+    packet = work["packet"]
+    assert report(g, work, status="sent") == "sent"
+    args = dict(
+        experiment_id=eid, handoff_id=packet["handoff_id"], receipt=packet["receipt"], review=None
+    )
+    wrong = rpc("tools/call", name=spec["name"], arguments=args | {"receipt": "0" * 32})
+    assert "error" in wrong and not g.task_store.claim()
+    ack = rpc("tools/call", name=spec["name"], arguments=args)["result"]["structuredContent"]
+    assert ack == {"status": "accepted", "handoff_id": args["handoff_id"], "experiment_id": eid}
+    assert g.task_store.claim()["id"] == args["handoff_id"]
 
 
 async def test_two_stage_web_experiment_rework_and_recovery(site, monkeypatch):
@@ -87,7 +204,12 @@ async def test_two_stage_web_experiment_rework_and_recovery(site, monkeypatch):
     g = build()
     g.experiments.advance()
     work = poll(g)
-    assert work["action"] == "send" and work["packet"]["job_ids"] == launched
+    assert work["action"] == "send" and "job_ids" not in work["packet"]
+    view = (await tool(g, "experiment_status", experiment_id=eid))["structuredContent"]
+    evidence = view["execution_evidence"]
+    assert [job["id"] for job in evidence["jobs"]] == launched
+    executor = await tool(g, "codex_task_result", task_id=evidence["executor_task_id"])
+    assert executor["structuredContent"]["status"] == "succeeded"
     assert "project_job_result" in browser_prompt(URL, work)
     assert poll(g)["action"] == "idle"
     # Crash after the click but before recording delivery. Never issue a second send permit.
@@ -102,9 +224,10 @@ async def test_two_stage_web_experiment_rework_and_recovery(site, monkeypatch):
     assert (await phase(g, eid, "chrome_reply"))["round"] == 1
     immediately(g)
     assert not (project / "metric.json").exists()
-    work = poll(g)
-    reply = await answer(g, work, "rework", "metric.json missing")
-    assert report(g, work, status="reply", reply=reply) == "idle"
+    assert poll(g)["action"] == "idle"
+    submission = await answer(g, work, "rework", "metric.json missing")
+    again = await tool(g, "experiment_submit_review", **submission)
+    assert again["structuredContent"]["status"] == "accepted"
     async with running(g):
         await phase(g, eid, "chrome_send")
         work = poll(g)
@@ -146,12 +269,18 @@ async def test_uncertain_delivery_retry_stop_and_wrong_receipt(site):
     assert exchange(g.experiments, URL, "retry-unsent", task=tid)["action"] == "retry"
     work = poll(g)
     assert work["action"] == "send"
-    assert report(g, work, status="reply", reply={"handoff_id": tid, "receipt": "old"}) == "sent"
+    submission = dict(
+        experiment_id=eid, handoff_id=tid, receipt=work["packet"]["receipt"], review=None
+    )
+    with pytest.raises(TaskError, match="receipt"):
+        await tool(g, "experiment_submit_review", **(submission | {"receipt": "0" * 32}))
     assert not g.task_store.claim()
     immediately(g)
     work = poll(g)
     await tool(g, "experiment_stop", experiment_id=eid)
     assert report(g, work, status="sent") == "idle"
+    with pytest.raises(TaskError, match="not awaiting"):
+        await tool(g, "experiment_submit_review", **submission)
     assert (await phase(g, eid, "stopped"))["current_task_status"] == "cancelled"
 
 
@@ -169,6 +298,8 @@ async def test_deadline_and_backend_options(site):
     with g.task_store.transaction() as db:
         db.execute("UPDATE experiments SET deadline=? WHERE id=?", (time.time() - 1, eid))
     assert report(g, work, status="sent") == "idle"
+    with pytest.raises(TaskError, match="not awaiting"):
+        await answer(g, work)
     g.experiments.advance()
     assert (await phase(g, eid, "paused"))["error"]
 
@@ -192,7 +323,7 @@ def test_only_conversation_urls(url):
 async def test_relay_cli_desktop_transport(site):
     project, _, _, path, build = site
     g = build()
-    eid = await start(g, project, "check")
+    await start(g, project, "check")
     cmd = [
         sys.executable,
         "-m",
@@ -206,22 +337,19 @@ async def test_relay_cli_desktop_transport(site):
     work = json.loads(subprocess.check_output([*cmd, "--take"]))
     assert work["packet"]["kind"] == "bind" and URL in work["instructions"]
     assert poll(g)["action"] == "idle"
-    status = await g.experiment_status(experiment_id=eid)
     tid = work["packet"]["handoff_id"]
     result = subprocess.check_output(
         [*cmd, "--report", tid, work["lease"]],
-        input=json.dumps(
-            {
-                "status": "reply",
-                "reply": {"handoff_id": tid, "receipt": status["web_receipt"], "review": None},
-            }
-        ).encode(),
+        input=b'{"status":"sent"}',
     )
-    assert result.strip() == b"done"
+    assert result.strip() == b"sent"
+    assert not g.task_store.claim()
+    await answer(g, work)
+    assert g.task_store.claim()["id"] == tid
     assert observe(URL, work, "nonexistent-fixture-codex")["status"] == "unavailable_before_send"
 
 
-async def test_cli_driver_checks_bound_reply_via_ssh(site, monkeypatch):
+async def test_cli_driver_confirms_delivery_via_ssh(site, monkeypatch):
     project, _, _, path, build = site
     g = build()
     eid = await start(g, project, "check")
@@ -240,12 +368,7 @@ async def test_cli_driver_checks_bound_reply_via_ssh(site, monkeypatch):
     )
     ssh.chmod(0o700)
     browser = bindir / "fixture-browser-codex"
-    response = json.dumps(
-        {
-            "status": "reply",
-            "reply": {"handoff_id": tid, "receipt": status["web_receipt"], "review": None},
-        }
-    )
+    response = json.dumps({"status": "sent"})
     browser.write_text(
         f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
         "assert sys.argv[1] == 'exec' and '--output-schema' in sys.argv\n"
@@ -272,8 +395,8 @@ async def test_cli_driver_checks_bound_reply_via_ssh(site, monkeypatch):
             "--once",
         ]
     )
-    assert result.decode().strip() == tid + " done"
-    assert g.task_store.claim()["id"] == tid
+    assert result.decode().strip() == tid + " sent"
+    assert not g.task_store.claim() and poll(g)["action"] == "idle"
 
 
 async def test_blocked_web_review_pauses_and_resumes(site):

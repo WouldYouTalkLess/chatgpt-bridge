@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .config import ToolProfile
 from .history_tools import HISTORY_TOOLS
@@ -120,6 +120,31 @@ class ExperimentId(Inputs):
     experiment_id: ID
 
 
+class Review(Inputs):
+    verdict: Literal["pass", "rework", "blocked"]
+    reason: str = Field(min_length=1, max_length=3000)
+    evidence: str = Field(min_length=1, max_length=4000)
+    next_action: str = Field(max_length=3000)
+
+    @model_validator(mode="after")
+    def check_decision(self):
+        if not self.reason.strip() or not self.evidence.strip():
+            raise ValueError("Supply a reason and evidence")
+        if self.verdict != "pass" and not self.next_action.strip():
+            raise ValueError("Supply the next action for rework or blocked")
+        return self
+
+
+class ExperimentSubmitReview(ExperimentId):
+    handoff_id: ID
+    receipt: str = Field(
+        pattern=r"^[0-9a-f]{32}$", description="Receipt in the Chrome notification."
+    )
+    review: Review | None = Field(
+        description="Null for initial binding, otherwise the stage review."
+    )
+
+
 class ExperimentResume(ExperimentId):
     after_task_id: ID
     instruction: str = Field(min_length=1, max_length=3000, pattern=r"\S")
@@ -161,6 +186,14 @@ class JobLogs(JobId):
 
 
 TOOLS = {
+    "experiment_submit_review": (
+        ExperimentSubmitReview,
+        "Submit a ChatGPT web experiment review",
+        "From the notified ChatGPT conversation, acknowledge the initial binding with review=null, "
+        "or submit pass, rework or blocked after inspecting this stage's results. Use the exact "
+        "experiment_id, handoff_id and receipt from the notification. Retrying the same submission "
+        "is safe. An accepted review advances the user's existing plan.",
+    ),
     "experiment_resume": (
         ExperimentResume,
         "Resume a paused experiment with a human decision",
@@ -348,6 +381,7 @@ def definitions():
                 in {
                     "experiment_start",
                     "experiment_resume",
+                    "experiment_submit_review",
                     "codex_task_submit",
                     "codex_session_continue",
                     "codex_session_start",
@@ -360,6 +394,8 @@ def definitions():
         for name, (model, title, description) in TOOLS.items()
     ]
     for tool in result:
+        if tool["name"] == "experiment_submit_review":
+            tool["annotations"]["idempotentHint"] = True
         if tool["name"] in {
             "codex_delegate",
             "codex_task_run",

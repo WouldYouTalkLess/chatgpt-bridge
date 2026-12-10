@@ -8,7 +8,7 @@ import time
 import pytest
 from test_chrome_handoffs import URL, report, start
 from test_durable_tasks import running
-from test_experiments import phase
+from test_experiments import phase, tool
 
 from codex_chatgpt_bridge.chrome_handoffs import exchange
 
@@ -49,7 +49,7 @@ async def test_notice_replay_queue_ack_and_late_browser(site):
     work = call("take-notice", retry)
     assert work["action"] == "observe"
     assert report(g, work, status="sent") == "sent"
-    assert call("notify")["wake_at"] > time.time()
+    assert call("notify") == {"action": "idle"}
 
 
 @pytest.mark.parametrize("disconnect", [False, True])
@@ -110,27 +110,28 @@ async def test_ssh_stream_drives_desktop_claim_and_web_review(site, monkeypatch,
         work = json.loads(subprocess.check_output(claim))
         assert work["action"] == "send" and work["packet"]["kind"] == kind
         assert json.loads(subprocess.check_output(claim))["action"] == "stale"
-        view = await g.experiment_status(experiment_id=eid)
-        assert view["web_receipt"] not in message
+        assert work["packet"]["receipt"] not in message
         review = (
             {"verdict": "pass", "reason": "checked", "evidence": "fixture", "next_action": ""}
             if kind == "review"
             else None
         )
-        observation = {
-            "status": "reply",
-            "reply": {
-                "handoff_id": work["packet"]["handoff_id"],
-                "receipt": view["web_receipt"],
-                "review": review,
-            },
-        }
+        observation = {"status": "sent"}
         assert (
             subprocess.check_output(
                 [*send_report, work["lease"]], input=json.dumps(observation).encode()
             ).strip()
-            == b"done"
+            == b"sent"
         )
+        ack = await tool(
+            g,
+            "experiment_submit_review",
+            experiment_id=eid,
+            handoff_id=work["packet"]["handoff_id"],
+            receipt=work["packet"]["receipt"],
+            review=review,
+        )
+        assert ack["structuredContent"]["status"] == "accepted"
 
     try:
         await deliver("bind")
@@ -178,7 +179,7 @@ async def test_idle_subscription_wakes_after_commit_and_closes_on_eof(site):
             await proc.wait()
 
 
-async def test_event_stream_wakes_at_reply_deadline_without_another_write(site):
+async def test_sent_event_stream_waits_for_web_callback_without_another_notice(site):
     project, _, _, config, build = site
     g = build()
     eid = await start(g, project, "check")
@@ -195,21 +196,25 @@ async def test_event_stream_wakes_at_reply_deadline_without_another_write(site):
         stdout=subprocess.PIPE,
     )
     try:
-        due = time.time() + 1
-        with g.task_store.transaction() as db:
-            db.execute("UPDATE chrome_handoffs SET next_poll=?", (due,))
+        assert exchange(g.experiments, URL, "notify") == {"action": "idle"}
         proc.stdin.write(json.dumps({"url": URL, "experiment_id": eid}).encode() + b"\n")
         await proc.stdin.drain()
         assert (
             json.loads(await asyncio.wait_for(proc.stdout.readline(), 5))["action"] == "listening"
         )
-        event = json.loads(await asyncio.wait_for(proc.stdout.readline(), 5))
-        assert time.time() >= due
-        assert event["action"] == "notice"
-        claim = exchange(
-            g.experiments, URL, "take-notice", task=event["task"], token=event["token"]
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(proc.stdout.readline(), 0.25)
+        await tool(
+            g,
+            "experiment_submit_review",
+            experiment_id=eid,
+            handoff_id=work["packet"]["handoff_id"],
+            receipt=work["packet"]["receipt"],
+            review=None,
         )
-        assert claim["action"] == "observe"
+        async with running(g):
+            event = json.loads(await asyncio.wait_for(proc.stdout.readline(), 8))
+            assert event["action"] == "notice" and event["task"] != work["packet"]["handoff_id"]
         proc.stdin.close()
         assert await asyncio.wait_for(proc.wait(), 5) == 0
     finally:
