@@ -62,10 +62,24 @@ class Experiments:
         self.gateway.check_execution(session, inspect=True)
         return row
 
-    def register(self, db, eid, key, *, scope, session=None, prompt=None, model=None, timeout=7200):
+    def register(
+        self,
+        db,
+        eid,
+        key,
+        *,
+        scope,
+        session=None,
+        prompt=None,
+        model=None,
+        reasoning_effort=None,
+        timeout=7200,
+    ):
         intent = {"experiment": eid, "key": key, "session": session, "prompt": prompt}
         if model is not None:
             intent["model"] = model
+        if reasoning_effort is not None:
+            intent["reasoning_effort"] = reasoning_effort
         return self.store.register(
             db=db,
             owner=DEFAULT_OWNER,
@@ -93,6 +107,8 @@ class Experiments:
         review_backend="codex",
         conversation_url=None,
         first_task=None,
+        model=None,
+        reasoning_effort=None,
     ):
         scope = native_scope(cwd)
         self.gateway.check_scope(scope)
@@ -134,6 +150,10 @@ class Experiments:
             raise TaskError("conversation_url requires review_backend=chatgpt_chrome")
         elif not stages or first_task is not None:
             raise TaskError("The two-Codex mode requires stages; first_task is for chatgpt_chrome")
+        if model is not None or reasoning_effort is not None:
+            if review_backend != "chatgpt_chrome" or not first_task:
+                raise TaskError("Per-turn model and reasoning_effort require a Chrome first_task")
+            intent.append({"model": model, "reasoning_effort": reasoning_effort})
         sig = digest(canonical(intent))
         self.store.setup()
         with self.store.transaction() as db:
@@ -174,12 +194,14 @@ class Experiments:
                 db.execute("INSERT INTO chrome_experiments VALUES(?,?)", (eid, conversation_url))
             exp = self.get(db, eid)
             if conversation_url:
-                self.queue_web_task(db, exp, 1, first_task)
+                self.queue_web_task(
+                    db, exp, 1, first_task, model=model, reasoning_effort=reasoning_effort
+                )
             else:
                 self.enqueue(db, exp, 1, 1, "executor")
             return self.view(db, exp)
 
-    def queue_web_task(self, db, exp, number, instruction):
+    def queue_web_task(self, db, exp, number, instruction, *, model=None, reasoning_effort=None):
         task = self.register(
             db,
             exp["id"],
@@ -187,7 +209,8 @@ class Experiments:
             scope=None,
             session=exp["executor"],
             prompt=instruction,
-            model=exp["executor_model"],
+            model=model or exp["executor_model"],
+            reasoning_effort=reasoning_effort,
             timeout=86400,
         )
         db.execute(
@@ -341,7 +364,18 @@ class Experiments:
                 exp = self.get(db, eid)
             return self.view(db, exp, include_evidence=not stop)
 
-    def dispatch(self, experiment_id, after_task_id, receipt, action, conclusion, next_task=None):
+    def dispatch(
+        self,
+        experiment_id,
+        after_task_id,
+        receipt,
+        action,
+        conclusion,
+        next_task=None,
+        *,
+        model=None,
+        reasoning_effort=None,
+    ):
         self.store.setup()
         with self.store.transaction() as db:
             exp = self.get(db, experiment_id)
@@ -351,7 +385,12 @@ class Experiments:
             ).fetchone()
             if not row or not hmac.compare_digest(row["receipt"], receipt):
                 raise TaskError("Invalid completion notification or receipt")
-            signature = digest(canonical([action, conclusion, next_task]))
+            intent = [action, conclusion, next_task]
+            if model is not None or reasoning_effort is not None:
+                if action != "continue":
+                    raise TaskError("Only continue accepts model and reasoning_effort")
+                intent.append({"model": model, "reasoning_effort": reasoning_effort})
+            signature = digest(canonical(intent))
             if row["state"] == "done":
                 if signature == row["submission_hash"]:
                     return json.loads(row["dispatch"])
@@ -372,7 +411,14 @@ class Experiments:
                 "conclusion": conclusion,
             }
             if action == "continue":
-                result["task_id"] = self.queue_web_task(db, exp, turn["stage"] + 1, next_task)
+                result["task_id"] = self.queue_web_task(
+                    db,
+                    exp,
+                    turn["stage"] + 1,
+                    next_task,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                )
                 result["status"] = "queued"
             else:
                 result["status"] = "paused" if action == "pause" else "completed"
@@ -387,19 +433,28 @@ class Experiments:
             chrome_events.signal_change(db)
             return result
 
-    def resume(self, eid, after_task_id, instruction):
+    def resume(self, eid, after_task_id, instruction, *, model=None, reasoning_effort=None):
         self.store.setup()
         with self.store.transaction() as db:
             exp = self.get(db, eid)
+            web = chrome_handoffs.binding(db, eid)
+            if not web and (model is not None or reasoning_effort is not None):
+                raise TaskError("Per-turn model and reasoning_effort require a Chrome task")
             previous = db.execute(
-                "SELECT x.operator_instruction,t.prompt FROM experiment_turns x "
+                "SELECT x.operator_instruction,t.prompt,m.model,m.reasoning_effort "
+                "FROM experiment_turns x "
                 "JOIN tasks t ON t.id=x.task "
+                "LEFT JOIN task_model_settings m ON m.task=t.id "
                 "WHERE x.experiment=? AND x.resume_from=?",
                 (eid, after_task_id),
             ).fetchone()
             if previous and instruction in (previous["operator_instruction"], previous["prompt"]):
+                if web and (previous["model"], previous["reasoning_effort"]) != (
+                    model or exp["executor_model"],
+                    reasoning_effort,
+                ):
+                    raise TaskError("This resume already has different model settings")
                 return self.view(db, exp)
-            web = chrome_handoffs.binding(db, eid)
             turn = latest_turn(db, eid, executor_only=bool(web))
             if exp["state"] != "paused" or turn["task"] != after_task_id:
                 raise TaskError("Select the current paused turn and read its decision request")
@@ -413,7 +468,14 @@ class Experiments:
             ):
                 raise TaskError("Resolve the unconfirmed task or job before another round")
             if web:
-                tid = self.queue_web_task(db, exp, turn["stage"] + 1, instruction)
+                tid = self.queue_web_task(
+                    db,
+                    exp,
+                    turn["stage"] + 1,
+                    instruction,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                )
                 db.execute(
                     "UPDATE experiment_turns SET resume_from=? WHERE task=?", (after_task_id, tid)
                 )

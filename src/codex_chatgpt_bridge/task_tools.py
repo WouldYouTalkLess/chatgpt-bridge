@@ -20,10 +20,10 @@ class Inputs(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class SubmitOptions(Inputs):
+class TurnSettings(Inputs):
     model: ModelId | None = Field(
         None,
-        description="Optional local Codex model ID for this turn only. Omit for the local default.",
+        description="Optional Codex model ID for this turn only. Omit for the configured default.",
     )
     reasoning_effort: str | None = Field(
         None,
@@ -33,6 +33,9 @@ class SubmitOptions(Inputs):
         description="Optional effort supported by the selected model, e.g. low, high or xhigh. "
         "Omit for the local default for this turn.",
     )
+
+
+class SubmitOptions(TurnSettings):
     idempotency_key: Key | None = Field(
         None,
         description="Reuse this key on every retry of the same intent. Use a fresh key for "
@@ -98,7 +101,7 @@ class Stage(Inputs):
     acceptance: str = Field(min_length=1, max_length=3000, pattern=r"\S")
 
 
-class ExperimentStart(Inputs):
+class ExperimentStart(TurnSettings):
     cwd: PathArg
     review_backend: Literal["codex", "chatgpt_chrome"] = "codex"
     conversation_url: str | None = Field(
@@ -144,7 +147,7 @@ class Review(Inputs):
         return self
 
 
-class ExperimentDispatch(ExperimentId):
+class ExperimentDispatch(ExperimentId, TurnSettings):
     after_task_id: ID
     receipt: str = Field(
         pattern=r"^[0-9a-f]{32}$", description="Receipt in the Chrome notification."
@@ -163,10 +166,14 @@ class ExperimentDispatch(ExperimentId):
     def check_next_task(self):
         if (self.action == "continue") != (self.next_task is not None):
             raise ValueError("Supply next_task exactly when action is continue")
+        if self.action != "continue" and (
+            self.model is not None or self.reasoning_effort is not None
+        ):
+            raise ValueError("Only continue accepts model and reasoning_effort")
         return self
 
 
-class ExperimentResume(ExperimentId):
+class ExperimentResume(ExperimentId, TurnSettings):
     after_task_id: ID
     instruction: str = Field(min_length=1, max_length=3000, pattern=r"\S")
 
@@ -211,7 +218,8 @@ TOOLS = {
         ExperimentDispatch,
         "Dispatch the next experiment task or close the run",
         "After reading the completed task and its jobs, record your conclusion. Use continue "
-        "with next_task to queue the exact instruction in the same executor session, pause when "
+        "with next_task in the same executor session. Choose model and reasoning_effort for "
+        "the next task's difficulty on continue. Use pause when "
         "human input is needed, or complete when the goal is met. Use the notification's "
         "experiment_id, after_task_id and receipt. Identical retries return the original result.",
     ),
@@ -219,14 +227,17 @@ TOOLS = {
         ExperimentResume,
         "Resume a paused experiment with a human decision",
         "Only after the user explicitly authorizes another execution round. Pass the paused "
-        "current_task_id as after_task_id and their decision. Retrying that decision is safe.",
+        "current_task_id as after_task_id and their decision. For chatgpt_chrome, choose model "
+        "and reasoning_effort for the resumed task. Retry with the same settings.",
     ),
     "experiment_start": (
         ExperimentStart,
         "Start a staged experiment",
         "For an explicitly requested staged workflow. Default: two local Codex roles. "
         "For ChatGPT-directed work select chatgpt_chrome and provide conversation_url and "
-        "first_task only. For two local roles provide ordered stages with acceptance criteria. "
+        "first_task. Choose model and reasoning_effort for the first task's difficulty. "
+        "These turn overrides apply only to chatgpt_chrome. For two local roles provide "
+        "ordered stages with acceptance criteria. "
         "Save experiment_id. For an ordinary "
         "delegation use codex_delegate.",
     ),

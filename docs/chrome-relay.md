@@ -36,6 +36,8 @@ codex-chatgpt-bridge chrome-relay --conversation 'https://chatgpt.com/c/<UUID>' 
 
 ## 派发下一条任务
 
+网页 ChatGPT 可按每条任务的难度独立选择服务器 Codex 的 `model` 和 `reasoning_effort`。首轮在 `experiment_start` 中传，后续在 `experiment_dispatch(action="continue")` 中传，暂停后恢复时在 `experiment_resume` 中传。两个字段都可单独省略，所选值仅对新派发的这一轮生效。省略 `model` 时使用实验启动时指定的 `executor_model`，若也未指定则使用服务器项目默认模型。省略 `reasoning_effort` 时使用服务器的有效默认强度。
+
 服务器等待本轮 Codex 和它登记的后台作业结束，再通知 Mac。网页 ChatGPT 用 `codex_task_result` 读取本轮结果，可结合 `experiment_status`、作业日志和已授权的产物作出决定。每个通知含实验号、刚结束的任务号和本轮回执。
 
 网页 ChatGPT 调用 `experiment_dispatch`，传入 `experiment_id`、`after_task_id`、`receipt` 和本轮 `conclusion`，并选择一个动作。

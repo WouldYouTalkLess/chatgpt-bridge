@@ -76,6 +76,45 @@ async def dispatch(g, args):
     return (await tool(g, "experiment_dispatch", **args))["structuredContent"]
 
 
+@pytest.mark.parametrize("fallback", [None, "fixture-run"])
+async def test_web_turn_settings_follow_the_task(site, fallback):
+    project, trace, _, _, build = site
+    g = build()
+    settings = dict(model="fixture-fast", reasoning_effort="low")
+    eid = await start(g, project, executor_model=fallback, **settings)
+    with pytest.raises(TaskError, match="different plan"):
+        await start(
+            g, project, executor_model=fallback, **(settings | {"reasoning_effort": "high"})
+        )
+    await ready(g, eid)
+    work = poll(g)
+    prompt = browser_prompt(URL, work)
+    assert "model" in prompt and "reasoning_effort" in prompt
+    for action in ("pause", "complete"):
+        with pytest.raises(ValueError, match="Invalid arguments"):
+            await dispatch(g, decision(work, action, reasoning_effort="high"))
+    next_round = decision(
+        work, "continue", next_task="Analyze", model="fixture-other", reasoning_effort="high"
+    )
+    ack = await dispatch(g, next_round)
+    g = build()
+    assert await dispatch(g, next_round) == ack
+    for changes in ({"model": "fixture-fast"}, {"reasoning_effort": "low"}):
+        with pytest.raises(TaskError, match="different dispatch"):
+            await dispatch(g, next_round | changes)
+    await ready(g, eid)
+    await dispatch(g, decision(poll(g), "continue", next_task="Summarize"))
+    await ready(g, eid)
+    await dispatch(g, decision(poll(g)))
+    turns = calls(trace, "turn")
+    assert len({turn["native"] for turn in turns}) == 1
+    assert [(turn["model"], turn["effort"]) for turn in turns] == [
+        ("fixture-fast", "low"),
+        ("fixture-other", "high"),
+        (fallback or "fixture-default", "xhigh"),
+    ]
+
+
 async def test_chatgpt_chooses_next_task_after_jobs_and_finishes(site, monkeypatch):
     project, trace, cfg, config_path, build = site
     cfg.codex_executable = str(project.parent / "codex")
@@ -196,7 +235,7 @@ async def test_no_chrome_plan_and_deadline(site):
 
 
 async def test_pause_and_authorized_resume_dispatch_exact_instruction(site):
-    project, _, _, _, build = site
+    project, trace, _, _, build = site
     g = build()
     eid = await start(g, project)
     await ready(g, eid)
@@ -205,14 +244,20 @@ async def test_pause_and_authorized_resume_dispatch_exact_instruction(site):
     paused = await dispatch(g, args)
     assert paused["status"] == "paused" and not g.task_store.claim()
     resume = dict(
-        experiment_id=eid, after_task_id=args["after_task_id"], instruction="Compare baseline B"
+        experiment_id=eid,
+        after_task_id=args["after_task_id"],
+        instruction="Compare baseline B",
+        reasoning_effort="medium",
     )
     status = (await tool(g, "experiment_resume", **resume))["structuredContent"]
     retry = (await tool(g, "experiment_resume", **resume))["structuredContent"]
     assert status["current_task_id"] == retry["current_task_id"]
+    with pytest.raises(TaskError, match="different model settings"):
+        await tool(g, "experiment_resume", **(resume | {"model": "fixture-other"}))
     assert status["stage_plan"]["task"] == resume["instruction"]
     assert await dispatch(g, args) == paused
     await ready(g, eid)
+    assert calls(trace, "turn")[-1]["effort"] == "medium"
     assert (await dispatch(g, decision(poll(g))))["status"] == "completed"
 
 

@@ -78,9 +78,9 @@ class TaskService:
     async def experiment_stop(self, *, experiment_id):
         return await asyncio.to_thread(self.experiments.status, experiment_id, stop=True)
 
-    async def experiment_resume(self, *, experiment_id, after_task_id, instruction):
+    async def experiment_resume(self, *, experiment_id, after_task_id, instruction, **settings):
         view = await asyncio.to_thread(
-            self.experiments.resume, experiment_id, after_task_id, instruction
+            self.experiments.resume, experiment_id, after_task_id, instruction, **settings
         )
         self.runtime.wake.set()
         return view

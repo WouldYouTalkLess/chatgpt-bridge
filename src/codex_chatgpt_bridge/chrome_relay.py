@@ -36,7 +36,8 @@ def browser_prompt(url, work):
         "和授权的文件读取工具核查产物。根据用户的目标和证据直接决定下一步。"
         f"调用 experiment_dispatch，传 experiment_id={packet['experiment_id']}、"
         f"after_task_id={packet['handoff_id']}、receipt={packet['receipt']} 和 conclusion。"
-        "继续时传 action=continue 和具体 next_task；需要用户决定时传 pause；"
+        "继续时传 action=continue 和具体 next_task，按下一轮任务难度选择服务器 Codex 的 "
+        "model 和 reasoning_effort，仅对该轮生效。省略时使用配置的默认值。需要用户决定时传 pause；"
         "目标已达成时传 complete。重试请使用相同参数。"
     )
     delivery = (
