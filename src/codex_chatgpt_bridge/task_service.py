@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .config import config_write_directory
+from .experiments import Experiments
 from .orca_artifacts import denied_paths, read_snapshot
 from .orca_task import OrcaWorker
 from .project_jobs import ProjectJobs
@@ -48,6 +49,7 @@ class TaskService:
             return OrcaWorker(cfg.orca_mcp_command, self.task_store, cli=cfg.orca_cli_command)
 
         self.project_jobs = ProjectJobs(self)
+        self.experiments = Experiments(self)
         self.runtime = TaskRuntime(
             self.task_store,
             self.check_execution,
@@ -56,7 +58,26 @@ class TaskService:
             orca_worker_factory=orca_from_config,
             start_job=self.project_jobs.start,
             query_job=self.project_jobs.query_for_turn,
+            advance_experiments=self.experiments.advance,
         )
+
+    async def experiment_start(self, **args):
+        view = await asyncio.to_thread(self.experiments.start, **args)
+        self.runtime.wake.set()
+        return view
+
+    async def experiment_status(self, *, experiment_id):
+        return await asyncio.to_thread(self.experiments.status, experiment_id)
+
+    async def experiment_stop(self, *, experiment_id):
+        return await asyncio.to_thread(self.experiments.status, experiment_id, stop=True)
+
+    async def experiment_resume(self, *, experiment_id, after_task_id, instruction):
+        view = await asyncio.to_thread(
+            self.experiments.resume, experiment_id, after_task_id, instruction
+        )
+        self.runtime.wake.set()
+        return view
 
     def private_state_paths(self):
         state = self.task_store.path

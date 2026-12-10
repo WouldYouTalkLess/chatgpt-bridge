@@ -22,6 +22,11 @@ button.primary { background:#086753; color:white; border-color:#086753 } button:
 </style>
 <header><h2>实验状态</h2><span id="status" role="status">正在连接…</span></header>
 <small id="task"></small><p id="error"></p>
+<div id="workflow" hidden>
+  <p id="stage"></p><p id="criteria" class="sub"></p>
+  <article id="review" hidden></article>
+  <button id="stop" type="button">停止后续轮次</button>
+</div>
 <div id="approvals"></div><div id="jobs"></div>
 <p id="notice" role="status"></p>
 <script>
@@ -96,7 +101,27 @@ function renderApproval(a) {
 }
 function render(v) {
   const waiting = v.approvals.length > 0;
-  $("status").textContent = waiting ? "等待你确认" : (taskLabels[v.status] || v.status);
+  const phases = {executor:"实验 Codex 执行中", reviewer:"审查 Codex 核对中",
+    waiting_jobs:"等待后台作业结束", paused:"已暂停", stopped:"已停止后续轮次", completed:"全部阶段已验收"};
+  $("status").textContent = waiting ? "等待你确认" : (phases[v.phase] || taskLabels[v.status] || v.status);
+  $("workflow").hidden = !v.experiment_id;
+  if (v.experiment_id) {
+    if (v.status === "active" && ["queued", "starting"].includes(v.current_task_status)) {
+      $("status").textContent = (v.phase === "reviewer" ? "审查" : "实验") +
+        (v.current_task_status === "queued" ? "回合已排队" : "回合正在启动");
+    }
+    $("stage").textContent = "阶段 " + v.stage + "/" + v.stage_count + " · 第 " + v.round + " 轮 · " + v.stage_plan.task;
+    $("criteria").textContent = "验收标准 · " + v.stage_plan.acceptance;
+    $("stop").hidden = !["active", "paused"].includes(v.status);
+    const review = v.latest_review;
+    $("review").hidden = !review;
+    if (review) {
+      const verdicts = {pass:"通过", rework:"需要返工", blocked:"需要你决定"};
+      $("review").replaceChildren(node("h3", "阶段 " + review.stage + " 第 " + review.round + " 轮审查 · " + verdicts[review.verdict]),
+        node("p", review.reason), node("p", "依据 · " + review.evidence));
+      if (review.next_action) $("review").append(node("p", "下一步 · " + review.next_action));
+    }
+  }
   $("status").className = waiting ? "waiting" : "";
   $("error").textContent = v.error || "";
   const approvals = JSON.stringify(v.approvals);
@@ -136,17 +161,21 @@ async function update(answer) {
   busy = true;
   if (answer) document.querySelectorAll("button").forEach(b => b.disabled = true);
   const bound = card;
+  const stopping = answer === "stop";
+  const prefix = bound.experiment_id ? "workflow_card_" : "experiment_card_";
   try {
     const result = await request("tools/call", {
-      name:answer ? "experiment_card_decide" : "experiment_card_refresh",
-      arguments:{...bound, ...answer}
+      name:prefix + (stopping ? "stop" : answer ? "decide" : "refresh"),
+      arguments:stopping ? bound : {...bound, ...answer}
     });
     if (current !== revision || bound !== card) return;
-    if (result.isError || result.structuredContent?.task_id !== bound.task_id) {
+    const field = bound.experiment_id ? "experiment_id" : "task_id";
+    if (result.isError || result.structuredContent?.[field] !== bound[field]) {
       throw new Error(result.content?.[0]?.text || "无法读取当前任务");
     }
     render(result.structuredContent);
-    $("notice").textContent = answer ? (answer.decision === "allow" ? "已允许一次。" : "已拒绝。") : "";
+    $("notice").textContent = stopping ? "已停止后续轮次。" :
+      answer ? (answer.decision === "allow" ? "已允许一次。" : "已拒绝。") : "";
   } catch (err) {
     if (bound === card && current === revision) {
       $("notice").textContent = (answer ? "请核对最新状态，答复未获确认。" : "状态刷新失败，稍后重试。") + " " + err.message;
@@ -159,6 +188,7 @@ async function update(answer) {
     }
   }
 }
+$("stop").addEventListener("click", () => update("stop"));
 window.addEventListener("message", event => {
   if (event.source !== window.parent || event.data?.jsonrpc !== "2.0") return;
   const m = event.data;
@@ -169,13 +199,15 @@ window.addEventListener("message", event => {
   } else if (m.method === "ui/notifications/tool-result") {
     const output = m.params?.structuredContent;
     const token = m.params?._meta?.experimentCardKey;
-    if (!output?.task_id || !token) {
+    const field = output?.experiment_id ? "experiment_id" : "task_id";
+    if (!output?.[field] || !token) {
       $("status").textContent = output?.bridge_session_id ? "会话已创建，等待提交任务" : "暂无任务状态";
       return;
     }
-    if (card?.task_id !== output.task_id || card.card_key !== token) {
-      card = {task_id:output.task_id, card_key:token};
-      $("task").textContent = "任务 " + output.task_id;
+    if (card?.[field] !== output[field] || card.card_key !== token) {
+      card = {[field]:output[field], card_key:token};
+      $("task").textContent = (output.experiment_id ? "实验 " : "任务 ") + output[field];
+      $("workflow").hidden = true;
       $("approvals").replaceChildren();
       $("jobs").replaceChildren();
       lastApprovals = lastJobs = null;

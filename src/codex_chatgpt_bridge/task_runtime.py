@@ -135,12 +135,14 @@ class TaskRuntime:
         orca_worker_factory=None,
         start_job=None,
         query_job=None,
+        advance_experiments=None,
     ):
         self.store = store
         self.authorize = authorize
         self.redact = redact
         self.start_job = start_job
         self.query_job = query_job
+        self.advance_experiments = advance_experiments
         self.worker_factory = worker_factory
         self.orca_worker_factory = orca_worker_factory
         self.dispatcher = None
@@ -177,6 +179,11 @@ class TaskRuntime:
                 self.store.recover()
             while True:
                 self.wake.clear()
+                if self.advance_experiments:
+                    try:
+                        await asyncio.to_thread(self.advance_experiments)
+                    except sqlite3.OperationalError as exc:
+                        audit("experiment_queue_unavailable", error_code=exc.sqlite_errorcode)
                 while len(self.jobs) < 2:
                     try:
                         task = self.store.claim()

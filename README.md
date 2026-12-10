@@ -208,6 +208,8 @@ codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write
 - `write_file`: write text inside a writable grant.
 - `codex_task_run`: submit a prompt in the specified local project with the project’s native Codex settings.
 - `codex_delegate`: submit a project task and return its durable receipt.
+- `experiment_start`: explicitly opt into a local executor/reviewer workflow. Supply an absolute `cwd`, ordered `stages` with a `task` and `acceptance` for each, and a stable `idempotency_key`. The default permits one automatic rework per stage. Optionally set `max_reworks` and a timezone-qualified `deadline_at`. Set `executor_model` or `reviewer_model` to select a Codex model for that role throughout the experiment. Each omitted role uses the effective project default for its turn.
+- `experiment_status` and `experiment_stop`: use the returned `experiment_id` to inspect the workflow or stop future rounds. A running turn or job can finish. After a decision pause, `experiment_resume` accepts the displayed `current_task_id` as `after_task_id` and the user's instruction for one additional execution round.
 - `codex_session_start`: start a persistent local Codex session for project work.
 - `codex_session_continue`: continue a recorded local Codex session.
 - `codex_session_list`: list recorded local Codex sessions.
@@ -433,12 +435,16 @@ codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write
 - `write_file`：写入可写授权目录内的文本文件。
 - `codex_task_run`：让本机 Codex 按项目的原生设置处理提示词。
 - `codex_delegate`：提交项目工作并返回可查询的持久回执。
+- `experiment_start` 仅在明确要求执行与审查两个 Codex 协作时使用。提供项目绝对路径、依次执行的阶段、每阶段的任务和验收标准，以及用于提交重试的稳定键。默认每阶段可自动返工一次，可指定次数和带时区的截止时间。用 `executor_model` 指定执行模型，用 `reviewer_model` 指定审查模型。只提供其中一个时，另一个角色在每一轮读取项目默认配置。例如，只传 `reviewer_model="gpt-6.2-astra"` 就能让 Astra 审查，执行模型仍由项目配置决定。
+- `experiment_status` 和 `experiment_stop` 接受实验编号，可查看进度或停止后续轮次。已经开始的回合和作业可以跑完。需要你决定时，在对话中给出指示，ChatGPT 可用 `experiment_resume` 和当前暂停的任务编号授权再执行一轮。
 - `codex_session_start`：启动一个可持续的本地 Codex session。
 - `codex_session_continue`：继续一个已记录的本地 Codex session。
 - `codex_session_list`：列出已记录的本地 Codex session。
 - `codex_session_status`：查看某个本地 Codex session 状态。
 
 长任务可按 ID 提交、查询、读取进度与结果、取消及核对中断状态。[任务工具表](docs/durable-tasks.md)
+
+例如，可以在普通 ChatGPT 对话中说「在这个项目开启双 Agent 实验。先运行基线，验收标准是三个种子的指标都已写入结果文件；通过后计算均值，由另一个 Codex 从原始指标独立复算。每阶段最多返工一次。」实验编号和状态卡片跟踪整份计划。关闭对话后，由运行中的本机 Bridge 继续交接。长命令通过 `project_job_start` 登记，执行回合和本轮作业都结束后才开始审查。服务重启会接续已登记的工作；运行结果无法核实时会暂停，供你检查。
 
 在本机指定项目后，ChatGPT 还可以列出该项目的 Codex 会话、搜索消息正文，并读取命中的讨论轮次。普通会话和归档会话均可查询。[项目历史接口的实施步骤与用法](docs/project-chat-history.md)
 

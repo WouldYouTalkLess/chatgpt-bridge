@@ -8,7 +8,7 @@ import logging
 import os
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -122,6 +122,20 @@ CREATE TABLE IF NOT EXISTS project_jobs (
  UNIQUE(session,key_hash)
 );
 CREATE INDEX IF NOT EXISTS project_job_state ON project_jobs(state);
+CREATE TABLE IF NOT EXISTS experiments (
+ id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, signature TEXT NOT NULL, plan TEXT NOT NULL,
+ max_reworks INTEGER NOT NULL, deadline REAL, executor TEXT NOT NULL UNIQUE REFERENCES sessions(id),
+ reviewer TEXT NOT NULL UNIQUE REFERENCES sessions(id), state TEXT NOT NULL, reason TEXT,
+ executor_model TEXT, reviewer_model TEXT
+);
+CREATE INDEX IF NOT EXISTS experiment_states ON experiments(state);
+CREATE TABLE IF NOT EXISTS experiment_turns (
+ seq INTEGER PRIMARY KEY, experiment TEXT NOT NULL REFERENCES experiments(id),
+ stage INTEGER NOT NULL, round INTEGER NOT NULL, role TEXT NOT NULL,
+ task TEXT NOT NULL UNIQUE REFERENCES tasks(id), review TEXT,
+ resume_from TEXT UNIQUE REFERENCES tasks(id), operator_instruction TEXT,
+ UNIQUE(experiment,stage,round,role)
+);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS orca_tasks (
  task TEXT PRIMARY KEY REFERENCES tasks(id), receipt TEXT NOT NULL,
@@ -159,6 +173,10 @@ class TaskStore:
             columns = db.execute("PRAGMA table_info(project_jobs)")
             if "summary" not in {r["name"] for r in columns}:
                 db.execute("ALTER TABLE project_jobs ADD COLUMN summary TEXT")
+            columns = {r["name"] for r in db.execute("PRAGMA table_info(experiments)")}
+            for column in ("executor_model", "reviewer_model"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE experiments ADD COLUMN {column} TEXT")
             if not db.execute("SELECT 1 FROM meta WHERE key='legacy-v1'").fetchone():
                 if self.legacy and self.legacy.exists():
                     for r in CodexSessionStore(self.legacy).list():
@@ -236,6 +254,8 @@ class TaskStore:
             row = db.execute(
                 "SELECT * FROM sessions WHERE owner=? "
                 "AND coalesce(json_extract(scope,'$.backend'),'codex')='codex' "
+                "AND NOT EXISTS (SELECT 1 FROM experiments WHERE executor=sessions.id "
+                "OR reviewer=sessions.id) "
                 "ORDER BY updated DESC,rowid DESC LIMIT 1",
                 (owner,),
             ).fetchone()
@@ -375,12 +395,13 @@ class TaskStore:
         prompt,
         deadline,
         native=None,
+        db=None,
     ):
         self.setup()
         sig = digest(canonical(raw))
         # Keyless legacy requests alias one durable intent. A fresh explicit key can repeat it.
         kh = digest("key:" + key) if key else digest("legacy-intent:" + sig)
-        with self.transaction() as db:
+        with self.transaction() if db is None else nullcontext(db) as db:
             old = db.execute(
                 "SELECT * FROM intents WHERE owner=? AND key_hash=?", (owner, kh)
             ).fetchone()
@@ -467,11 +488,23 @@ class TaskStore:
             )
             waiting = []
             for candidate in db.execute(
-                """SELECT q.id,q.session,q.scope,q.state FROM tasks q WHERE q.state='queued'
+                """SELECT q.id,q.session,q.scope,q.state,x.role,e.deadline AS experiment_deadline
+                   FROM tasks q LEFT JOIN experiment_turns x ON x.task=q.id
+                   LEFT JOIN experiments e ON e.id=x.experiment WHERE q.state='queued'
                    AND NOT EXISTS (SELECT 1 FROM tasks earlier WHERE earlier.session=q.session
                    AND earlier.state='queued' AND earlier.seq<q.seq) ORDER BY q.seq"""
             ):
                 row = dict(candidate)
+                if row["experiment_deadline"] is not None:
+                    remaining = row["experiment_deadline"] - time.time()
+                    if remaining <= 0:
+                        self.finish(
+                            db,
+                            self.task(db, row["id"]),
+                            "cancelled",
+                            reason="Experiment deadline reached",
+                        )
+                        continue
                 if any(conflicts(row, other) for other in [*active, *held, *waiting]):
                     waiting.append(row)
                     continue
@@ -490,6 +523,9 @@ class TaskStore:
                     "INSERT INTO attempts(id,task,started) VALUES(?,?,?)", (aid, row["id"], when)
                 )
                 t = self.task(db, row["id"])
+                t["experiment_role"] = row["role"]
+                if row["experiment_deadline"] is not None:
+                    t["deadline"] = min(t["deadline"], remaining)
                 t["prompt"] = db.execute(
                     "SELECT prompt FROM tasks WHERE id=?", (t["id"],)
                 ).fetchone()[0]

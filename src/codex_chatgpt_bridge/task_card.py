@@ -11,11 +11,15 @@ from .project_jobs import ACTIVE, receipt
 from .task_store import TERMINAL, TaskError, reconcile_jobs
 from .task_tools import ID, Inputs
 
-PREVIOUS_URI = "ui://bridge/experiment-status-v1.html"
-URI = "ui://bridge/experiment-status-v2.html"
+PREVIOUS_URI = "ui://bridge/experiment-status-v2.html"
+URI = "ui://bridge/experiment-status-v3.html"
 MIME = "text/html;profile=mcp-app"
 RESOURCE = {"uri": URI, "name": "实验状态", "mimeType": MIME}
 ATTACHED_TO = {
+    "experiment_start",
+    "experiment_resume",
+    "experiment_status",
+    "experiment_stop",
     "codex_delegate",
     "codex_task_run",
     "codex_task_submit",
@@ -36,9 +40,23 @@ class Decide(Refresh):
     content: dict | None = None
 
 
+class WorkflowCard(Inputs):
+    experiment_id: ID
+    card_key: str = Field(pattern="^[a-f0-9]{64}$")
+
+
+class WorkflowDecision(WorkflowCard):
+    approval_id: ID
+    decision: Literal["allow", "deny"]
+    content: dict | None = None
+
+
 TOOLS = {
     "experiment_card_refresh": (Refresh, "Refresh this experiment card"),
     "experiment_card_decide": (Decide, "Answer the displayed one-time Codex request"),
+    "workflow_card_refresh": (WorkflowCard, "Refresh this dual-agent experiment"),
+    "workflow_card_decide": (WorkflowDecision, "Answer this experiment's displayed Codex request"),
+    "workflow_card_stop": (WorkflowCard, "Stop subsequent rounds of this experiment"),
 }
 
 
@@ -62,9 +80,9 @@ def definitions():
             "description": title,
             "inputSchema": schema.model_json_schema(),
             "annotations": {
-                "readOnlyHint": schema is Refresh,
-                "destructiveHint": schema is Decide,
-                "openWorldHint": schema is Decide,
+                "readOnlyHint": name.endswith("_refresh"),
+                "destructiveHint": not name.endswith("_refresh"),
+                "openWorldHint": name.endswith("_decide"),
             },
             "_meta": {
                 "ui": {"visibility": ["app"]},
@@ -81,11 +99,26 @@ def call(gateway, name, arguments):
         args = TOOLS[name][0].model_validate(arguments)
     except ValidationError:
         raise ValueError("Invalid experiment card arguments") from None
-    if not hmac.compare_digest(key(gateway, args.task_id), args.card_key):
+    bound = "workflow/" + args.experiment_id if isinstance(args, WorkflowCard) else args.task_id
+    if not hmac.compare_digest(key(gateway, bound), args.card_key):
         raise TaskError("This card is not authorized for the task")
     store = gateway.task_store
     store.setup()
     with store.transaction() as db:
+        if isinstance(args, WorkflowCard):
+            flows = gateway.experiments
+            exp = flows.get(db, args.experiment_id)
+            if name == "workflow_card_stop":
+                flows.stop(db, exp)
+                exp = flows.get(db, args.experiment_id)
+            view = flows.view(db, exp, card=True)
+            if isinstance(args, WorkflowDecision):
+                task = store.task(db, view["current_task_id"])
+                task_approvals.record_decision(
+                    store, db, task, args.approval_id, args.decision, content=args.content
+                )
+                return flows.view(db, exp, card=True)
+            return view
         task = store.task(db, args.task_id)
         gateway.check_execution(task, inspect=True)
         if isinstance(args, Decide):

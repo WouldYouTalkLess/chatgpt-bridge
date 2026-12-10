@@ -17,10 +17,12 @@ class ProjectTurn:
         scope,
         sink,
         executable,
+        *,
+        query_only=False,
     ):
         self.server_name = job_mcp.SERVER
         self.permission_profile = None
-        self.query_only = not can_start_project_job(scope)
+        self.query_only = query_only or not can_start_project_job(scope)
         self.tools = job_mcp.tool_names(query_only=self.query_only)
         self.sink = sink
         self.executable = str(Path(executable).resolve())

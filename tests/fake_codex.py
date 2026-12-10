@@ -194,7 +194,9 @@ for line in sys.stdin:
         )
         note("turn/started", threadId=native, turn={"id": turn})
         response(req, turn={"id": turn})
-        if prompt in {"human-review-fixture", "cancel-only-fixture"}:
+        if prompt in {"human-review-fixture", "cancel-only-fixture"} or (
+            p.get("outputSchema") and "dual-approval-fixture" in prompt
+        ):
             operation = {"command": "fixture-only", "cwd": cwd}
             if prompt == "cancel-only-fixture":
                 operation["availableDecisions"] = ["cancel"]
@@ -208,7 +210,18 @@ for line in sys.stdin:
             reply = json.loads(next(sys.stdin))
             assert reply["id"] == "fixture-confirm"
             write("human_response", decision=reply["result"]["decision"])
-        if "project-job-fixture" in prompt:
+        if p.get("outputSchema"):
+            assert p["outputSchema"]["properties"]["verdict"]["enum"] == [
+                "pass",
+                "rework",
+                "blocked",
+            ]
+            handoff = json.loads(prompt.split("\nHandoff:\n", 1)[1])
+            for job in handoff["jobs"]:
+                project_job_fixture(project_tools, common, existing_job=job["id"])
+        elif "dual-artifact-fixture" in prompt and "Stage 1, round 2." in prompt:
+            Path("metric.json").write_text('{"accuracy": 0.42}')
+        elif "project-job-fixture" in prompt:
             project_job_fixture(project_tools, common)
         elif prompt.startswith("project-job-query-fixture "):
             project_job_fixture(project_tools, common, existing_job=prompt.split()[1])
@@ -249,6 +262,19 @@ for line in sys.stdin:
         if "crash" in prompt:
             sys.exit(7)
         text = "abc123" * 5200 if "large" in prompt else "done"
+        if p.get("outputSchema") and "invalid-review-fixture" not in prompt:
+            found = Path("metric.json").is_file()
+            verdict = "pass" if found else "rework"
+            if "needs-decision-fixture" in prompt:
+                verdict = "blocked"
+            text = json.dumps(
+                {
+                    "verdict": verdict,
+                    "reason": "metric checked",
+                    "evidence": Path("metric.json").read_text() if found else "missing metric.json",
+                    "next_action": "" if verdict == "pass" else "Produce metric.json",
+                }
+            )
         if "secrets" in prompt:
             text = "public " + "sk-proj-" + "x" * 50 + " fixture-connector"
         note(

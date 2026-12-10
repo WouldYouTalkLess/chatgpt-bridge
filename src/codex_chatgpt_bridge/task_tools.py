@@ -11,6 +11,9 @@ Key = Annotated[str, Field(min_length=1, max_length=160)]
 ID = Annotated[str, Field(min_length=1, max_length=96)]
 PathArg = Annotated[str, Field(min_length=1, max_length=4096)]
 Prompt = Annotated[str, Field(min_length=1, max_length=20000)]
+ModelId = Annotated[
+    str, Field(min_length=1, max_length=160, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+]
 
 
 class Inputs(BaseModel):
@@ -18,11 +21,8 @@ class Inputs(BaseModel):
 
 
 class SubmitOptions(Inputs):
-    model: str | None = Field(
+    model: ModelId | None = Field(
         None,
-        min_length=1,
-        max_length=160,
-        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$",
         description="Optional local Codex model ID for this turn only. Omit for the local default.",
     )
     reasoning_effort: str | None = Field(
@@ -93,6 +93,34 @@ class TaskId(Inputs):
     task_id: ID
 
 
+class Stage(Inputs):
+    task: str = Field(min_length=1, max_length=6000, pattern=r"\S")
+    acceptance: str = Field(min_length=1, max_length=3000, pattern=r"\S")
+
+
+class ExperimentStart(Inputs):
+    cwd: PathArg
+    stages: list[Stage] = Field(min_length=1, max_length=32)
+    executor_model: ModelId | None = Field(
+        None, description="Codex model for execution rounds. Omit for the project default."
+    )
+    reviewer_model: ModelId | None = Field(
+        None, description="Codex model for review rounds. Omit for the project default."
+    )
+    max_reworks: int = Field(1, ge=0, le=10, description="Extra execution rounds per stage.")
+    deadline_at: str | None = Field(None, max_length=64, description="ISO time with timezone.")
+    idempotency_key: Key
+
+
+class ExperimentId(Inputs):
+    experiment_id: ID
+
+
+class ExperimentResume(ExperimentId):
+    after_task_id: ID
+    instruction: str = Field(min_length=1, max_length=3000, pattern=r"\S")
+
+
 class Events(TaskId):
     cursor: str | None = Field(None, max_length=180)
     limit: int = Field(20, ge=1, le=50)
@@ -129,6 +157,29 @@ class JobLogs(JobId):
 
 
 TOOLS = {
+    "experiment_resume": (
+        ExperimentResume,
+        "Resume a paused experiment with a human decision",
+        "Only after the user explicitly authorizes another execution round. Pass the paused "
+        "current_task_id as after_task_id and their decision. Retrying that decision is safe.",
+    ),
+    "experiment_start": (
+        ExperimentStart,
+        "Start a dual-agent experiment",
+        "Only for an explicitly requested autonomous executor/reviewer workflow. "
+        "Submit ordered stages and acceptance criteria. Save experiment_id. For an ordinary "
+        "delegation use codex_delegate.",
+    ),
+    "experiment_status": (
+        ExperimentId,
+        "Inspect a dual-agent experiment",
+        "Return stages, execution and review history, jobs and current human requests.",
+    ),
+    "experiment_stop": (
+        ExperimentId,
+        "Stop subsequent experiment rounds",
+        "Stop further handoffs. An already running turn or job may finish.",
+    ),
     "orca_task_submit": (
         OrcaSubmit,
         "Dispatch a Codex task through Orca",
@@ -251,6 +302,7 @@ TOOLS = {
     ),
 }
 READ_ONLY = {
+    "experiment_status",
     "orca_task_output",
     "codex_task_diff",
     "codex_task_read_file",
@@ -289,6 +341,8 @@ def definitions():
                 "destructiveHint": name not in READ_ONLY,
                 "openWorldHint": name
                 in {
+                    "experiment_start",
+                    "experiment_resume",
                     "codex_task_submit",
                     "codex_session_continue",
                     "codex_session_start",

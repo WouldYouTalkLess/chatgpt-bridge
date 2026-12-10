@@ -164,11 +164,20 @@ class ProjectJobs:
                 raise TaskError("Project command permissions changed during the turn")
             signature = digest(canonical([argv, timeout, cap, task["scope"], permissions]))
             hashed = digest(key)
+            experiment = db.execute(
+                "SELECT x.role,e.deadline FROM experiment_turns x JOIN experiments e "
+                "ON e.id=x.experiment WHERE x.task=?",
+                (task["id"],),
+            ).fetchone()
+            if experiment and experiment["role"] == "reviewer":
+                raise TaskError("The experiment reviewer only inspects registered jobs")
             prev = db.execute(
                 "SELECT * FROM project_jobs WHERE session=? AND key_hash=?",
                 (task["session"], hashed),
             ).fetchone()
             if prev:
+                if experiment and prev["task"] != task["id"]:
+                    raise TaskError("Use a new job key for a new experiment round")
                 if prev["signature"] != signature:
                     raise TaskError("Job key already used for a different command, budget or scope")
                 return receipt(prev)
@@ -182,6 +191,8 @@ class ProjectJobs:
             )
             if cap is not None:
                 deadline = min(deadline, cap)
+            if experiment and experiment["deadline"] is not None:
+                deadline = min(deadline, experiment["deadline"])
             if deadline <= stamp:
                 raise TaskError("Original execution deadline has expired")
             if (
@@ -270,12 +281,19 @@ class ProjectJobs:
                     (job_id, current["session"]),
                 ).fetchone()
                 if row is None:
+                    # The reviewer can inspect exactly the executor turn paired to this review.
+                    row = db.execute(
+                        "SELECT j.* FROM experiment_turns r JOIN experiment_turns x "
+                        "ON x.experiment=r.experiment AND x.stage=r.stage AND x.round=r.round "
+                        "JOIN project_jobs j ON j.task=x.task WHERE r.task=? AND r.role='reviewer' "
+                        "AND x.role='executor' AND j.id=?",
+                        (current["id"], job_id),
+                    ).fetchone()
+                if row is None:
                     raise TaskError("Project job unavailable")
             else:
                 row = lookup(db, job_id)
             task = self.store.task(db, row["task"])
-            if bound_task is not None and task["session"] != current["session"]:
-                raise TaskError("Project job unavailable")
             self.gateway.check_execution(task, inspect=True)
             reconcile_jobs(db, job_id if bound_task is not None else None)
             row = lookup(db, job_id)

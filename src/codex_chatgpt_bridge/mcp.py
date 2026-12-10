@@ -173,8 +173,12 @@ async def call_tool(gateway: LocalGateway, params: JsonObject) -> JsonObject:
         "structuredContent": structured,
         "content": [{"type": "text", "text": json.dumps(structured, ensure_ascii=False, indent=2)}],
     }
-    if name in task_card.ATTACHED_TO and structured.get("task_id"):
-        result["_meta"] = {"experimentCardKey": task_card.key(gateway, structured["task_id"])}
+    if name in task_card.ATTACHED_TO:
+        bound = structured.get("task_id")
+        if structured.get("experiment_id"):
+            bound = "workflow/" + structured["experiment_id"]
+        if bound:
+            result["_meta"] = {"experimentCardKey": task_card.key(gateway, bound)}
     return result
 
 
@@ -204,7 +208,11 @@ async def _handle_mcp_request(
             enabled = gateway.tool_options(gateway.task_config())["enable_codex_tasks"]
             if request.method == "resources/list":
                 result = {"resources": [task_card.RESOURCE] if enabled else []}
-            elif enabled and request.params.get("uri") in (task_card.URI, task_card.PREVIOUS_URI):
+            elif enabled and request.params.get("uri") in (
+                task_card.URI,
+                task_card.PREVIOUS_URI,
+                "ui://bridge/experiment-status-v1.html",
+            ):
                 result = {"contents": [task_card.resource(request.params["uri"])]}
             else:
                 return _jsonrpc_error(request.id, -32002, "Resource unavailable")

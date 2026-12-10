@@ -13,6 +13,7 @@ from contextlib import suppress
 from uuid import UUID
 
 from . import task_approvals
+from .experiments import Review
 from .job_tools import ProjectTurn
 from .task_mounts import PRIVATE_MOUNT_NAMES, MountTargets
 from .task_store import TaskError
@@ -238,7 +239,8 @@ class AppWorker:
         executable = shutil.which(self.executable)
         if not executable:
             raise TaskError("Codex executable not found")
-        self.project_tools = ProjectTurn(scope, sink, executable)
+        reviewing = task.get("experiment_role") == "reviewer"
+        self.project_tools = ProjectTurn(scope, sink, executable, query_only=reviewing)
         self.mount_targets.prepare({scope["cwd"]: "write"})
         args = [executable, "app-server", "--listen", "stdio://"]
         self.proc = await asyncio.create_subprocess_exec(
@@ -337,6 +339,7 @@ class AppWorker:
                 **({"model": model} if model is not None else {}),
                 **({"effort": effort} if effort is not None else {}),
                 "input": [{"type": "text", "text": prompt, "text_elements": []}],
+                **({"outputSchema": Review.model_json_schema()} if reviewing else {}),
             },
             sink,
         )
