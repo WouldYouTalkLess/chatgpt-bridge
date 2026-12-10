@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from uuid import uuid4
 
+from .chrome_events import channel_dir
 from .config import config_write_directory
 from .experiments import Experiments
 from .orca_artifacts import denied_paths, read_snapshot
@@ -86,6 +87,7 @@ class TaskService:
             config_write_directory(self._config_path),
             self.task_store.legacy,
             state,
+            channel_dir(state),
             state.with_suffix(".worker.lock"),
             self.git_workflow_root,
         ]

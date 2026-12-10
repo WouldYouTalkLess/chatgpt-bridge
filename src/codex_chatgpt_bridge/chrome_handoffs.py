@@ -5,11 +5,13 @@ import re
 import time
 from uuid import uuid4
 
+from .chrome_events import signal_change
 from .task_store import TaskError
 
 UUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 CONVERSATION = re.compile(rf"https://chatgpt\.com/(?:g/[a-zA-Z0-9_-]+/)?c/({UUID})/?")
 LEASE_SECONDS = 240
+NOTICE_RETRY_SECONDS = 60
 
 
 def conversation(url):
@@ -30,6 +32,7 @@ def create(db, eid, task, kind):
         "INSERT INTO chrome_handoffs(experiment,task,kind,receipt) VALUES(?,?,?,?)",
         (eid, task, kind, str(uuid4())),
     )
+    signal_change(db)
 
 
 def describe(db, view, task, include_receipt):
@@ -51,7 +54,15 @@ def describe(db, view, task, include_receipt):
 
 
 def exchange(
-    flows, url, operation="poll", *, experiment_id=None, task=None, lease=None, outcome=None
+    flows,
+    url,
+    operation="poll",
+    *,
+    experiment_id=None,
+    task=None,
+    lease=None,
+    outcome=None,
+    token=None,
 ):
     """Local/SSH operator channel. Browser I/O always runs outside the transaction."""
     url = conversation(url)
@@ -64,10 +75,11 @@ def exchange(
             target = binding(db, experiment_id)
             if not target or target["conversation"] != url:
                 raise TaskError("Experiment belongs to a different conversation or review backend")
-            if exp["state"] != "active" and operation == "poll":
+            if exp["state"] != "active" and operation in {"poll", "notify", "take-notice"}:
                 return {"action": "finished", "status": exp["state"]}
         row = db.execute(
-            """SELECT h.*,x.stage,x.round FROM chrome_handoffs h
+            """SELECT h.*,x.stage,x.round,e.deadline,n.token,n.retry_at FROM chrome_handoffs h
+               LEFT JOIN chrome_notices n ON n.task=h.task
                JOIN chrome_experiments b ON b.experiment=h.experiment
                JOIN experiments e ON e.id=b.experiment
                JOIN experiment_turns x ON x.task=h.task JOIN tasks t ON t.id=h.task
@@ -77,16 +89,36 @@ def exchange(
                ORDER BY x.seq LIMIT 1""",
             (url, now),
         ).fetchone()
-        if row is None:
+        # A conversation can only receive one question at a time, including scoped relays.
+        if row is None or (experiment_id and row["experiment"] != experiment_id):
+            if operation == "notify" and row is not None and row["deadline"]:
+                return {"action": "idle", "wake_at": row["deadline"]}
             return {"action": "idle"}
         eid, tid = row["experiment"], row["task"]
-        # A conversation can only receive one question at a time, including scoped relays.
-        if experiment_id and eid != experiment_id:
-            return {"action": "idle"}
         flows.get(db, eid)
-        if operation == "poll":
-            if (row["lease_until"] or 0) > now or row["next_poll"] > now:
+        if operation == "ack-notice":
+            if task != tid or not token or token != row["token"]:
+                return {"action": "stale"}
+            db.execute("UPDATE chrome_notices SET retry_at=NULL WHERE task=?", (tid,))
+            return {"action": "queued"}
+        if operation == "notify":
+            due = max(row["lease_until"] or 0, row["next_poll"], row["retry_at"] or 0)
+            queued = row["token"] and row["retry_at"] is None
+            if queued or due > now:
+                timers = [v for v in (row["deadline"], None if queued else due) if v is not None]
+                return {"action": "idle", "wake_at": min(timers, default=None)}
+            token = str(uuid4())
+            db.execute(
+                "INSERT OR REPLACE INTO chrome_notices(task,token,retry_at) VALUES(?,?,?)",
+                (tid, token, now + NOTICE_RETRY_SECONDS),
+            )
+            return {"action": "notice", "task": tid, "token": token, "experiment_id": eid}
+        if operation in {"poll", "take-notice"}:
+            if operation == "take-notice" and (task != tid or not token or token != row["token"]):
+                return {"action": "stale"}
+            if max(row["lease_until"] or 0, row["next_poll"]) > now:
                 return {"action": "idle"}
+            db.execute("DELETE FROM chrome_notices WHERE task=?", (tid,))
             token = str(uuid4())
             send = row["state"] == "pending"
             db.execute(
@@ -94,6 +126,7 @@ def exchange(
                 "state=CASE WHEN state='pending' THEN 'uncertain' ELSE state END WHERE task=?",
                 (token, now + LEASE_SECONDS, int(send), tid),
             )
+            signal_change(db)
             packet = {
                 "experiment_id": eid,
                 "handoff_id": tid,
@@ -126,6 +159,8 @@ def exchange(
                 "lease=NULL,lease_until=NULL WHERE task=?",
                 (tid,),
             )
+            db.execute("DELETE FROM chrome_notices WHERE task=?", (tid,))
+            signal_change(db)
             return {"action": "retry"}
         if operation != "report" or not lease or lease != row["lease"] or row["lease_until"] <= now:
             return {"action": "stale"}
@@ -176,4 +211,5 @@ def exchange(
             "next_poll=?,detail=? WHERE task=?",
             (state, now + delay, detail, tid),
         )
+        signal_change(db)
         return {"action": state, "experiment_id": eid}

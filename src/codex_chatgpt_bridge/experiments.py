@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from pydantic import Field, ValidationError
 
-from . import chrome_handoffs, task_approvals
+from . import chrome_events, chrome_handoffs, task_approvals
 from .project_jobs import ACTIVE, iso, receipt
 from .task_policy import native_scope
 from .task_store import DEFAULT_OWNER, TERMINAL, TaskError, canonical, digest, reconcile_jobs
@@ -204,6 +204,8 @@ class Experiments:
 
     def set_state(self, db, exp, state, reason=None):
         db.execute("UPDATE experiments SET state=?,reason=? WHERE id=?", (state, reason, exp["id"]))
+        if chrome_handoffs.binding(db, exp["id"]):
+            chrome_events.signal_change(db)
 
     def advance(self):
         self.store.setup()

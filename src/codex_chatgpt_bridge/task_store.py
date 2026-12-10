@@ -147,6 +147,9 @@ CREATE TABLE IF NOT EXISTS chrome_handoffs (
  next_poll REAL NOT NULL DEFAULT 0, detail TEXT
 );
 CREATE INDEX IF NOT EXISTS chrome_rounds ON chrome_handoffs(experiment);
+CREATE TABLE IF NOT EXISTS chrome_notices (
+ task TEXT PRIMARY KEY REFERENCES chrome_handoffs(task), token TEXT NOT NULL, retry_at REAL
+);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS orca_tasks (
  task TEXT PRIMARY KEY REFERENCES tasks(id), receipt TEXT NOT NULL,
