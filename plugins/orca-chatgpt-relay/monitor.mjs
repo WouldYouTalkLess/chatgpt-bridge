@@ -92,11 +92,6 @@ export async function startMonitor(orca, createClient = target => new MonitorCli
   orca.panels.handle('monitor.state',state);
   orca.panels.handle('monitor.refresh',async()=>{await refresh(); return state();});
   orca.panels.handle('monitor.once',async()=>snapshotText(await refresh()));
-  orca.panels.handle('monitor.testNotification',async()=>{
-    await notify('GPT Bridge','Orca 任务完成提醒测试');
-    orca.log('已向 macOS 提交测试通知。');
-    return '测试通知已提交至 macOS。';
-  });
   try { await configure(); } catch (error) { stop(); throw error; }
   return stop;
 }

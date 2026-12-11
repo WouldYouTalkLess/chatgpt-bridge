@@ -74,7 +74,7 @@ function fixture() {
   const handlers = new Map(), notices = [], clients = [];
   const settings = {monitorEnabled:true,monitorHost:'82',monitorInterval:86400};
   let changed, value = raw(1);
-  const orca = {log(){},panels:{post(){},handle(k,f){handlers.set(k,f);}},
+  const orca = {panels:{post(){},handle(k,f){handlers.set(k,f);}},
     settings:{get:async()=>({...settings}),onDidChange(fn){changed=fn;return {dispose(){}};}},
     host:{call:async(method,args)=>{assert.equal(method,'notifications.show');notices.push(args);return {delivered:true};}}};
   const create = () => {
@@ -109,11 +109,15 @@ test('worker merges concurrent reads, retains stale data, honors notification se
     assert.equal(f.clients[0].closed,true);
     assert.equal(f.call('state').host,'83');
     assert.equal(f.notices.length,1);
+    const next = raw(4,'succeeded','failed');
+    next.recent_jobs.push({job_id:'short-job',parent_task_id:'one',status:'succeeded',finished_at:time(4)});
+    f.set(next);
+    await f.call('refresh');
+    assert.deepEqual(f.notices.map(n=>n.title),['GPT Bridge · 任务已完成','GPT Bridge · 作业已完成']);
     await f.setting('monitorEnabled',false);
     assert.equal(f.clients.at(-1).calls,0);
     await f.call('once');
     assert.equal(f.clients.at(-1).closed,true);
-    await f.call('testNotification');
     assert.equal(f.notices.length,2);
   } finally {stop();}
 });

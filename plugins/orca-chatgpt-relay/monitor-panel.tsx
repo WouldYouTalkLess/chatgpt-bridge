@@ -29,7 +29,6 @@ async function act(method:string) {
   try {
     const result = await plugin.request(method)
     if (method === 'monitor.once') set(once,String(result))
-    else if (method === 'monitor.testNotification') set(feedback,String(result))
     // Fresh snapshots arrive through monitor.changed, including scheduled refreshes.
   } catch (error) {
     set(feedback,error instanceof Error ? error.message : '读取失败，请重试。')
@@ -90,7 +89,6 @@ export default function Panel() {
     <Row wrap gap="xs">
       <Button size="sm" variant="ghost" disabled={read(pending)} onPress={()=>read(once)===null ? act('monitor.once') : set(once,null)}>
         {read(once)===null?'读取文本快照':'收起文本快照'}</Button>
-      <Button size="sm" variant="ghost" disabled={read(pending)} onPress={()=>act('monitor.testNotification')}>测试系统通知</Button>
     </Row>
     {read(once)!==null && <CodeView label="单次快照" code={read(once) || '当前没有任务或作业'} wrap maxHeight="md"/>}
     {!!read(feedback) && <Text>{read(feedback)}</Text>}

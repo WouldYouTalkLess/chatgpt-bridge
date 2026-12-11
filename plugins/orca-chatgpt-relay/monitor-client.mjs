@@ -84,7 +84,7 @@ export class MonitorClient {
       if (!session) {
         session = this.connect();
         const hello = await this.call(session, 'initialize', {protocolVersion:'2025-11-25',
-          capabilities:{},clientInfo:{name:'orca-bridge-monitor',version:'1.2.0'}}, 8000);
+          capabilities:{},clientInfo:{name:'orca-bridge-monitor',version:'1.2.1'}}, 8000);
         if (!['codex-chatgpt-bridge','gpt-bridge-console'].includes(hello?.serverInfo?.name))
           throw Error('端点没有返回 GPT Bridge 身份。');
         session.child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
