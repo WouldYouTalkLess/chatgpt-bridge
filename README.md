@@ -240,6 +240,8 @@ Logs are written to:
 
 ## Development
 
+The [Orca plugin](plugins/orca-chatgpt-relay/README.md) runs on the Mac. Task monitoring requires a compatible remote Bridge monitor endpoint. The ChatGPT relay also requires the remote commands `chrome-events`, `chrome-relay --take-notice` and `chrome-exchange`.
+
 ```bash
 python3.11 -m venv .venv
 source .venv/bin/activate
@@ -491,6 +493,8 @@ codex-chatgpt-bridge install-launch-agent --load
 - 把 `full_delegate` 当作设备 agent 模式：它足够强，可以修改本地文件，并在你的机器上运行 Codex。
 
 ## 开发
+
+Mac 上的 [Orca 插件](plugins/orca-chatgpt-relay/README.md)可监控任务，并向绑定的 ChatGPT 对话投递实验通知。任务监控需要远端 Bridge 提供兼容的监控接口，对话闭环还需要远端提供 `chrome-events`、`chrome-relay --take-notice` 和 `chrome-exchange`。
 
 ```bash
 python3.11 -m venv .venv
