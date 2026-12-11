@@ -1,4 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises';
+import { startMonitor } from './monitor.mjs';
 import { currentTab, deliver } from './browser.mjs';
 import { conversation, exchange, orcaExecutable, hostName, orca as callOrca, packNotice, subscribe } from './transport.mjs';
 
@@ -115,7 +116,9 @@ export default async function activate(orca) {
     status(s,'已请求重试');
     return list();
   }
+  const stopMonitor = await startMonitor(orca);
   stop=async()=>{
+    stopMonitor();
     stopped=true;
     for (const s of sessions.values()) s.controller.abort();
     await Promise.allSettled([...sessions.values()].map(s=>s.done));

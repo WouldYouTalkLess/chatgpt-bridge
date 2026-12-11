@@ -6,9 +6,23 @@
 
 Orca 启用插件后自动加载绑定。打开 Orca、Mac 保持唤醒且能连接 SSH 时可无人值守；恢复网络或重启 Orca 后会重新订阅仍有效的通知。插件等待服务器事件，空闲时没有模型调用。面板显示监听和投递状态。解除绑定会停止该对话的 Mac 端监听；要停止服务器实验，可在 ChatGPT 中暂停或结束它。
 
+### 任务监控
+
+在 Orca 打开 **Bridge 任务监控**。默认每 5 秒通过同一条 SSH 连接读取 82 上各项目的任务和后台作业，不需要绑定对话，也不会触发模型调用。展开任务可查看作业，选中一行可查看项目、完整编号、最近活动时间及服务器已有的公开进展和工具事件。键盘方向键也可以选择、展开和收起。启用 **只看进行中** 后，仍有作业运行的已结束任务也会显示。连接中断时保留带时间的最近快照，自动监控开启时会重连。
+
+任务和作业分别发送 macOS 完成、失败、取消、中断或超时提醒。插件启动或更换监控来源时，首次快照作为基线。Mac 睡眠或 Orca 退出期间会暂停监控，两次读取之间已移出服务器可见窗口的记录可能漏报。桌面横幅由 macOS 中 Orca 的通知权限与专注模式控制。**测试系统通知** 可验证投递。
+
+在插件设置中可更改刷新间隔和 SSH 别名，分别关闭自动监控或完成提醒，也可选择旧版远端 Console 启动器或本机 Console 可执行程序。手动刷新和 **读取文本快照** 在关闭自动监控后仍可使用。需要在脚本中取一次文本时，从源码目录运行：
+
+```bash
+node plugins/orca-chatgpt-relay/monitor-once.mjs --once --host 82
+```
+
+监控使用只读的 `bridge_monitor_overview`。远端 Bridge 0.7.1 或以上提供标准入口，0.7.4 或以上提供公开活动详情。Mac 无需安装 Bridge CLI 或独立 Terminal。
+
 ### 安装
 
-Mac 需要 Orca 1.4.305 或以上，以及可以免交互连接实验服务器的 SSH 别名。插件 1.1 通过系统 SSH 调用服务器已有的 `chrome-events` 监听事件，用远端 `chrome-relay --take-notice` 领取原始通知，再用 `chrome-exchange` 回报投递结果和处理人工重试。支持这些命令的 Bridge 可直接搭配新版插件使用。已有对话绑定会自动加载。从 Bridge 项目根目录运行 `orca plugin install ./plugins/orca-chatgpt-relay`，再按 Orca 显示的指纹批准这个版本。Orca 以当前 Mac 用户身份运行插件。停用和卸载都可以在 Orca 的插件设置中完成。
+Mac 需要 Orca 1.4.305 或以上，以及可以免交互连接实验服务器的 SSH 别名。闭环通过系统 SSH 调用服务器已有的 `chrome-events` 监听事件，用远端 `chrome-relay --take-notice` 领取原始通知，再用 `chrome-exchange` 回报投递结果和处理人工重试。支持这些命令的 Bridge 可直接搭配新版插件使用。已有对话绑定会自动加载。从 Bridge 项目根目录运行 `orca plugin install ./plugins/orca-chatgpt-relay`，再按 Orca 显示的指纹批准这个版本。Orca 以当前 Mac 用户身份运行插件。停用和卸载都可以在 Orca 的插件设置中完成。
 
 ### 遇到待核对
 

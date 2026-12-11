@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
   "id": "chatgpt-bridge-relay",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "name": "ChatGPT 闭环",
-  "description": "在 Orca 内置浏览器中，将服务器 Codex 完成通知送回绑定的 ChatGPT 对话。",
+  "description": "通过 SSH 查看服务器上的任务和后台作业，接收完成提醒，并将实验通知送回绑定的 ChatGPT 对话。",
   "engines": {
     "orca": ">=1.4.305"
   },
@@ -16,6 +16,9 @@
     },
     {
       "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
     }
   ],
   "contributes": {
@@ -25,6 +28,13 @@
         "title": "ChatGPT 闭环",
         "icon": "link",
         "entry": "panel.tsx",
+        "ui": "components"
+      },
+      {
+        "id": "monitor",
+        "title": "Bridge 任务监控",
+        "icon": "activity",
+        "entry": "monitor-panel.tsx",
         "ui": "components"
       }
     ],
@@ -45,6 +55,44 @@
         "key": "orcaPath",
         "type": "string",
         "title": "Orca 命令路径（留空使用应用自带版本）",
+        "default": ""
+      },
+      {
+        "key": "monitorEnabled",
+        "title": "自动监控任务和后台作业",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "monitorNotifications",
+        "title": "任务或后台作业结束时发送桌面通知",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "monitorInterval",
+        "title": "自动刷新间隔（秒）",
+        "type": "integer",
+        "default": 5,
+        "minimum": 1,
+        "maximum": 86400
+      },
+      {
+        "key": "monitorHost",
+        "title": "任务监控的 SSH 主机（留空使用新绑定的主机）",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "monitorLauncher",
+        "title": "旧版远端 Console 启动器（可留空）",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "monitorLocal",
+        "title": "本机 Console 程序绝对路径（填写后取代 SSH 来源）",
+        "type": "string",
         "default": ""
       }
     ],
