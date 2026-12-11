@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "chatgpt-bridge-relay",
-  "version": "1.2.3",
+  "version": "1.3.0",
   "name": "ChatGPT 闭环",
   "description": "通过 SSH 查看服务器上的任务和后台作业，接收完成提醒，并将实验通知送回绑定的 ChatGPT 对话。",
   "engines": {
