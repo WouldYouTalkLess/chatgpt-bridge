@@ -309,8 +309,8 @@ TOOLS = {
     "codex_task_status": (
         TaskId,
         "Get task status",
-        "Return the current state, timestamps, attempt ID and pending_approvals. The experiment "
-        "card can show progress and collect one-time human decisions. An interrupted "
+        "Return the current state, timestamps, attempt ID and pending_approvals. Report human "
+        "decisions needed to the user. An interrupted "
         "attempt requires local review.",
     ),
     "codex_task_events": (

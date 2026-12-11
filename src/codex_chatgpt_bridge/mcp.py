@@ -123,8 +123,9 @@ async def call_tool(gateway: LocalGateway, params: JsonObject) -> JsonObject:
         arguments = {}
     if not isinstance(arguments, dict):
         raise ValueError("tools/call params.arguments must be an object")
+    cfg = gateway.task_config()
     if name in task_card.TOOLS:
-        if not gateway.tool_options(gateway.task_config())["enable_codex_tasks"]:
+        if not gateway.status_cards_enabled(cfg):
             raise ValueError(f"unknown tool: {name}")
         view = await asyncio.to_thread(task_card.call, gateway, name, arguments)
         return {"structuredContent": view, "content": [{"type": "text", "text": "实验状态已更新"}]}
@@ -150,9 +151,7 @@ async def call_tool(gateway: LocalGateway, params: JsonObject) -> JsonObject:
             }
         )
     handler = handlers.get(name)
-    if handler is None or name not in visible_tool_names(
-        **gateway.tool_options(gateway.task_config())
-    ):
+    if handler is None or name not in visible_tool_names(**gateway.tool_options(cfg)):
         raise ValueError(f"unknown tool: {name}")
     schema = TOOLS.get(name) or HISTORY_TOOLS.get(name)
     input_model = {
@@ -173,7 +172,7 @@ async def call_tool(gateway: LocalGateway, params: JsonObject) -> JsonObject:
         "structuredContent": structured,
         "content": [{"type": "text", "text": json.dumps(structured, ensure_ascii=False, indent=2)}],
     }
-    if name in task_card.ATTACHED_TO:
+    if name in task_card.ATTACHED_TO and gateway.status_cards_enabled(cfg):
         bound = structured.get("task_id")
         if structured.get("experiment_id"):
             bound = "workflow/" + structured["experiment_id"]
@@ -191,7 +190,13 @@ async def _handle_mcp_request(
     try:
         if request.method == "tools/list":
             cfg = gateway.task_config()
-            result = {"tools": tool_definitions(auth_mode=auth_mode, **gateway.tool_options(cfg))}
+            result = {
+                "tools": tool_definitions(
+                    auth_mode=auth_mode,
+                    enable_status_cards=gateway.status_cards_enabled(cfg),
+                    **gateway.tool_options(cfg),
+                )
+            }
         elif request.method == "tools/call":
             tool_name = request.params.get("name")
             audit(
@@ -205,7 +210,7 @@ async def _handle_mcp_request(
             )
             result = await call_tool(gateway, request.params)
         elif request.method in {"resources/list", "resources/read"}:
-            enabled = gateway.tool_options(gateway.task_config())["enable_codex_tasks"]
+            enabled = gateway.status_cards_enabled(gateway.task_config())
             if request.method == "resources/list":
                 result = {"resources": [task_card.RESOURCE] if enabled else []}
             elif enabled and request.params.get("uri") in (
@@ -225,7 +230,9 @@ async def _handle_mcp_request(
             versions = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {
                 "protocolVersion": requested if requested in versions else versions[-1],
-                "capabilities": {"tools": {}, "resources": {}},
+                "capabilities": {"tools": {}, "resources": {}}
+                if gateway.status_cards_enabled(gateway.task_config())
+                else {"tools": {}},
                 "serverInfo": {"name": "codex-chatgpt-bridge", "version": __version__},
             }
         elif request.method == "notifications/initialized" and request.id is None:
@@ -245,6 +252,7 @@ def tool_definitions(
     enable_codex_tasks: bool,
     *,
     auth_mode: str = "bearer",
+    enable_status_cards: bool = True,
     tool_profile: ToolProfile = "full",
     history_enabled: bool = False,
     local_grant_admin: bool = False,
@@ -392,7 +400,7 @@ def tool_definitions(
         directory_grants_enabled=directory_grants_enabled,
     )
     tools = [tool for tool in tools if tool["name"] in names]
-    if enable_codex_tasks:
+    if enable_codex_tasks and enable_status_cards:
         tools.extend(task_card.definitions())
     for tool in tools:
         security_schemes = (
@@ -408,7 +416,7 @@ def tool_definitions(
             "openai/toolInvocation/invoked": f"{tool['name']} finished",
             **tool.get("_meta", {}),
         }
-        if tool["name"] in task_card.ATTACHED_TO:
+        if enable_status_cards and tool["name"] in task_card.ATTACHED_TO:
             tool["_meta"].update(
                 {
                     "ui": {"resourceUri": task_card.URI},

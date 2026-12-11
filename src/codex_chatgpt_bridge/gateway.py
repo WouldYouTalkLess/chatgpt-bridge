@@ -119,6 +119,14 @@ class LocalGateway(TaskService):
             and bool(config.directory_grant_roots)
         )
 
+    def status_cards_enabled(self, config: BridgeConfig) -> bool:
+        return (
+            self.config.enable_codex_tasks
+            and config.enable_codex_tasks
+            and self.config.enable_status_cards
+            and config.enable_status_cards
+        )
+
     def tool_options(self, config: BridgeConfig) -> dict:
         return {
             "enable_codex_tasks": self.config.enable_codex_tasks and config.enable_codex_tasks,

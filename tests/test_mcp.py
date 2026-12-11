@@ -498,6 +498,49 @@ def test_grant_path_merge_over_mcp_preserves_omitted_permissions(tmp_path):
 
 
 @pytest.mark.parametrize("profile", ["full", "delegate"])
+def test_disabled_cards_return_text_status_and_reject_stale_clients(tmp_path, profile):
+    from codex_chatgpt_bridge import task_card
+
+    cfg = BridgeConfig(tool_profile=profile, enable_status_cards=False)
+    path = tmp_path / "config.toml"
+    save_config(cfg, path)
+    client = TestClient(create_app(LocalGateway(cfg, config_path=path)))
+
+    def rpc(method, **params):
+        return client.post(
+            f"/mcp/{cfg.connector_secret}", json={"id": 1, "method": method, "params": params}
+        ).json()
+
+    assert rpc("initialize")["result"]["capabilities"] == {"tools": {}}
+    assert rpc("resources/list")["result"]["resources"] == []
+    for version in range(1, 8):
+        uri = f"ui://bridge/experiment-status-v{version}.html"
+        assert rpc("resources/read", uri=uri)["error"]["code"] == -32002
+    tools = {t["name"]: t for t in rpc("tools/list")["result"]["tools"]}
+    assert task_card.TOOLS.keys().isdisjoint(tools)
+    for name in task_card.TOOLS:
+        assert "unknown tool" in rpc("tools/call", name=name, arguments={})["error"]["message"]
+    for tool in tools.values():
+        assert "ui" not in tool["_meta"] and "openai/outputTemplate" not in tool["_meta"]
+    start = rpc(
+        "tools/call",
+        name="experiment_start",
+        arguments={
+            "cwd": str(tmp_path),
+            "review_backend": "chatgpt_chrome",
+            "first_task": "check",
+            "conversation_url": "https://chatgpt.com/c/10000000-0000-0000-0000-000000000001",
+            "idempotency_key": "card-off",
+        },
+    )["result"]
+    assert "_meta" not in start
+    eid = start["structuredContent"]["experiment_id"]
+    result = rpc("tools/call", name="experiment_status", arguments={"experiment_id": eid})["result"]
+    assert "_meta" not in result and result["structuredContent"]["status"] == "active"
+    assert result["content"][0]["type"] == "text"
+
+
+@pytest.mark.parametrize("profile", ["full", "delegate"])
 def test_experiment_card_resource_and_app_only_tools(tmp_path, profile):
     from codex_chatgpt_bridge import task_card
 

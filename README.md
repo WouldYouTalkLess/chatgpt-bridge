@@ -195,6 +195,8 @@ codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write
 
 `grant_path` manages a file or directory entry. Set `directory_grant_roots = ["/srv/projects"]` to expose `grant_directory` for existing directories within those roots. Directory grants add read access and may add write or execute. Orca uses execute grants. `global_read`, `global_read_exclude` and `conda_read_prefixes` control direct reads. Grant changes apply to subsequent calls. Setting `trust_mode = "full_delegate"` gives direct file tools broad access under the service account. Setting `tool_profile = "delegate"` presents the task-oriented tools to ChatGPT. History and Orca each have their own optional configuration. [Architecture and locking](docs/bridge-simplification.md)
 
+Set `enable_status_cards = false` in the server configuration for chat-only status updates. ChatGPT can still query tasks and experiments. When Codex requests a human approval, use `codex-chatgpt-bridge review APPROVAL_ID` on the execution host.
+
 ## Tools
 
 - `bridge_status`: check bridge health and available capabilities.
@@ -412,6 +414,8 @@ codex-chatgpt-bridge tunnel-doctor --url <connector-url> --log <tunnel-log>
 已认证的 ChatGPT 调用 `codex_delegate` 时只需传已有项目的绝对目录 `cwd` 和任务 `task`。可用 `expected_result` 指定如何验收，用 `idempotency_key` 在断线后找回同一次提交。Bridge 在该目录启动本机 Codex。项目外数据、`/tmp`、联网、工具、Git 和触发审批的条件都使用服务账号在该目录的 Codex 设置。Git 直接操作工作树并管理自己的索引和引用锁。新配置默认启用 Codex 委托，已有配置中显式设置的 `enable_codex_tasks = false` 继续生效。
 
 新建和续接委托默认使用 Codex 自动审核。本机显式指定的审核方和管理员要求优先。任务回执附带「实验状态」卡片，打开时会刷新委托、待审请求和后台作业。Codex 要求本人确认时，可在卡片查看操作，点击「允许一次」或「拒绝」。之后在原对话按任务号调用 `codex_task_status` 即可重新打开卡片。客户端不支持卡片时，也可在主机运行 `codex-chatgpt-bridge review APPROVAL_ID`。任务在原执行期限内等待。旧 Bridge 权限会话保留记录，切换到原生设置需新建委托。
+
+如需仅在对话中查看进度，在服务端配置中设置 `enable_status_cards = false`。ChatGPT 仍可查询任务、实验和作业。遇到需要本人审批的 Codex 操作，在执行主机使用 `codex-chatgpt-bridge review APPROVAL_ID`。
 
 ### ChatGPT 直接使用文件工具
 
