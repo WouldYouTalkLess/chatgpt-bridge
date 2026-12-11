@@ -8,6 +8,10 @@
 
 例如：“先在项目中运行三组基线。每条任务结束时请核对实际结果，再决定需要补跑哪组、计算汇总，或结束实验。遇到必须由我决定的问题时暂停。”
 
+### 使用 Mac Orca 的内置浏览器
+
+在 Orca 打开接收通知的 ChatGPT 对话，点击状态栏的「ChatGPT 闭环」绑定。插件会记住这个对话，通过 SSH 接收服务器的完成事件，并在原对话投递 Bridge 的通知。ChatGPT 通过同一组实验接口读取结果和派发下一轮。详见[安装与绑定说明](../plugins/orca-chatgpt-relay/README.md)。
+
 ### 使用桌面 Codex
 
 在 Mac 的 Codex Desktop 打开一个能访问已登录 Chrome 的专用会话。复制该 Codex 会话的线程 UUID（与 ChatGPT 网页地址中的 UUID 不同）。在 Mac 终端运行以下命令，将四个占位符换成实际值。同机运行 Bridge 时省略 `--ssh`。
