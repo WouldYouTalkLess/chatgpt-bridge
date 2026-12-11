@@ -1,5 +1,5 @@
 import { endpoint, MonitorClient } from './monitor-client.mjs';
-import { Completions, overview, snapshotText } from './monitor-model.mjs';
+import { Completions, overview } from './monitor-model.mjs';
 
 export async function startMonitor(orca, createClient = target => new MonitorClient(target)) {
   let current, timer, settingsRevision = 0, stopped = false;
@@ -91,7 +91,6 @@ export async function startMonitor(orca, createClient = target => new MonitorCli
   };
   orca.panels.handle('monitor.state',state);
   orca.panels.handle('monitor.refresh',async()=>{await refresh(); return state();});
-  orca.panels.handle('monitor.once',async()=>snapshotText(await refresh()));
   try { await configure(); } catch (error) { stop(); throw error; }
   return stop;
 }

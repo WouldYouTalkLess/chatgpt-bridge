@@ -1,4 +1,3 @@
-// Scriptable equivalent of the panel's single snapshot, for existing shell workflows.
 import { parseArgs } from 'node:util';
 import { MonitorClient, endpoint } from './monitor-client.mjs';
 import { overview, snapshotText } from './monitor-model.mjs';

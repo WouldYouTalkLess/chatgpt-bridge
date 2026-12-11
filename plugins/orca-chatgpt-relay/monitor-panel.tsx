@@ -1,4 +1,4 @@
-import { atom, Button, CodeView, EmptyState, Heading, IconButton, plugin, read, Row, set,
+import { atom, EmptyState, Heading, IconButton, plugin, read, Row, set,
   Stack, Switch, Text, Tree, type PanelContext, type TreeItem } from 'orca'
 
 type Update = {at:string, text:string}
@@ -12,23 +12,20 @@ const expanded = atom<string[]>([])
 const activeOnly = atom(false)
 const pending = atom(false)
 const feedback = atom('')
-const once = atom<string|null>(null)
 
 function accept(value:State) {
   if (read(state).host !== value.host || (read(state).snapshot && !value.snapshot)) {
     set(selected,'')
     set(expanded,[])
-    set(once,null)
   }
   set(state,value)
 }
-async function act(method:string) {
+async function refresh() {
   if (read(pending)) return
   set(pending,true)
   set(feedback,'')
   try {
-    const result = await plugin.request(method)
-    if (method === 'monitor.once') set(once,String(result))
+    await plugin.request('monitor.refresh')
     // Fresh snapshots arrive through monitor.changed, including scheduled refreshes.
   } catch (error) {
     set(feedback,error instanceof Error ? error.message : '读取失败，请重试。')
@@ -66,7 +63,7 @@ export default function Panel() {
     (parent && open.includes(parent.key) ? parent.children.find(child=>child.key === key) : parent)
   return <Stack gap="sm">
     <Row justify="between"><Heading>任务监控</Heading>
-      <IconButton label="立即刷新" icon="refresh" disabled={read(pending)} onPress={()=>act('monitor.refresh')}/></Row>
+      <IconButton label="立即刷新" icon="refresh" disabled={read(pending)} onPress={refresh}/></Row>
     <Text muted>{[view.host,view.error?'连接异常':view.enabled?'自动刷新':'手动刷新',snapshot && stamp(snapshot.at)].filter(Boolean).join(' · ')}</Text>
     {!!view.error && <Text tone="warning">{view.error}{view.enabled?' 将自动重试。':''}</Text>}
     {!!view.notifyError && <Text tone="warning">{view.notifyError}</Text>}
@@ -77,7 +74,7 @@ export default function Panel() {
       selected={detail?.key} expanded={open} onSelect={item=>set(selected,item.key)}
       onToggle={item=>set(expanded,item.expanded?[...read(expanded),item.key]:read(expanded).filter(k=>k!==item.key))}/>
       : <EmptyState icon="activity" title={snapshot ? (read(activeOnly)?'当前没有进行中的任务或作业':'当前没有任务或作业') :
-        view.enabled?'等待服务器快照':'点击刷新可读取一次快照'}/>}
+        view.enabled?'等待服务器快照':'点击刷新可查看任务列表'}/>}
     {detail && <Stack gap="xs">
       <Heading level={3}>{detail.title}</Heading>
       <Text>{[detail.project,detail.label,detail.exitCode == null ? '' : '退出码 '+detail.exitCode].filter(Boolean).join(' · ')}</Text>
@@ -86,11 +83,6 @@ export default function Panel() {
       {(detail.finished || detail.updated) && <Text muted>{(detail.finished?'结束于 ':'更新于 ')+stamp(detail.finished || detail.updated,true)}</Text>}
       <Text muted>{detail.id}</Text>
     </Stack>}
-    <Row wrap gap="xs">
-      <Button size="sm" variant="ghost" disabled={read(pending)} onPress={()=>read(once)===null ? act('monitor.once') : set(once,null)}>
-        {read(once)===null?'读取文本快照':'收起文本快照'}</Button>
-    </Row>
-    {read(once)!==null && <CodeView label="单次快照" code={read(once) || '当前没有任务或作业'} wrap maxHeight="md"/>}
     {!!read(feedback) && <Text>{read(feedback)}</Text>}
   </Stack>
 }

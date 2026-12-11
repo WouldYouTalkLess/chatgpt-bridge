@@ -91,14 +91,14 @@ test('worker merges concurrent reads, retains stale data, honors notification se
     await setImmediate();
     let resolve;
     f.set(new Promise(r=>{resolve=r;}));
-    const one = f.call('refresh'), two = f.call('once');
+    const one = f.call('refresh'), two = f.call('refresh');
     assert.equal(f.clients[0].calls,2);
     resolve(raw(2,'succeeded'));
     assert.equal((await one).snapshot.jobs,1);
-    assert.match(await two,/已完成/);
+    assert.equal((await two).snapshot.rows[0].label,'已完成');
     assert.equal(f.notices.length,1);
     f.set(Error('offline'));
-    await assert.rejects(f.call('once'),/offline/);
+    await assert.rejects(f.call('refresh'),/offline/);
     assert.equal(f.call('state').snapshot.at,time(2));
     await f.setting('monitorNotifications',false);
     f.set(raw(3,'succeeded','failed'));
@@ -116,7 +116,7 @@ test('worker merges concurrent reads, retains stale data, honors notification se
     assert.deepEqual(f.notices.map(n=>n.title),['GPT Bridge · 任务已完成','GPT Bridge · 作业已完成']);
     await f.setting('monitorEnabled',false);
     assert.equal(f.clients.at(-1).calls,0);
-    await f.call('once');
+    await f.call('refresh');
     assert.equal(f.clients.at(-1).closed,true);
     assert.equal(f.notices.length,2);
   } finally {stop();}
