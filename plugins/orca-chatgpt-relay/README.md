@@ -2,13 +2,13 @@
 
 在 Mac 的 Orca 内置浏览器打开要接收通知的 ChatGPT 对话，确认能选择 GPT Bridge。点击底部的 **ChatGPT 闭环**，也可以在插件面板点 **绑定当前对话**。初次绑定需要一个带永久网址的对话。绑定会记住 SSH 主机、工作区和浏览器身份；默认主机为 `82`，可在插件设置中更改新绑定使用的别名。
 
-请在该 ChatGPT 对话里用 GPT Bridge 启动实验，使用 `experiment_start` 的 `review_backend="chatgpt_chrome"` 和该对话的永久网址。每轮服务器 Codex 完成后，插件从 SSH 事件流收到通知，使用 Mac Bridge 生成的原文在绑定的对话里选择 GPT Bridge 并发送。ChatGPT 回读结果，按下一轮难度选择模型和推理强度，通过 `experiment_dispatch` 继续、暂停或结束。已绑定对话可以重复用于新实验。
+请在该 ChatGPT 对话里用 GPT Bridge 启动实验，使用 `experiment_start` 的 `review_backend="chatgpt_chrome"` 和该对话的永久网址。每轮服务器 Codex 完成后，插件从 SSH 事件流收到通知，通过 SSH 向服务器领取通知正文，在绑定的对话里选择 GPT Bridge 并发送。确认消息已出现后，插件通过 SSH 向服务器回报送达。ChatGPT 回读结果，按下一轮难度选择模型和推理强度，通过 `experiment_dispatch` 继续、暂停或结束。已绑定对话可以重复用于新实验。
 
 Orca 启用插件后自动加载绑定。打开 Orca、Mac 保持唤醒且能连接 SSH 时可无人值守；恢复网络或重启 Orca 后会重新订阅仍有效的通知。插件等待服务器事件，空闲时没有模型调用。面板显示监听和投递状态。解除绑定会停止该对话的 Mac 端监听；要停止服务器实验，可在 ChatGPT 中暂停或结束它。
 
 ### 安装
 
-Mac 需要 Orca 1.4.305 或以上、已安装的 Bridge CLI（默认 `~/.local/bin/codex-chatgpt-bridge`），以及可以免交互连接实验服务器的 SSH 别名。远端 Bridge 需要提供 `chrome-events` 与闭环实验接口。可在插件设置里指定两个 CLI 的绝对路径。从 Bridge 项目根目录运行 `orca plugin install ./plugins/orca-chatgpt-relay`，再按 Orca 显示的指纹批准这个版本。Orca 以当前 Mac 用户身份运行插件。停用和卸载都可以在 Orca 的插件设置中完成。
+Mac 需要 Orca 1.4.305 或以上，以及可以免交互连接实验服务器的 SSH 别名。插件 1.1 通过系统 SSH 直接调用远端 `chrome-events` 和 `chrome-exchange`。升级时先更新服务器 Bridge，使领取通知的响应提供 `message` 字段，再更新 Orca 插件。已有对话绑定会自动加载。从 Bridge 项目根目录运行 `orca plugin install ./plugins/orca-chatgpt-relay`，再按 Orca 显示的指纹批准这个版本。Orca 以当前 Mac 用户身份运行插件。停用和卸载都可以在 Orca 的插件设置中完成。
 
 ### 遇到待核对
 

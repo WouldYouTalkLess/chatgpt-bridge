@@ -1,6 +1,6 @@
 # 用网页 ChatGPT 接续实验
 
-实验主机运行本分支的 Bridge。Chrome 所在主机也要安装本分支的 CLI，并登录能使用该 Bridge 应用的 ChatGPT 账号。两者可在同一台电脑上。跨机时使用已有的 SSH 别名，远端 CLI 从 PATH 或 ~/.local/bin 查找。远端使用 Bridge 默认配置路径；自定义配置的服务可在 SSH 的 PATH 中配置同名启动器，将 --config 指向服务实际使用的配置。
+实验主机运行本分支的 Bridge。浏览器中需要登录能使用该 Bridge 应用的 ChatGPT 账号。使用 Orca 插件时，Mac 通过系统 SSH 直连实验主机。使用外置 Chrome 和桌面 Codex 时，Chrome 所在主机也需要安装 Bridge CLI。跨机时使用已有的 SSH 别名，远端 CLI 从 PATH 或 ~/.local/bin 查找。远端使用 Bridge 默认配置路径；自定义配置的服务可在 SSH 的 PATH 中配置同名启动器，将 --config 指向服务实际使用的配置。
 
 ## 开始实验
 

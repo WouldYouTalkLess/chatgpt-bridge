@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {deliver, resolvePage} from '../../plugins/orca-chatgpt-relay/browser.mjs';
-import {conversation, hostName, packNotice} from '../../plugins/orca-chatgpt-relay/transport.mjs';
+import {conversation, exchange, hostName, packNotice} from '../../plugins/orca-chatgpt-relay/transport.mjs';
 const id='aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa', task='bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb';
 const url='https://chatgpt.com/c/'+id;
 const event={task,experiment_id:id};
 const packet={handoff_id:task,experiment_id:id,receipt:'a'.repeat(32)};
-const message='BRIDGE-TASK '+task+'\nreceipt='+packet.receipt;
-const work={action:'send',packet,lease:id,instructions:'header\nMessage to locate or deliver:\n'+message};
+const message='BRIDGE-TASK '+task+'\nexperiment_id='+id+'、receipt='+packet.receipt;
+const work={action:'send',packet,lease:id,message};
 const binding={url,worktree:'work',profile:'default',page:'page'};
 const tab={url,worktreeId:'work',profileId:'default',browserPageId:'page'};
 test('accepts only bound chat routes and SSH aliases',()=>{
@@ -19,8 +19,29 @@ test('accepts only bound chat routes and SSH aliases',()=>{
 test('canonical message extraction checks the experiment, task and receipt',()=>{
   assert.equal(packNotice(work,event).message,message);
   assert.throws(()=>packNotice(work,{...event,task:id}));
-  assert.throws(()=>packNotice({...work,instructions:'message'},event));
+  assert.throws(()=>packNotice({...work,message:undefined},event));
+  assert.throws(()=>packNotice({...work,message:message.replace('experiment_id='+id,'experiment_id='+task)},event));
   assert.throws(()=>packNotice({...work,packet:{...packet,receipt:'f'.repeat(32)}},event));
+});
+test('claim, report and confirmed retry travel to the remote Bridge over SSH stdin',async()=>{
+  const signal=new AbortController().signal;
+  const requests=[
+    {operation:'take-notice',task,token:id},
+    {operation:'report',task,lease:id,outcome:{status:'sent'}},
+    {operation:'retry-unsent',task},
+  ];
+  for (const request of requests) {
+    const execute=async(file,args,options)=>{
+      assert.equal(file,'/usr/bin/ssh');
+      assert.deepEqual(args.slice(-3,-1),['--','82']);
+      assert.match(args.at(-1),/chrome-exchange/);
+      assert.ok(!args.join(' ').includes(task));
+      assert.equal(options.signal,signal);
+      assert.deepEqual(JSON.parse(options.input),{...request,experiment_id:id,url});
+      return '{"action":"stale"}';
+    };
+    assert.deepEqual(await exchange({...binding,host:'82'},id,request,signal,execute),{action:'stale'});
+  }
 });
 test('a page in another profile or workspace cannot receive the notification',async()=>{
   const local={...binding};

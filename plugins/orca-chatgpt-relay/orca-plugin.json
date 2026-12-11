@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "chatgpt-bridge-relay",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "name": "ChatGPT 闭环",
   "description": "在 Orca 内置浏览器中，将服务器 Codex 完成通知送回绑定的 ChatGPT 对话。",
   "engines": {
@@ -40,12 +40,6 @@
         "type": "string",
         "title": "新绑定使用的 SSH 主机",
         "default": "82"
-      },
-      {
-        "key": "bridgePath",
-        "type": "string",
-        "title": "Mac Bridge 命令路径（留空自动查找）",
-        "default": ""
       },
       {
         "key": "orcaPath",

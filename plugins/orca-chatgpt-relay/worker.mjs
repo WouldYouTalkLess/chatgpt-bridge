@@ -1,12 +1,11 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { currentTab, deliver } from './browser.mjs';
-import { bridgeCommand, conversation, executables, hostName, orca as callOrca, packNotice, subscribe } from './transport.mjs';
+import { conversation, exchange, orcaExecutable, hostName, orca as callOrca, packNotice, subscribe } from './transport.mjs';
 
 const storageKey='bindings.v1';
 let stop;
 export default async function activate(orca) {
   const sessions=new Map();
-  const config=async()=>executables(await orca.settings.get());
   let records=(await orca.storage.get(storageKey)) ?? [];
   let mutation=Promise.resolve(), browser=Promise.resolve(), publication=Promise.resolve();
   let stopped=false;
@@ -39,17 +38,26 @@ export default async function activate(orca) {
   async function handle(s,event) {
     const signal=s.controller.signal;
     signal.throwIfAborted();
-    const files=await config();
-    const exchange=(args,input)=>bridgeCommand(files.bridge,s.binding,event.experiment_id,args,{signal,input});
-    const work=JSON.parse(await exchange(['--take-notice',event.task,event.token]));
+    const cli=orcaExecutable(await orca.settings.get());
+    const request=params=>exchange(s.binding,event.experiment_id,{...params,task:event.task},signal);
+    const work=await request({operation:'take-notice',token:event.token});
     if (['idle','stale','finished'].includes(work.action)) return;
+    // An older server can grant a lease without returning a message. Release a fresh
+    // unsent claim so upgrading it can recover without manual duplicate checks.
+    if (!work.message && ['send','observe'].includes(work.action) && work.lease &&
+        work.packet?.experiment_id===event.experiment_id && work.packet.handoff_id===event.task) {
+      await request({operation:'report',lease:work.lease,
+        outcome:{status:work.action==='send'?'unavailable_before_send':'unavailable'}});
+      status(s,'请升级服务器 Bridge 以获取通知正文');
+      return;
+    }
     const notice=packNotice(work,event);
     s.retry=null;
     status(s,notice.observe?'核对发送记录':'正在投递');
     const deadline=AbortSignal.any([signal,AbortSignal.timeout(90000)]);
-    const result=await deliver(args=>callOrca(files.orca,args,deadline),s.binding,notice,deadline);
+    const result=await deliver(args=>callOrca(cli,args,deadline),s.binding,notice,deadline);
     signal.throwIfAborted();
-    const reply=await exchange(['--report',event.task,work.lease],JSON.stringify({status:result.status})+'\n');
+    const {action:reply}=await request({operation:'report',lease:work.lease,outcome:{status:result.status}});
     if (reply==='uncertain' && result.status==='missing') s.retry={experiment:event.experiment_id,task:event.task};
     status(s,reply==='sent'?'已送达 · 监听中':reply==='stale' || reply==='finished'?'监听中':result.detail || '等待重新连接');
   }
@@ -82,8 +90,8 @@ export default async function activate(orca) {
   async function bind() {
     const settings=await orca.settings.get();
     const host=hostName(settings.sshHost);
-    const files=executables(settings);
-    const binding={...await currentTab(args=>callOrca(files.orca,args)),host};
+    const cli=orcaExecutable(settings);
+    const binding={...await currentTab(args=>callOrca(cli,args)),host};
     const old=records.find(r=>r.url===binding.url);
     if (old) {
       if (old.host!==host || old.profile!==binding.profile || old.worktree!==binding.worktree)
@@ -110,8 +118,7 @@ export default async function activate(orca) {
   async function retry({url,task}) {
     const s=sessions.get(url);
     if (!s?.retry || s.retry.task!==task) throw Error('请刷新面板并核对当前任务。');
-    const files=await config();
-    const reply=await bridgeCommand(files.bridge,s.binding,s.retry.experiment,['--retry-unsent',task],{signal:s.controller.signal});
+    const {action:reply}=await exchange(s.binding,s.retry.experiment,{operation:'retry-unsent',task},s.controller.signal);
     if(reply!=='retry') throw Error('任务状态已变化，请重新核对。');
     s.retry=null;
     status(s,'已请求重试');

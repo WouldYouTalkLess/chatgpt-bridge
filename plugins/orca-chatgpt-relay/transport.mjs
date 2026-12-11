@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, isAbsolute } from 'node:path';
+import { isAbsolute } from 'node:path';
 import { createInterface } from 'node:readline';
 
 const uuid = '[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}';
@@ -17,15 +17,11 @@ export function hostName(value) {
   return value;
 }
 
-function commandPath(custom, installed, fallback) {
-  if (custom && !isAbsolute(custom)) throw Error('命令路径需要使用绝对路径。');
-  return custom || (existsSync(installed) ? installed : fallback);
-}
-export function executables(settings) {
-  return {
-    orca: commandPath(settings.orcaPath, '/Applications/Orca.app/Contents/Resources/bin/orca', 'orca'),
-    bridge: commandPath(settings.bridgePath, join(homedir(), '.local/bin/codex-chatgpt-bridge'), 'codex-chatgpt-bridge'),
-  };
+export function orcaExecutable(settings) {
+  const custom=settings.orcaPath;
+  if (custom && !isAbsolute(custom)) throw Error('Orca 命令路径需要使用绝对路径。');
+  const installed='/Applications/Orca.app/Contents/Resources/bin/orca';
+  return custom || (existsSync(installed) ? installed : 'orca');
 }
 
 // Never include argv, stderr, drafts or receipts in status messages or plugin logs.
@@ -59,24 +55,32 @@ export function packNotice(work, event) {
       !uuidRE.test(p.experiment_id) || !uuidRE.test(p.handoff_id) || !/^[a-f0-9]{32}$/i.test(p.receipt) ||
       !['send','observe'].includes(work.action) || !uuidRE.test(work.lease)) throw Error('Bridge 通知标识无效。');
   const marker='BRIDGE-TASK '+p.handoff_id;
-  // The released CLI provides its canonical web message after its Chrome-driver instructions.
-  const heading='\nMessage to locate or deliver:\n';
-  const parts=typeof work.instructions==='string' ? work.instructions.split(heading) : [];
-  if(parts.length!==2 || !parts[1].startsWith(marker+'\n') || !parts[1].includes('receipt='+p.receipt))
-    throw Error('本机 Bridge 的通知格式与插件不兼容。');
-  return {marker,receipt:p.receipt,message:parts[1],observe:work.action==='observe'};
+  const message=work.message;
+  if (typeof message!=='string' || !message.startsWith(marker+'\n') ||
+      !message.includes('experiment_id='+p.experiment_id) || !message.includes('receipt='+p.receipt))
+    throw Error('服务器 Bridge 返回的通知正文与任务不匹配。');
+  return {marker,receipt:p.receipt,message,observe:work.action==='observe'};
 }
 
-export function bridgeCommand(file,binding,experiment,args,options={}) {
-  return run(file,['chrome-relay','--ssh',binding.host,'--conversation',binding.url,
-    '--experiment',experiment,...args],options);
+function sshArgs(host, stream) {
+  const command=stream?'chrome-events':'chrome-exchange';
+  const remote='if command -v codex-chatgpt-bridge >/dev/null; then exec codex-chatgpt-bridge '+command+
+    '; else exec "$HOME/.local/bin/codex-chatgpt-bridge" '+command+'; fi';
+  return ['-T','-oBatchMode=yes','-oConnectTimeout=10','-oServerAliveInterval=30',
+    '-oServerAliveCountMax=3','--',hostName(host),remote];
+}
+
+export async function exchange(binding, experiment, request, signal, execute=run) {
+  const input=JSON.stringify({...request,url:conversation(binding.url),experiment_id:experiment})+'\n';
+  const raw=await execute('/usr/bin/ssh',sshArgs(binding.host,false),{input,signal});
+  const result=JSON.parse(raw);
+  if (typeof result?.action!=='string') throw Error('服务器 Bridge 的回执格式无效。');
+  return result;
 }
 
 // SSH carries one blocking event stream per conversation. Bodies and acknowledgements are JSON on stdin.
 export async function subscribe(binding, signal, onReady, onNotice) {
-  const remote='if command -v codex-chatgpt-bridge >/dev/null; then exec codex-chatgpt-bridge chrome-events; else exec "$HOME/.local/bin/codex-chatgpt-bridge" chrome-events; fi';
-  const child=spawn('/usr/bin/ssh',['-T','-oBatchMode=yes','-oConnectTimeout=10','-oServerAliveInterval=30',
-    '-oServerAliveCountMax=3','--',hostName(binding.host),remote],{stdio:['pipe','pipe','ignore'],signal});
+  const child=spawn('/usr/bin/ssh',sshArgs(binding.host,true),{stdio:['pipe','pipe','ignore'],signal});
   const closed=new Promise(resolve=>{
     child.on('error',()=>resolve());
     child.once('close',resolve);
