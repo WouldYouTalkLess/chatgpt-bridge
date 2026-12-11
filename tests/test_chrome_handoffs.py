@@ -362,6 +362,7 @@ async def test_relay_cli_desktop_transport(site):
     ]
     work = json.loads(subprocess.check_output([*cmd, "--take"]))
     assert work["packet"]["kind"] == "completion" and URL in work["instructions"]
+    assert work["instructions"].split("\nMessage to locate or deliver:\n")[-1] == work["message"]
     assert poll(g)["action"] == "idle"
     tid = work["packet"]["handoff_id"]
     result = subprocess.check_output(

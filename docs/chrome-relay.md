@@ -12,6 +12,8 @@
 
 在 Orca 打开接收通知的 ChatGPT 对话，点击状态栏的「ChatGPT 闭环」绑定。插件会记住这个对话，通过 SSH 接收服务器的完成事件，并在原对话投递 Bridge 的通知。ChatGPT 通过同一组实验接口读取结果和派发下一轮。详见[安装与绑定说明](../plugins/orca-chatgpt-relay/README.md)。
 
+对于通过 SSH 接入的投递程序，`chrome-exchange` 的 `take-notice` 在返回 `send` 或 `observe` 时会附带 `message`，内容是要在绑定对话中发送或核对的完整正文。`observe` 只允许核对已有消息。`chrome-relay --take-notice` 也会返回这份正文，并继续提供 Orca 1.1.0 使用的 `instructions`。
+
 ### 使用桌面 Codex
 
 在 Mac 的 Codex Desktop 打开一个能访问已登录 Chrome 的专用会话。复制该 Codex 会话的线程 UUID（与 ChatGPT 网页地址中的 UUID 不同）。在 Mac 终端运行以下命令，将四个占位符换成实际值。同机运行 Bridge 时省略 `--ssh`。
