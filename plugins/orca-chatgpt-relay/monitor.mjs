@@ -5,7 +5,7 @@ export async function startMonitor(orca, createClient = target => new MonitorCli
   let current, timer, settingsRevision = 0, stopped = false;
   const state = () => current?.view || {host:'', enabled:false, error:'正在读取设置', snapshot:null};
   function publish() {
-    if (!stopped) orca.panels.post('monitor.changed',state(),{panel:'monitor'});
+    if (!stopped) orca.panels.post('monitor.changed',state());
   }
 
   async function notify(title,body) {

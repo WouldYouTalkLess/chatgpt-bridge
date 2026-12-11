@@ -74,7 +74,12 @@ function fixture() {
   const handlers = new Map(), notices = [], clients = [];
   const settings = {monitorEnabled:true,monitorHost:'82',monitorInterval:86400};
   let changed, value = raw(1);
-  const orca = {panels:{post(){},handle(k,f){handlers.set(k,f);}},
+  const received = [];
+  const panelId = 'monitor-window-instance';
+  const orca = {panels:{post(event,view,options) {
+    if (event === 'monitor.changed' && (!options?.panel || options.panel === panelId))
+      received.push(view.snapshot?.at);
+  },handle(k,f){handlers.set(k,f);}},
     settings:{get:async()=>({...settings}),onDidChange(fn){changed=fn;return {dispose(){}};}},
     host:{call:async(method,args)=>{assert.equal(method,'notifications.show');notices.push(args);return {delivered:true};}}};
   const create = () => {
@@ -82,7 +87,7 @@ function fixture() {
       async snapshot(){this.calls++; if (value instanceof Error) throw value;return value;}};
     clients.push(client);return client;
   };
-  return {orca,create,notices,clients,set:v=>{value=v;},call:k=>handlers.get('monitor.'+k)(),
+  return {orca,create,notices,clients,received,set:v=>{value=v;},call:k=>handlers.get('monitor.'+k)(),
     async setting(key,v){settings[key]=v;changed({key});await setImmediate();}};
 }
 test('worker merges concurrent reads, retains stale data, honors notification settings and resets on switch',async()=>{
@@ -96,6 +101,7 @@ test('worker merges concurrent reads, retains stale data, honors notification se
     resolve(raw(2,'succeeded'));
     assert.equal((await one).snapshot.jobs,1);
     assert.equal((await two).snapshot.rows[0].label,'已完成');
+    assert.equal(f.received.at(-1),time(2));
     assert.equal(f.notices.length,1);
     f.set(Error('offline'));
     await assert.rejects(f.call('refresh'),/offline/);
