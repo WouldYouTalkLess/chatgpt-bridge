@@ -215,6 +215,7 @@ async def _handle_mcp_request(
                 "ui://bridge/experiment-status-v2.html",
                 "ui://bridge/experiment-status-v3.html",
                 "ui://bridge/experiment-status-v4.html",
+                "ui://bridge/experiment-status-v5.html",
             ):
                 result = {"contents": [task_card.resource(request.params["uri"])]}
             else:

@@ -11,8 +11,8 @@ from .project_jobs import ACTIVE, receipt
 from .task_store import TERMINAL, TaskError, reconcile_jobs
 from .task_tools import ID, Inputs
 
-PREVIOUS_URI = "ui://bridge/experiment-status-v5.html"
-URI = "ui://bridge/experiment-status-v6.html"
+PREVIOUS_URI = "ui://bridge/experiment-status-v6.html"
+URI = "ui://bridge/experiment-status-v7.html"
 MIME = "text/html;profile=mcp-app"
 RESOURCE = {"uri": URI, "name": "实验状态", "mimeType": MIME}
 ATTACHED_TO = {
