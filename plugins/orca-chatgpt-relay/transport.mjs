@@ -55,24 +55,39 @@ export function packNotice(work, event) {
       !uuidRE.test(p.experiment_id) || !uuidRE.test(p.handoff_id) || !/^[a-f0-9]{32}$/i.test(p.receipt) ||
       !['send','observe'].includes(work.action) || !uuidRE.test(work.lease)) throw Error('Bridge 通知标识无效。');
   const marker='BRIDGE-TASK '+p.handoff_id;
-  const message=work.message;
+  const heading='\nMessage to locate or deliver:\n';
+  const parts=typeof work.instructions==='string' ? work.instructions.split(heading) : [];
+  const message=parts.length===2 ? parts[1] : undefined;
   if (typeof message!=='string' || !message.startsWith(marker+'\n') ||
       !message.includes('experiment_id='+p.experiment_id) || !message.includes('receipt='+p.receipt))
     throw Error('服务器 Bridge 返回的通知正文与任务不匹配。');
   return {marker,receipt:p.receipt,message,observe:work.action==='observe'};
 }
 
-function sshArgs(host, stream) {
-  const command=stream?'chrome-events':'chrome-exchange';
-  const remote='if command -v codex-chatgpt-bridge >/dev/null; then exec codex-chatgpt-bridge '+command+
-    '; else exec "$HOME/.local/bin/codex-chatgpt-bridge" '+command+'; fi';
+// Use fixed remote shell text. All per-task inputs travel on SSH stdin.
+const locateBridge='bridge=codex-chatgpt-bridge; command -v "$bridge" >/dev/null || bridge="$HOME/.local/bin/codex-chatgpt-bridge"; ';
+const claimCommand='IFS= read -r url && IFS= read -r experiment && IFS= read -r task && IFS= read -r token && '+
+  'exec "$bridge" chrome-relay --conversation "$url" --experiment "$experiment" --take-notice "$task" "$token"';
+
+function sshArgs(host, command) {
+  const remote=locateBridge+command;
   return ['-T','-oBatchMode=yes','-oConnectTimeout=10','-oServerAliveInterval=30',
     '-oServerAliveCountMax=3','--',hostName(host),remote];
 }
 
 export async function exchange(binding, experiment, request, signal, execute=run) {
-  const input=JSON.stringify({...request,url:conversation(binding.url),experiment_id:experiment})+'\n';
-  const raw=await execute('/usr/bin/ssh',sshArgs(binding.host,false),{input,signal});
+  const url=conversation(binding.url);
+  let input, command;
+  if (request.operation==='take-notice') {
+    if (![experiment,request.task,request.token].every(value=>typeof value==='string' && uuidRE.test(value)) ||
+        /[\r\n]/.test(url)) throw Error('领取通知的标识无效。');
+    input=[url,experiment,request.task,request.token,''].join('\n');
+    command=claimCommand;
+  } else {
+    input=JSON.stringify({...request,url,experiment_id:experiment})+'\n';
+    command='exec "$bridge" chrome-exchange';
+  }
+  const raw=await execute('/usr/bin/ssh',sshArgs(binding.host,command),{input,signal});
   const result=JSON.parse(raw);
   if (typeof result?.action!=='string') throw Error('服务器 Bridge 的回执格式无效。');
   return result;
@@ -80,7 +95,7 @@ export async function exchange(binding, experiment, request, signal, execute=run
 
 // SSH carries one blocking event stream per conversation. Bodies and acknowledgements are JSON on stdin.
 export async function subscribe(binding, signal, onReady, onNotice) {
-  const child=spawn('/usr/bin/ssh',sshArgs(binding.host,true),{stdio:['pipe','pipe','ignore'],signal});
+  const child=spawn('/usr/bin/ssh',sshArgs(binding.host,'exec "$bridge" chrome-events'),{stdio:['pipe','pipe','ignore'],signal});
   const closed=new Promise(resolve=>{
     child.on('error',()=>resolve());
     child.once('close',resolve);

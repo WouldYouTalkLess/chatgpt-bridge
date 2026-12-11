@@ -42,15 +42,6 @@ export default async function activate(orca) {
     const request=params=>exchange(s.binding,event.experiment_id,{...params,task:event.task},signal);
     const work=await request({operation:'take-notice',token:event.token});
     if (['idle','stale','finished'].includes(work.action)) return;
-    // An older server can grant a lease without returning a message. Release a fresh
-    // unsent claim so upgrading it can recover without manual duplicate checks.
-    if (!work.message && ['send','observe'].includes(work.action) && work.lease &&
-        work.packet?.experiment_id===event.experiment_id && work.packet.handoff_id===event.task) {
-      await request({operation:'report',lease:work.lease,
-        outcome:{status:work.action==='send'?'unavailable_before_send':'unavailable'}});
-      status(s,'请升级服务器 Bridge 以获取通知正文');
-      return;
-    }
     const notice=packNotice(work,event);
     s.retry=null;
     status(s,notice.observe?'核对发送记录':'正在投递');

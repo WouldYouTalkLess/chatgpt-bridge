@@ -42,9 +42,6 @@ async def test_notice_replay_queue_ack_and_late_browser(site):
     assert call("notify")["action"] == "idle"
     work = call("take-notice", second)
     assert work["action"] == "send"
-    message = work["message"]
-    assert message.startswith(f"BRIDGE-TASK {second['task']}\n")
-    assert f"experiment_id={eid}" in message and f"receipt={work['packet']['receipt']}" in message
     assert call("take-notice", second)["action"] == "stale"
     assert call("notify")["wake_at"] > time.time()
     with g.task_store.transaction() as db:
@@ -52,7 +49,6 @@ async def test_notice_replay_queue_ack_and_late_browser(site):
     retry = call("notify")
     work = call("take-notice", retry)
     assert work["action"] == "observe"
-    assert work["message"] == message
     assert report(g, work, status="sent") == "sent"
     assert call("notify") == {"action": "idle"}
 

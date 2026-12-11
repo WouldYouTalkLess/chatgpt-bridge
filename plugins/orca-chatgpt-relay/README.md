@@ -8,7 +8,7 @@ Orca 启用插件后自动加载绑定。打开 Orca、Mac 保持唤醒且能连
 
 ### 安装
 
-Mac 需要 Orca 1.4.305 或以上，以及可以免交互连接实验服务器的 SSH 别名。插件 1.1 通过系统 SSH 直接调用远端 `chrome-events` 和 `chrome-exchange`。升级时先更新服务器 Bridge，使领取通知的响应提供 `message` 字段，再更新 Orca 插件。已有对话绑定会自动加载。从 Bridge 项目根目录运行 `orca plugin install ./plugins/orca-chatgpt-relay`，再按 Orca 显示的指纹批准这个版本。Orca 以当前 Mac 用户身份运行插件。停用和卸载都可以在 Orca 的插件设置中完成。
+Mac 需要 Orca 1.4.305 或以上，以及可以免交互连接实验服务器的 SSH 别名。插件 1.1 通过系统 SSH 调用服务器已有的 `chrome-events` 监听事件，用远端 `chrome-relay --take-notice` 领取原始通知，再用 `chrome-exchange` 回报投递结果和处理人工重试。支持这些命令的 Bridge 可直接搭配新版插件使用。已有对话绑定会自动加载。从 Bridge 项目根目录运行 `orca plugin install ./plugins/orca-chatgpt-relay`，再按 Orca 显示的指纹批准这个版本。Orca 以当前 Mac 用户身份运行插件。停用和卸载都可以在 Orca 的插件设置中完成。
 
 ### 遇到待核对
 
