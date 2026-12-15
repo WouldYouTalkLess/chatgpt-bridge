@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from uuid import uuid4
 
+from .chrome_events import channel_dir
 from .config import config_write_directory
 from .direct_commands import send_input, submit
 from .experiments import Experiments
@@ -71,12 +72,17 @@ class TaskService:
     async def experiment_status(self, *, experiment_id):
         return await asyncio.to_thread(self.experiments.status, experiment_id)
 
+    async def experiment_dispatch(self, **args):
+        accepted = await asyncio.to_thread(self.experiments.dispatch, **args)
+        self.runtime.wake.set()
+        return accepted
+
     async def experiment_stop(self, *, experiment_id):
         return await asyncio.to_thread(self.experiments.status, experiment_id, stop=True)
 
-    async def experiment_resume(self, *, experiment_id, after_task_id, instruction):
+    async def experiment_resume(self, *, experiment_id, after_task_id, instruction, **settings):
         view = await asyncio.to_thread(
-            self.experiments.resume, experiment_id, after_task_id, instruction
+            self.experiments.resume, experiment_id, after_task_id, instruction, **settings
         )
         self.runtime.wake.set()
         return view
@@ -88,6 +94,7 @@ class TaskService:
             config_write_directory(self._config_path),
             self.task_store.legacy,
             state,
+            channel_dir(state),
             state.with_suffix(".worker.lock"),
             self.git_workflow_root,
         ]

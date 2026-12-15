@@ -11,8 +11,8 @@ from .project_jobs import ACTIVE, receipt
 from .task_store import TERMINAL, TaskError, reconcile_jobs
 from .task_tools import ID, Inputs
 
-PREVIOUS_URI = "ui://bridge/experiment-status-v2.html"
-URI = "ui://bridge/experiment-status-v3.html"
+PREVIOUS_URI = "ui://bridge/experiment-status-v6.html"
+URI = "ui://bridge/experiment-status-v7.html"
 MIME = "text/html;profile=mcp-app"
 RESOURCE = {"uri": URI, "name": "实验状态", "mimeType": MIME}
 ATTACHED_TO = {
@@ -54,7 +54,7 @@ class WorkflowDecision(WorkflowCard):
 TOOLS = {
     "experiment_card_refresh": (Refresh, "Refresh this experiment card"),
     "experiment_card_decide": (Decide, "Answer the displayed one-time Codex request"),
-    "workflow_card_refresh": (WorkflowCard, "Refresh this dual-agent experiment"),
+    "workflow_card_refresh": (WorkflowCard, "Refresh this staged experiment"),
     "workflow_card_decide": (WorkflowDecision, "Answer this experiment's displayed Codex request"),
     "workflow_card_stop": (WorkflowCard, "Stop subsequent rounds of this experiment"),
 }

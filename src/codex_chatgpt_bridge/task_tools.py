@@ -1,8 +1,8 @@
 """Short MCP task operations, their validation models and advertised capabilities."""
 
-from typing import Annotated
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .config import ToolProfile
 from .history_tools import HISTORY_TOOLS
@@ -20,10 +20,10 @@ class Inputs(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class SubmitOptions(Inputs):
+class TurnSettings(Inputs):
     model: ModelId | None = Field(
         None,
-        description="Optional local Codex model ID for this turn only. Omit for the local default.",
+        description="Optional Codex model ID for this turn only. Omit for the configured default.",
     )
     reasoning_effort: str | None = Field(
         None,
@@ -33,6 +33,9 @@ class SubmitOptions(Inputs):
         description="Optional effort supported by the selected model, e.g. low, high or xhigh. "
         "Omit for the local default for this turn.",
     )
+
+
+class SubmitOptions(TurnSettings):
     idempotency_key: Key | None = Field(
         None,
         description="Reuse this key on every retry of the same intent. Use a fresh key for "
@@ -98,16 +101,29 @@ class Stage(Inputs):
     acceptance: str = Field(min_length=1, max_length=3000, pattern=r"\S")
 
 
-class ExperimentStart(Inputs):
+class ExperimentStart(TurnSettings):
     cwd: PathArg
-    stages: list[Stage] = Field(min_length=1, max_length=32)
+    review_backend: Literal["codex", "chatgpt_chrome"] = "codex"
+    conversation_url: str | None = Field(
+        None, max_length=512, description="Bound ChatGPT conversation URL for chatgpt_chrome."
+    )
+    stages: list[Stage] | None = Field(
+        None, min_length=1, max_length=32, description="Ordered stages for the two-Codex workflow."
+    )
+    first_task: str | None = Field(
+        None,
+        min_length=1,
+        max_length=20000,
+        pattern=r"\S",
+        description="First instruction to execute in chatgpt_chrome mode.",
+    )
     executor_model: ModelId | None = Field(
         None, description="Codex model for execution rounds. Omit for the project default."
     )
     reviewer_model: ModelId | None = Field(
         None, description="Codex model for review rounds. Omit for the project default."
     )
-    max_reworks: int = Field(1, ge=0, le=10, description="Extra execution rounds per stage.")
+    max_reworks: int = Field(1, ge=0, le=10, description="Extra rounds per two-Codex stage.")
     deadline_at: str | None = Field(None, max_length=64, description="ISO time with timezone.")
     idempotency_key: Key
 
@@ -116,7 +132,48 @@ class ExperimentId(Inputs):
     experiment_id: ID
 
 
-class ExperimentResume(ExperimentId):
+class Review(Inputs):
+    verdict: Literal["pass", "rework", "blocked"]
+    reason: str = Field(min_length=1, max_length=3000)
+    evidence: str = Field(min_length=1, max_length=4000)
+    next_action: str = Field(max_length=3000)
+
+    @model_validator(mode="after")
+    def check_decision(self):
+        if not self.reason.strip() or not self.evidence.strip():
+            raise ValueError("Supply a reason and evidence")
+        if self.verdict != "pass" and not self.next_action.strip():
+            raise ValueError("Supply the next action for rework or blocked")
+        return self
+
+
+class ExperimentDispatch(ExperimentId, TurnSettings):
+    after_task_id: ID
+    receipt: str = Field(
+        pattern=r"^[0-9a-f]{32}$", description="Receipt in the Chrome notification."
+    )
+    action: Literal["continue", "pause", "complete"]
+    conclusion: str = Field(min_length=1, max_length=4000, pattern=r"\S")
+    next_task: str | None = Field(
+        None,
+        min_length=1,
+        max_length=20000,
+        pattern=r"\S",
+        description="Exact next Codex instruction for continue.",
+    )
+
+    @model_validator(mode="after")
+    def check_next_task(self):
+        if (self.action == "continue") != (self.next_task is not None):
+            raise ValueError("Supply next_task exactly when action is continue")
+        if self.action != "continue" and (
+            self.model is not None or self.reasoning_effort is not None
+        ):
+            raise ValueError("Only continue accepts model and reasoning_effort")
+        return self
+
+
+class ExperimentResume(ExperimentId, TurnSettings):
     after_task_id: ID
     instruction: str = Field(min_length=1, max_length=3000, pattern=r"\S")
 
@@ -263,22 +320,36 @@ TOOLS = {
         "Page recent authorized jobs, newest first. "
         "Optionally filter by project cwd or active_only.",
     ),
+    "experiment_dispatch": (
+        ExperimentDispatch,
+        "Dispatch the next experiment task or close the run",
+        "After reading the completed task and its jobs, record your conclusion. Use continue "
+        "with next_task in the same executor session. Choose model and reasoning_effort for "
+        "the next task's difficulty on continue. Use pause when "
+        "human input is needed, or complete when the goal is met. Use the notification's "
+        "experiment_id, after_task_id and receipt. Identical retries return the original result.",
+    ),
     "experiment_resume": (
         ExperimentResume,
         "Resume a paused experiment with a human decision",
         "Only after the user explicitly authorizes another execution round. Pass the paused "
-        "current_task_id as after_task_id and their decision. Retrying that decision is safe.",
+        "current_task_id as after_task_id and their decision. For chatgpt_chrome, choose model "
+        "and reasoning_effort for the resumed task. Retry with the same settings.",
     ),
     "experiment_start": (
         ExperimentStart,
-        "Start a dual-agent experiment",
-        "Only for an explicitly requested autonomous executor/reviewer workflow. "
-        "Submit ordered stages and acceptance criteria. Save experiment_id. For an ordinary "
+        "Start a staged experiment",
+        "For an explicitly requested staged workflow. Default: two local Codex roles. "
+        "For ChatGPT-directed work select chatgpt_chrome and provide conversation_url and "
+        "first_task. Choose model and reasoning_effort for the first task's difficulty. "
+        "These turn overrides apply only to chatgpt_chrome. For two local roles provide "
+        "ordered stages with acceptance criteria. "
+        "Save experiment_id. For an ordinary "
         "delegation use codex_delegate.",
     ),
     "experiment_status": (
         ExperimentId,
-        "Inspect a dual-agent experiment",
+        "Inspect a staged experiment",
         "Return stages, execution and review history, jobs and current human requests.",
     ),
     "experiment_stop": (
@@ -344,8 +415,8 @@ TOOLS = {
     "codex_task_status": (
         TaskId,
         "Get task status",
-        "Return the current state, timestamps, attempt ID and pending_approvals. The experiment "
-        "card can show progress and collect one-time human decisions. An interrupted "
+        "Return the current state, timestamps, attempt ID and pending_approvals. Report human "
+        "decisions needed to the user. An interrupted "
         "attempt requires local review.",
     ),
     "codex_task_events": (
@@ -452,6 +523,7 @@ def definitions(registry=TOOLS):
                     *COMMAND_TOOLS,
                     "experiment_start",
                     "experiment_resume",
+                    "experiment_dispatch",
                     "codex_task_submit",
                     "codex_session_continue",
                     "codex_session_start",
@@ -464,6 +536,8 @@ def definitions(registry=TOOLS):
         for name, (model, title, description) in registry.items()
     ]
     for tool in result:
+        if tool["name"] == "experiment_dispatch":
+            tool["annotations"]["idempotentHint"] = True
         if tool["name"] in {
             "codex_delegate",
             "codex_task_run",

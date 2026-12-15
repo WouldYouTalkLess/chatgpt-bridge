@@ -205,6 +205,8 @@ Use `command_run` for a short argv invocation or `command_start` with a stable r
 
 ## Tools
 
+Set `enable_status_cards = false` to receive status updates in chat. For human approvals, run `codex-chatgpt-bridge review APPROVAL_ID` on the execution host.
+
 - `bridge_status`: check bridge health and available capabilities.
 - `set_bridge_mode`: switch between restricted grants and full delegate mode.
 - `grant_path`: set a grant for a file or directory. The default replaces the exact grant. With `update_mode: "merge"`, omitted permissions are preserved.
@@ -217,6 +219,7 @@ Use `command_run` for a short argv invocation or `command_start` with a stable r
 - `codex_task_run`: submit a prompt in the specified local project with the project’s native Codex settings.
 - `codex_delegate`: submit a project task and return its durable receipt.
 - `experiment_start`: explicitly opt into a local executor/reviewer workflow. Supply an absolute `cwd`, ordered `stages` with a `task` and `acceptance` for each, and a stable `idempotency_key`. The default permits one automatic rework per stage. Optionally set `max_reworks` and a timezone-qualified `deadline_at`. Set `executor_model` or `reviewer_model` to select a Codex model for that role throughout the experiment. Each omitted role uses the effective project default for its turn.
+- For ChatGPT-directed experiments, call `experiment_start` with `review_backend="chatgpt_chrome"`, `conversation_url` and `first_task`. After the Mac relay reports completion, ChatGPT can use `experiment_dispatch` to continue, pause or finish.
 - `experiment_status` and `experiment_stop`: use the returned `experiment_id` to inspect the workflow or stop future rounds. A running turn or job can finish. After a decision pause, `experiment_resume` accepts the displayed `current_task_id` as `after_task_id` and the user's instruction for one additional execution round.
 - `codex_session_start`: start a persistent local Codex session for project work.
 - `codex_session_continue`: continue a recorded local Codex session.
@@ -438,6 +441,8 @@ codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write
 
 ## 可用工具
 
+设置 `enable_status_cards = false` 后仍可在对话中查看任务和实验进度。需要本人审批时，在执行主机使用 `codex-chatgpt-bridge review APPROVAL_ID`。
+
 - `bridge_status`：查看 bridge 健康状态和可用能力。
 - `set_bridge_mode`：在 restricted 和 full delegate 之间切换。
 - `grant_path`：给文件或目录设置授权。默认替换该路径的精确条目。传 `update_mode: "merge"` 可只修改指定的权限字段。
@@ -449,7 +454,8 @@ codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write
 - `write_file`：写入可写授权目录内的文本文件。
 - `codex_task_run`：让本机 Codex 按项目的原生设置处理提示词。
 - `codex_delegate`：提交项目工作并返回可查询的持久回执。
-- `experiment_start` 仅在明确要求执行与审查两个 Codex 协作时使用。提供项目绝对路径、依次执行的阶段、每阶段的任务和验收标准，以及用于提交重试的稳定键。默认每阶段可自动返工一次，可指定次数和带时区的截止时间。用 `executor_model` 指定执行模型，用 `reviewer_model` 指定审查模型。只提供其中一个时，另一个角色在每一轮读取项目默认配置。例如，只传 `reviewer_model="gpt-6.2-astra"` 就能让 Astra 审查，执行模型仍由项目配置决定。
+- `experiment_start` 用于明确要求按阶段推进的实验。默认由两个 Codex 分别执行和审查。提供项目绝对路径、依次执行的阶段、每阶段的任务和验收标准，以及用于提交重试的稳定键。默认每阶段可自动返工一次，可指定次数和带时区的截止时间。用 `executor_model` 指定执行模型，用 `reviewer_model` 指定审查模型。只提供其中一个时，另一个角色在每一轮读取项目默认配置。例如，只传 `reviewer_model="gpt-6.2-astra"` 就能让 Astra 审查，执行模型仍由项目配置决定。
+- 若要由网页 ChatGPT 根据结果逐条派单，调用 `experiment_start` 时传入 `review_backend="chatgpt_chrome"`、`conversation_url` 和 `first_task`。Mac 投递任务结束通知后，ChatGPT 读取结果并用 `experiment_dispatch` 派发下一条任务、暂停或结束实验。
 - `experiment_status` 和 `experiment_stop` 接受实验编号，可查看进度或停止后续轮次。已经开始的回合和作业可以跑完。需要你决定时，在对话中给出指示，ChatGPT 可用 `experiment_resume` 和当前暂停的任务编号授权再执行一轮。
 - `codex_session_start`：启动一个可持续的本地 Codex session。
 - `codex_session_continue`：继续一个已记录的本地 Codex session。

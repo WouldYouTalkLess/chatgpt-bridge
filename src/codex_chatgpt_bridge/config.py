@@ -56,6 +56,7 @@ class BridgeConfig(BaseModel):
         validation_alias=AliasChoices("directory_grant_roots", "git_repo_grant_roots"),
     )
     enable_codex_tasks: bool = True
+    enable_status_cards: bool = True
     conda_read_prefixes: list[Path] = Field(default_factory=list)
     history_projects: list[Path] = Field(default_factory=list)
     max_file_chars: int = 200_000

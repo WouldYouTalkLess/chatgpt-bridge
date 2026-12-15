@@ -11,6 +11,12 @@ body { margin:0; padding:16px; color:CanvasText; background:Canvas }
 h2,h3,p { margin:0 } h2 { font-size:17px } h3 { font-size:14px }
 header,.actions { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap }
 #status { font-weight:650; color:var(--ok) } #status.waiting { color:var(--attention) }
+#brief:not(:empty) { margin-top:6px; overflow-wrap:anywhere }
+#job-count:not(:empty) { margin-top:4px }
+details { margin-top:10px; border-top:1px solid var(--line) }
+summary { cursor:pointer; width:fit-content; padding:7px 0; color:var(--muted); font-size:13px }
+details h3 { margin-top:10px } details p { white-space:pre-wrap; overflow-wrap:anywhere }
+#task { display:block; margin:8px 0 } #stop { margin-top:8px }
 small,.sub { color:var(--muted); overflow-wrap:anywhere } .sub { font-size:13px }
 section,article { border-top:1px solid var(--line); margin-top:12px; padding-top:12px }
 article p { overflow-wrap:anywhere } article .excerpt { white-space:pre-line }
@@ -20,15 +26,22 @@ textarea { display:block; width:100%; min-height:4em; margin:4px 0 8px; font:inh
 button.primary { background:#086753; color:white; border-color:#086753 } button:disabled { opacity:.55; cursor:default }
 #notice:not(:empty) { margin-top:10px; color:var(--attention) } #error:not(:empty) { margin-top:6px }
 </style>
-<header><h2>实验状态</h2><span id="status" role="status">正在连接…</span></header>
-<small id="task"></small><p id="error"></p>
-<div id="workflow" hidden>
-  <p id="stage"></p><p id="criteria" class="sub"></p>
-  <article id="review" hidden></article>
-  <button id="stop" type="button">停止后续轮次</button>
-</div>
-<div id="approvals"></div><div id="jobs"></div>
+<header><h2 id="title">实验状态</h2><span id="status" role="status">正在连接…</span></header>
+<p id="brief"></p><p id="job-count" class="sub"></p>
+<div id="approvals"></div>
 <p id="notice" role="status"></p>
+<details id="details" hidden>
+  <summary>查看详情</summary>
+  <div id="error-block" hidden><h3 id="error-label"></h3><p id="error"></p></div>
+  <div id="workflow" hidden>
+    <div id="record" hidden><h3 id="record-label"></h3><p id="conclusion"></p></div>
+    <h3>任务原文</h3><p id="stage"></p>
+    <div id="criteria-block" hidden><h3>验收标准</h3><p id="criteria"></p></div>
+    <article id="review" hidden></article>
+  </div>
+  <div id="jobs"></div>
+  <small id="task"></small><button id="stop" type="button" hidden>停止后续轮次</button>
+</details>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
@@ -99,21 +112,60 @@ function renderApproval(a) {
   section.append(actions);
   return section;
 }
+function excerpt(text, limit = 80) {
+  const line = (text || "").trim().split(/\r?\n/, 1)[0];
+  return line.length > limit ? line.slice(0, limit - 1) + "…" : line;
+}
+function pausePrompt(conclusion) {
+  // Quote an explicit decision from the pause record. Keep the whole record in details.
+  const question = conclusion?.match(/(?:等待|请|需要)(?:用户|你)决定[：:，,\s]*(是否[^。！？?\n]{1,72})(?=[。！？?\n]|$)/u);
+  if (question) return question[1] + "？";
+  if (conclusion && conclusion.length <= 80) return conclusion;
+  return "请在原对话中给出下一步指示。";
+}
 function render(v) {
   const waiting = v.approvals.length > 0;
   const phases = {executor:"实验 Codex 执行中", reviewer:"审查 Codex 核对中",
+    chrome_send:"等待 Chrome 发送任务结束通知", chrome_dispatch:"等待 ChatGPT 派下一条任务或结束",
+    chrome_uncertain:"正在核对通知是否送达",
     waiting_jobs:"等待后台作业结束", paused:"已暂停", stopped:"已停止后续轮次", completed:"全部阶段已验收"};
   $("status").textContent = waiting ? "等待你确认" : (phases[v.phase] || taskLabels[v.status] || v.status);
+  const detail = v.error || v.chrome_detail || "";
+  let brief = excerpt(detail);
+  const needsAttention = waiting || ["paused", "chrome_uncertain"].includes(v.phase) ||
+    ["failed", "interrupted"].includes(v.status);
+  $("status").className = needsAttention ? "waiting" : "";
+  $("details").hidden = false;
+  $("title").textContent = "Codex 任务";
   $("workflow").hidden = !v.experiment_id;
+  $("stop").hidden = !v.experiment_id || !["active", "paused"].includes(v.status);
+  $("error-label").textContent = v.status === "paused" ? "暂停原因" : "状态说明";
+  $("error-block").hidden = !detail;
+  $("error").textContent = detail;
   if (v.experiment_id) {
-    if (v.status === "active" && ["queued", "starting"].includes(v.current_task_status)) {
+    if (["executor", "reviewer"].includes(v.phase) && ["queued", "starting"].includes(v.current_task_status)) {
       $("status").textContent = (v.phase === "reviewer" ? "审查" : "实验") +
         (v.current_task_status === "queued" ? "回合已排队" : "回合正在启动");
     }
-    $("stage").textContent = "阶段 " + v.stage + "/" + v.stage_count + " · 第 " + v.round + " 轮 · " + v.stage_plan.task;
-    $("criteria").textContent = "验收标准 · " + v.stage_plan.acceptance;
-    $("stop").hidden = !["active", "paused"].includes(v.status);
+    const direct = v.review_backend === "chatgpt_chrome";
+    if (direct && v.phase === "completed") $("status").textContent = "实验已结束";
+    $("title").textContent = direct ? "任务 " + v.stage : "阶段 " + v.stage + "/" + v.stage_count + " · 第 " + v.round + " 轮";
+    $("stage").textContent = v.stage_plan.task;
+    const decision = v.dispatches?.at(-1);
+    const currentDecision = decision && decision.after_task_id === v.current_task_id;
+    $("record").hidden = !decision?.conclusion || decision.conclusion === detail;
+    $("record-label").textContent = currentDecision ? "本轮结论" : "上一轮结论";
+    $("conclusion").textContent = decision?.conclusion || "";
+    $("criteria-block").hidden = direct || !v.stage_plan.acceptance;
+    $("criteria").textContent = v.stage_plan.acceptance || "";
     const review = v.latest_review;
+    if (v.status === "paused" && currentDecision && decision.action === "pause") {
+      brief = pausePrompt(decision.conclusion);
+    } else if (!detail && v.status === "active") {
+      brief = excerpt(v.stage_plan.task);
+    } else if (!detail && v.status === "completed") {
+      brief = excerpt(currentDecision ? decision.conclusion : review?.reason);
+    }
     $("review").hidden = !review;
     if (review) {
       const verdicts = {pass:"通过", rework:"需要返工", blocked:"需要你决定"};
@@ -122,8 +174,11 @@ function render(v) {
       if (review.next_action) $("review").append(node("p", "下一步 · " + review.next_action));
     }
   }
-  $("status").className = waiting ? "waiting" : "";
-  $("error").textContent = v.error || "";
+  $("brief").textContent = brief;
+  const activeJobs = v.jobs.filter(j => ["running","queued"].includes(j.status)).length;
+  const failedJobs = v.jobs.filter(j => ["failed","interrupted","timed_out"].includes(j.status)).length;
+  $("job-count").textContent = v.jobs.length ? ["后台作业 " + v.jobs.length,
+    activeJobs ? activeJobs + " 个进行中" : "", failedJobs ? failedJobs + " 个异常" : ""].filter(Boolean).join(" · ") : "";
   const approvals = JSON.stringify(v.approvals);
   if (approvals !== lastApprovals) {
     $("approvals").replaceChildren(...v.approvals.map(renderApproval));
@@ -200,13 +255,18 @@ window.addEventListener("message", event => {
     const output = m.params?.structuredContent;
     const token = m.params?._meta?.experimentCardKey;
     const field = output?.experiment_id ? "experiment_id" : "task_id";
-    if (!output?.[field] || !token) {
-      $("status").textContent = output?.bridge_session_id ? "会话已创建，等待提交任务" : "暂无任务状态";
-      return;
-    }
-    if (card?.[field] !== output[field] || card.card_key !== token) {
-      card = {[field]:output[field], card_key:token};
-      $("task").textContent = (output.experiment_id ? "实验 " : "任务 ") + output[field];
+    if (!token || !output?.[field] || card?.[field] !== output[field] || card?.card_key !== token) {
+      card = token && output?.[field] ? {[field]:output[field], card_key:token} : null;
+      revision++;
+      clearTimeout(timer);
+      busy = deciding = false;
+      $("title").textContent = "实验状态";
+      $("status").textContent = card ? "正在连接…" : (output?.bridge_session_id ? "会话已创建，等待提交任务" : "暂无任务状态");
+      $("status").className = "";
+      $("brief").textContent = $("job-count").textContent = $("notice").textContent = "";
+      $("details").open = false;
+      $("details").hidden = true;
+      $("task").textContent = card ? (output.experiment_id ? "实验 " : "任务 ") + output[field] : "";
       $("workflow").hidden = true;
       $("approvals").replaceChildren();
       $("jobs").replaceChildren();

@@ -40,6 +40,24 @@ def main() -> None:
         _cmd_grant(args)
     elif args.command == "run":
         _cmd_run(args)
+    elif args.command == "chrome-skill-path":
+        package = Path(__file__).resolve().parent
+        skill = Path("skills/bridge-chrome-relay/SKILL.md")
+        installed = package / skill
+        print(installed if installed.is_file() else package.parents[1] / ".agents" / skill)
+    elif args.command in {"chrome-relay", "chrome-exchange", "chrome-events"}:
+        from . import chrome_relay
+        from .task_store import TaskError
+
+        try:
+            if args.command == "chrome-relay":
+                chrome_relay.relay(args)
+            elif args.command == "chrome-events":
+                chrome_relay.serve_events(args.config)
+            else:
+                chrome_relay.serve(args.config)
+        except (OSError, ValueError, TaskError, subprocess.SubprocessError) as exc:
+            raise SystemExit(f"Chrome relay: {exc}") from None
     elif args.command == "monitor-stdio":
         from .monitor import serve_monitor_stdio
 
@@ -121,6 +139,39 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--port", type=int, default=None)
     run.add_argument("--log-level", default="info", choices=["debug", "info", "warning", "error"])
 
+    subparsers.add_parser("chrome-skill-path", help="Locate the desktop Chrome relay skill")
+    relay = subparsers.add_parser("chrome-relay", help="Relay staged experiments via Chrome")
+    relay.add_argument("--conversation", required=True, help="Exact ChatGPT conversation URL")
+    relay.add_argument("--ssh", metavar="HOST", help="Use the Bridge on this SSH host")
+    relay.add_argument("--codex", default="codex", help="Codex executable on the Chrome host")
+    relay.add_argument("--experiment", help="Watch only this experiment, until completion or pause")
+    actions = relay.add_mutually_exclusive_group()
+    actions.add_argument(
+        "--desktop-thread",
+        metavar="UUID",
+        help="Queue each event into this existing Codex Desktop thread",
+    )
+    actions.add_argument(
+        "--take-notice",
+        nargs=2,
+        metavar=("TASK", "TOKEN"),
+        help="Claim only the handoff named in this desktop event",
+    )
+    actions.add_argument("--take", action="store_true", help="Claim a desktop Chrome turn")
+    actions.add_argument(
+        "--report",
+        nargs=2,
+        metavar=("TASK", "LEASE"),
+        help="Read the desktop Chrome observation as JSON from stdin",
+    )
+    actions.add_argument("--once", action="store_true", help="Process at most one handoff and exit")
+    actions.add_argument(
+        "--retry-unsent",
+        metavar="HANDOFF_ID",
+        help="I checked this conversation and confirmed this message was never sent",
+    )
+    subparsers.add_parser("chrome-exchange", help="Process one local Chrome relay request on stdin")
+    subparsers.add_parser("chrome-events", help="Stream durable Chrome notifications over stdio")
     subparsers.add_parser("monitor-stdio", help="Read the local service's task overview over stdio")
     subparsers.add_parser("doctor", help="Check config and local dependencies")
 

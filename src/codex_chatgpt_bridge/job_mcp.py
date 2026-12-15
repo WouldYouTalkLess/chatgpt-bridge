@@ -36,8 +36,8 @@ def definitions(*, query_only=False):
                         "minLength": 1,
                         "maxLength": SUMMARY_LIMIT,
                         "description": "One short sentence in the user's language describing what "
-                        "this specific job will do. Name the check or experiment. Shown on the "
-                        "status card from submission onward. Omit credentials and commands.",
+                        "this specific job will do. Name the check or experiment. Shown in "
+                        "job status from submission onward. Omit credentials and commands.",
                     },
                     "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 160},
                     "timeout_s": {"type": "integer", "minimum": 1, "maximum": 86400},
