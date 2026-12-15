@@ -31,10 +31,7 @@ PRIVATE_LINE = re.compile(
     r"\b[A-Z_][A-Z_0-9]+[ \t]*=|-----BEGIN .*?KEY-----)",
 )
 TASK_FIELDS = """
-    t.id, t.scope, s.scope AS session_scope, s.legacy, t.prompt,
-    (SELECT json_extract(e.data, '$.title') FROM events e
-     WHERE e.task=t.id AND e.kind='task.metadata' AND json_valid(e.data)
-     ORDER BY e.seq DESC LIMIT 1) AS title
+    t.id, t.scope, s.scope AS session_scope, s.legacy, t.prompt, NULL AS summary
 """
 TASK_FINISHED = f"""coalesce(a.finished,
     CASE WHEN t.state IN ({",".join("?" for _ in TERMINAL)}) THEN t.updated END)"""
@@ -165,13 +162,23 @@ def monitor_overview(gateway, cfg):
             eligibility[raw] = scope
         return eligibility[raw]
 
-    def labels(row, scope):
+    def labels(db, row, scope):
         key = row["id"] or row["job_id"]
         if key not in task_labels:
             root = Path(scope["cwd"])
             grant = cfg.grant_for(root)
             project = short_title(grant.name if grant and grant.name else root.name, redact)
-            title = short_title(row["title"], redact) or short_title(row["prompt"], redact)
+            # Look up metadata once per visible task, even when it has many jobs.
+            title = row["summary"]
+            if row["id"]:
+                metadata = db.execute(
+                    "SELECT json_extract(data, '$.title') FROM events "
+                    "WHERE task=? AND kind='task.metadata' AND json_valid(data) "
+                    "ORDER BY seq DESC LIMIT 1",
+                    (row["id"],),
+                ).fetchone()
+                title = metadata[0] if metadata else None
+            title = short_title(title, redact) or short_title(row["prompt"], redact)
             kind = "Task" if row["id"] else "Job"
             task_labels[key] = (title or f"{kind} {key[:8]}", project)
         return task_labels[key]
@@ -179,18 +186,22 @@ def monitor_overview(gateway, cfg):
     def select(db, sql, params, states, *, jobs=False):
         active, recent, count, omitted = [], [], 0, False
         for row in db.execute(sql, params):
+            running = row["state"] in states
+            # Once truncation is confirmed, older finished rows cannot change the
+            # snapshot. Still authorize every active row for the exact count.
+            if not running and omitted and len(recent) >= VISIBLE_PER_STATE:
+                continue
             scope, session = allowed(row["scope"]), allowed(row["session_scope"])
             if scope is None or session is None:
                 continue
             if row["legacy"] == 2 and scope["cwd"] not in allowed_history:
                 continue
-            running = row["state"] in states
             dest = active if running else recent
             count += running
             if len(dest) >= VISIBLE_PER_STATE:
                 omitted = True
                 continue
-            title, project = labels(row, scope)
+            title, project = labels(db, row, scope)
             common = {"task_title": title, "project_name": project, "status": row["state"]}
             if jobs:
                 if row["id"] is not None:
