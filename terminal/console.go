@@ -134,9 +134,17 @@ func (s overview) entries() []entry {
 		}
 	}
 
+	rows := make([]entry, 0, len(tasks))
 	children := make(map[string][]entry)
 	for _, j := range jobs {
-		if j.ID == "" || j.Parent == "" {
+		if j.ID == "" {
+			continue
+		}
+		if j.Parent == "" {
+			rows = append(rows, entry{
+				Key: "job:" + j.ID, Title: titleOrID(j.Title, j.ID), Project: j.Project,
+				Status: j.Status, Group: "作业", Updated: j.Updated, Finished: j.Finished,
+			})
 			continue
 		}
 		t, found := tasks[j.Parent]
@@ -150,7 +158,6 @@ func (s overview) entries() []entry {
 			Group: "作业", Updated: j.Updated, Finished: j.Finished,
 		})
 	}
-	rows := make([]entry, 0, len(tasks))
 	for _, t := range tasks {
 		jobs := children[t.ID]
 		for i := range jobs {

@@ -6,13 +6,13 @@ import os
 import signal
 import sys
 import time
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 from .config import load_config
 from .gateway import LocalGateway
 from .project_command import spawn_project_command
-from .project_jobs import LOG_LIMIT, lookup
+from .project_jobs import LOG_LIMIT, input_directory, lookup
 from .task_mounts import MountTargets
 from .task_store import TaskError, process_identity
 
@@ -31,7 +31,7 @@ class JobOutput:
         lines = (self.pending + data).split(b"\n")
         self.pending = b"" if eof else lines.pop()
         output = []
-        for line in lines:
+        for index, line in enumerate(lines):
             key_start = b"-----BEGIN " in line and b"PRIVATE KEY-----" in line
             key_end = b"-----END " in line and b"PRIVATE KEY-----" in line
             if self.in_key or key_start or key_end:
@@ -40,8 +40,9 @@ class JobOutput:
                 self.in_key = not key_end
             elif self.oversize or len(line) > 16000:
                 output.append("[long output line omitted]\n")
-            elif line or not eof:
-                output.append(self.store.redact(line.decode(errors="replace")) + "\n")
+            else:
+                ending = "" if eof and index == len(lines) - 1 else "\n"
+                output.append(self.store.redact(line.decode(errors="replace")) + ending)
             self.oversize = False
         if len(self.pending) > 16000:
             if b"-----BEGIN " in self.pending and b"PRIVATE KEY-----" in self.pending:
@@ -89,9 +90,11 @@ async def supervise(gateway, job_id):
         if not claimed.rowcount:
             return
         row = lookup(db, job_id)
-        task = store.task(db, row["task"])
+        task = store.task(db, row["task"]) if row["task"] else None
     permissions = json.loads(row["permissions"])
-    root = Path(json.loads(task["scope"])["cwd"])
+    scope = json.loads(task["scope"] if task else row["direct_scope"])
+    root = Path(scope["cwd"])
+    resources = ExitStack()
     mounts = MountTargets()
     proc = drain = None
     state, reason, code = "interrupted", "Supervisor stopped before confirming the outcome", None
@@ -99,19 +102,30 @@ async def supervise(gateway, job_id):
         while True:
             with store.transaction(False) as db:
                 cancel = lookup(db, job_id)["cancel"]
-                parent = store.task(db, task["id"])
-            if cancel or parent["state"] in {"cancelled", "cancelling", "failed", "abandoned"}:
+                parent = store.task(db, task["id"]) if task else None
+            if cancel or (
+                parent and parent["state"] in {"cancelled", "cancelling", "failed", "abandoned"}
+            ):
                 state, reason = "cancelled", "Cancellation requested or parent task stopped"
                 break
             if time.time() >= row["deadline"]:
                 state, reason = "timed_out", "Original absolute job deadline reached"
                 break
-            if jobs.permissions(task) != permissions:
+            current = jobs.permissions(task) if task else jobs.direct_permissions(scope)
+            if current != permissions:
                 raise TaskError("Project permissions changed during the job")
             if proc is None:
                 argv = json.loads(row["argv"])
+                options = {}
+                if task is None and scope["interactive"]:
+                    directory = input_directory(job_id)
+                    directory.mkdir(mode=0o700)
+                    socket = directory / "input"
+                    resources.callback(directory.rmdir)
+                    resources.callback(socket.unlink, missing_ok=True)
+                    options["input_socket"] = str(socket)
                 mounts.prepare({str(root): "write"})
-                proc = await spawn_project_command(root=root, argv=argv, **permissions)
+                proc = await spawn_project_command(root=root, argv=argv, **permissions, **options)
                 drain = asyncio.create_task(JobOutput(store, job_id).drain(proc.stdout))
             if drain.done():
                 drain.result()
@@ -121,7 +135,11 @@ async def supervise(gateway, job_id):
                         ("succeeded", None) if code == 0 else ("failed", f"Command exited {code}")
                     )
                     break
-            await asyncio.sleep(min(0.5, max(0, row["deadline"] - time.time())))
+            delay = min(0.5, max(0, row["deadline"] - time.time()))
+            if drain.done():
+                await asyncio.sleep(min(delay, 0.02))
+            else:
+                await asyncio.wait([drain], timeout=delay)
     except TaskError as exc:
         state, reason = "failed", store.redact(str(exc))[:500]
     except Exception as exc:
@@ -139,18 +157,21 @@ async def supervise(gateway, job_id):
             if code is None:
                 code = proc.returncode
         mounts.close()
+        with suppress(OSError):
+            resources.close()
         with store.transaction() as db:
             db.execute(
                 "UPDATE project_jobs SET state=?,finished=?,exit_code=?,reason=? WHERE id=? "
                 "AND state='running'",
                 (state, time.time(), code, reason, job_id),
             )
-            store.event(
-                db,
-                task,
-                "project_job_finished",
-                {"job_id": job_id, "status": state, "exit_code": code},
-            )
+            if task:
+                store.event(
+                    db,
+                    task,
+                    "project_job_finished",
+                    {"job_id": job_id, "status": state, "exit_code": code},
+                )
 
 
 def main(config, legacy, job_id):

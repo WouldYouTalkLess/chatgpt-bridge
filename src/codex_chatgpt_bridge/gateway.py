@@ -23,6 +23,7 @@ from .config import (
     update_config,
 )
 from .history import CodexHistory
+from .local_tools import LocalTools
 from .security import (
     PRIVATE_GLOBS,
     conda_runtime_paths,
@@ -39,7 +40,7 @@ JsonObject = dict[str, Any]
 BridgeError = TaskError
 
 
-class LocalGateway(TaskService):
+class LocalGateway(LocalTools, TaskService):
     """Authorize local actions and execute them for the MCP layer."""
 
     def __init__(
@@ -100,7 +101,7 @@ class LocalGateway(TaskService):
             "host": self._config.host,
             "port": self._config.port,
             "trust_mode": self._config.trust_mode,
-            "tool_profile": self._config.tool_profile,
+            "tool_profile": options["tool_profile"],
             "grant_count": len(cfg.grants),
             "global_read": self._config.global_read,
             "conda_read_prefixes": [str(p) for p in self._config.conda_read_prefixes],
@@ -122,7 +123,9 @@ class LocalGateway(TaskService):
     def tool_options(self, config: BridgeConfig) -> dict:
         return {
             "enable_codex_tasks": self.config.enable_codex_tasks and config.enable_codex_tasks,
-            "tool_profile": self.config.tool_profile,
+            "tool_profile": self.config.tool_profile
+            if config.tool_profile == "full"
+            else "delegate",
             "history_enabled": bool(self.history.projects),
             "local_grant_admin": self.config.global_read or config.global_read,
             "orca_enabled": config.orca_configured,
@@ -286,7 +289,7 @@ class LocalGateway(TaskService):
 
         def read_limited():
             fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, encoding="utf-8", errors="replace") as stream:
+            with os.fdopen(fd, encoding="utf-8", errors="replace", newline="") as stream:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     raise BridgeError("read_file requires a regular file")
                 fcntl.flock(fd, fcntl.LOCK_SH)
@@ -339,7 +342,7 @@ class LocalGateway(TaskService):
         return {"path": str(resolved), "bytes": len(content.encode("utf-8"))}
 
     @staticmethod
-    def _write_in_grant(root, path, content, create_parents, *, single_link=False):
+    def _write_in_grant(root, path, content, create_parents, *, single_link=False, edit=None):
         """Pin directories before creating entries and verify the opened file before truncation."""
         if not path.is_relative_to(root):
             raise BridgeError("A file beneath the project write grant is required")
@@ -360,11 +363,11 @@ class LocalGateway(TaskService):
                 raise BridgeError("Project directory changed during write")
             fd = os.open(
                 path.name,
-                os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                (os.O_RDWR if edit else os.O_WRONLY | os.O_CREAT) | os.O_NOFOLLOW | os.O_NONBLOCK,
                 0o666,
                 dir_fd=parent,
             )
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            with os.fdopen(fd, "r+" if edit else "w", encoding="utf-8", newline="") as stream:
                 # Open without O_TRUNC so competing readers and writers finish first.
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 info = os.fstat(fd)
@@ -374,8 +377,17 @@ class LocalGateway(TaskService):
                     raise BridgeError("Write requires a regular project file with a single link")
                 if not os.path.samestat(info, path.stat(follow_symlinks=False)):
                     raise BridgeError("Project file changed during write")
+                if edit:
+                    if Path("/proc/self/fd").is_dir() and os.readlink(f"/proc/self/fd/{fd}") != str(
+                        path
+                    ):
+                        raise BridgeError("File path changed during edit")
+                    content = edit(stream)
+                    stream.seek(0)
+                size = len(content.encode("utf-8"))
                 os.ftruncate(fd, 0)
                 stream.write(content)
+                return size
         except OSError as exc:
             raise BridgeError(f"Project file write failed: {exc.strerror}") from exc
         finally:
@@ -436,6 +448,8 @@ class LocalGateway(TaskService):
         execute: bool = False,
     ) -> Path:
         resolved = resolve_user_path(raw_path)
+        if write and any(resolved.is_relative_to(p) for p in self.private_state_paths()):
+            raise BridgeError("Direct writes to Bridge configuration and state are denied")
         if config.trust_mode == "full_delegate":
             return resolved
         if resolved.is_relative_to(

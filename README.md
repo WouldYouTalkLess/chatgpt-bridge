@@ -6,12 +6,12 @@ It is for people who want the ChatGPT web experience to act as the researcher, p
 
 This is an unofficial local-first bridge. It is not an OpenAI API wrapper, and it does not move your project into a remote sandbox.
 
-> New installations enable authenticated Codex delegation with local project settings. Direct MCP file tools start with an empty grant list.
+> The default full profile enables authenticated Codex delegation and direct commands on Linux. Both use local Codex permissions. The empty initial file grant list applies to file tools only.
 
 ## What It Can Do
 
 - Let ChatGPT web read and search approved local project folders through MCP tools.
-- Let ChatGPT web write files only inside explicitly writable grants.
+- Use `write_file` and `apply_patch` inside writable grants in restricted mode.
 - Let ChatGPT web ask local Codex to run project-scoped edits, shell commands, and tests.
 - Let users choose between a safer restricted mode and a powerful full delegate mode.
 - Help installers detect broken tunnels, stale ChatGPT app URLs, and unstable quick tunnels without printing secrets.
@@ -195,6 +195,14 @@ codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write
 
 `grant_path` manages a file or directory entry. Set `directory_grant_roots = ["/srv/projects"]` to expose `grant_directory` for existing directories within those roots. Directory grants add read access and may add write or execute. Orca uses execute grants. `global_read`, `global_read_exclude` and `conda_read_prefixes` control direct reads. Grant changes apply to subsequent calls. Setting `trust_mode = "full_delegate"` gives direct file tools broad access under the service account. Setting `tool_profile = "delegate"` presents the task-oriented tools to ChatGPT. History and Orca each have their own optional configuration. [Architecture and locking](docs/bridge-simplification.md)
 
+### Direct project tools
+
+The full profile includes `list_directory`, `file_stat`, `artifact_list`, `apply_patch`, `git_status`, `git_diff`, `system_status` and `gpu_status`. Use `project_job_list` to find direct and delegated jobs.
+
+On Linux, authenticated clients with the default full profile and Codex tasks enabled can run commands in any existing absolute working directory accepted by local Codex. No project registration or Bridge file grant is required. Local Codex and the service account determine filesystem and network access. Switching to `tool_profile = "delegate"` hides the direct command and file tools. Setting `enable_codex_tasks = false` disables both direct commands and delegation. Arguments are stored locally. Keep credentials out of commands and input.
+
+Use `command_run` for a short argv invocation or `command_start` with a stable retry key for a systemd background job. For interactive jobs, set `interactive=true`, wait for `project_job_status.stdin_ready`, then send text or EOF via `command_stdin`. [Configuration and examples in Chinese](docs/direct-tools.md)
+
 ## Tools
 
 - `bridge_status`: check bridge health and available capabilities.
@@ -268,12 +276,12 @@ pytest
 
 这是一个非官方的 local-first 桥。它不是 OpenAI API 包装器，也不会把你的项目搬到远程沙盒里。
 
-> 新安装默认启用已认证的 Codex 委托，沿用本机项目设置。ChatGPT 直接调用文件工具时，初始授权列表为空。
+> 在 Linux 上，默认的 `full` 模式允许已认证客户端委托 Codex 和直接执行命令。两者沿用本机 Codex 权限。文件工具初始授权列表为空，命令不受该列表限制。
 
 ## 它能做什么
 
 - 让 ChatGPT 网页端通过 MCP 工具读取和搜索你授权的本地项目目录。
-- 只在你明确给了写权限的目录里写文件。
+- 在 restricted 模式下，用 `write_file` 和 `apply_patch` 修改已授权写入的文件。
 - 让 ChatGPT 网页端把项目修改、命令或测试任务交给本地 Codex。
 - 让用户在安全的 restricted 模式和强力的 full delegate 模式之间选择。
 - 帮安装者诊断坏掉的 tunnel、ChatGPT app 旧 URL、以及不稳定 quick tunnel，同时不打印 secret。
@@ -421,6 +429,12 @@ codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write
 ```
 
 `grant_path` 管理单个文件或目录条目。`directory_grant_roots = ["/srv/projects"]` 允许对话通过 `grant_directory` 给指定范围内已存在的目录追加授权，默认可读，可追加写入或执行。Orca 使用执行授权。`global_read`、`global_read_exclude` 与 `conda_read_prefixes` 调整直接读取范围。修改授权后，后续文件调用读取最新配置。`trust_mode = "full_delegate"` 可让文件工具使用服务账号的广泛访问权限。`tool_profile = "delegate"` 让 ChatGPT 使用面向任务的工具列表。历史查询与 Orca 各自按需启用。[架构与并发机制](docs/bridge-simplification.md)
+
+### 直接调用本机工具
+
+在 `full` 模式下可使用 `list_directory`、`file_stat`、`artifact_list`、`apply_patch`、`git_status`、`git_diff`、`system_status` 和 `gpu_status`。用 `project_job_list` 查找直接作业和委托作业。
+
+`command_run` 同步执行短命令，`command_start` 启动后台作业，`command_stdin` 向交互式作业发送输入。在 Linux 上，默认配置下只需提供已有目录的绝对路径和命令参数，无需登记项目或授予文件读写、执行权限。文件访问和网络范围由服务账号及本机 Codex 配置决定。需要隐藏直接命令工具时可切换到 `delegate` 模式。[调用示例、权限和使用限制](docs/direct-tools.md)
 
 ## 可用工具
 

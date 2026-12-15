@@ -22,7 +22,17 @@ from .monitor import MAX_RESPONSE, MONITOR_PATH, monitor_overview
 from .task_http import RequestAudit
 from .task_service import REQUEST_ID
 from .task_store import TaskError, audit, digest
-from .task_tools import TOOLS, Inputs, PathArg, definitions, visible_tool_names
+from .task_tools import (
+    COMMAND_TOOLS,
+    LOCAL_TOOLS,
+    TOOLS,
+    Inputs,
+    PathArg,
+    definitions,
+    visible_tool_names,
+)
+
+EXTRA_TOOLS = LOCAL_TOOLS | COMMAND_TOOLS
 
 JsonObject = dict[str, Any]
 
@@ -129,6 +139,7 @@ async def call_tool(gateway: LocalGateway, params: JsonObject) -> JsonObject:
         view = await asyncio.to_thread(task_card.call, gateway, name, arguments)
         return {"structuredContent": view, "content": [{"type": "text", "text": "实验状态已更新"}]}
     handlers: dict[str, Callable[..., Awaitable[JsonObject]]] = {
+        **{name: getattr(gateway, name) for name in EXTRA_TOOLS},
         "bridge_status": gateway.bridge_status,
         "set_bridge_mode": gateway.set_bridge_mode,
         "grant_path": gateway.grant_path,
@@ -154,7 +165,7 @@ async def call_tool(gateway: LocalGateway, params: JsonObject) -> JsonObject:
         **gateway.tool_options(gateway.task_config())
     ):
         raise ValueError(f"unknown tool: {name}")
-    schema = TOOLS.get(name) or HISTORY_TOOLS.get(name)
+    schema = TOOLS.get(name) or HISTORY_TOOLS.get(name) or EXTRA_TOOLS.get(name)
     input_model = {
         "grant_path": PathGrantArgs,
         "grant_directory": DirectoryGrantArgs,
@@ -200,7 +211,9 @@ async def _handle_mcp_request(
                 rpc_id_hash=digest(str(request.id)),
                 tool=tool_name
                 if isinstance(tool_name, str)
-                and (tool_name in TOOLS or tool_name == "grant_directory")
+                and (
+                    tool_name in TOOLS or tool_name in EXTRA_TOOLS or tool_name == "grant_directory"
+                )
                 else "other",
             )
             result = await call_tool(gateway, request.params)
@@ -375,6 +388,7 @@ def tool_definitions(
             },
         },
     ]
+    tools.extend(definitions(EXTRA_TOOLS))
     if enable_codex_tasks:
         tools.extend(definitions())
     if history_enabled:

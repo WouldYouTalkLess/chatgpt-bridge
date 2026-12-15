@@ -75,7 +75,29 @@ def audit(kind, **fields):
     LOG.info(canonical({"event": kind, "time": now(), **fields}))
 
 
-DDL = """
+JOB_TABLE = """CREATE TABLE IF NOT EXISTS project_jobs (
+ id TEXT PRIMARY KEY, task TEXT REFERENCES tasks(id),
+ session TEXT REFERENCES sessions(id),
+ key_hash TEXT NOT NULL, signature TEXT NOT NULL, argv TEXT NOT NULL, permissions TEXT NOT NULL,
+ state TEXT NOT NULL, created REAL NOT NULL, deadline REAL NOT NULL, started REAL, finished REAL,
+ pid INTEGER, identity TEXT, exit_code INTEGER, reason TEXT, cancel INTEGER NOT NULL DEFAULT 0,
+ log TEXT NOT NULL DEFAULT '', log_offset INTEGER NOT NULL DEFAULT 0, log_updated REAL,
+ summary TEXT, direct_scope TEXT,
+ CHECK ((task IS NULL AND session IS NULL AND direct_scope IS NOT NULL)
+     OR (task IS NOT NULL AND session IS NOT NULL AND direct_scope IS NULL)),
+ UNIQUE(session,key_hash)
+)"""
+JOB_INDEX = "CREATE INDEX IF NOT EXISTS project_job_state ON project_jobs(state);"
+DIRECT_INDEX = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS direct_job_key ON project_jobs(key_hash) WHERE task IS NULL;"
+)
+HELD_JOBS = """
+    SELECT j.session, coalesce(t.scope, j.direct_scope) AS scope
+    FROM project_jobs j LEFT JOIN tasks t ON j.task=t.id
+    WHERE j.state IN ('queued','running')
+"""
+
+DDL = f"""
 CREATE TABLE IF NOT EXISTS sessions (
  id TEXT PRIMARY KEY, owner TEXT NOT NULL, native TEXT UNIQUE, scope TEXT NOT NULL,
  created TEXT NOT NULL, updated TEXT NOT NULL, last_task TEXT, legacy INTEGER DEFAULT 0
@@ -111,17 +133,9 @@ CREATE TABLE IF NOT EXISTS task_approvals (
 );
 CREATE INDEX IF NOT EXISTS task_approval_task ON task_approvals(task);
 CREATE INDEX IF NOT EXISTS task_events ON events(task,seq);
-CREATE TABLE IF NOT EXISTS project_jobs (
- id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id),
- session TEXT NOT NULL REFERENCES sessions(id),
- key_hash TEXT NOT NULL, signature TEXT NOT NULL, argv TEXT NOT NULL, permissions TEXT NOT NULL,
- state TEXT NOT NULL, created REAL NOT NULL, deadline REAL NOT NULL, started REAL, finished REAL,
- pid INTEGER, identity TEXT, exit_code INTEGER, reason TEXT, cancel INTEGER NOT NULL DEFAULT 0,
- log TEXT NOT NULL DEFAULT '', log_offset INTEGER NOT NULL DEFAULT 0, log_updated REAL,
- summary TEXT,
- UNIQUE(session,key_hash)
-);
-CREATE INDEX IF NOT EXISTS project_job_state ON project_jobs(state);
+{JOB_TABLE};
+{JOB_INDEX}
+{DIRECT_INDEX}
 CREATE TABLE IF NOT EXISTS experiments (
  id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, signature TEXT NOT NULL, plan TEXT NOT NULL,
  max_reworks INTEGER NOT NULL, deadline REAL, executor TEXT NOT NULL UNIQUE REFERENCES sessions(id),
@@ -170,9 +184,17 @@ class TaskStore:
             columns = db.execute("PRAGMA table_info(task_approvals)")
             if "options" not in {r["name"] for r in columns}:
                 db.execute("ALTER TABLE task_approvals ADD COLUMN options TEXT")
-            columns = db.execute("PRAGMA table_info(project_jobs)")
-            if "summary" not in {r["name"] for r in columns}:
-                db.execute("ALTER TABLE project_jobs ADD COLUMN summary TEXT")
+            columns = [r["name"] for r in db.execute("PRAGMA table_info(project_jobs)")]
+            if "direct_scope" not in columns:
+                # Old jobs have NOT NULL parent references. Rebuild atomically, preserving
+                # every existing receipt, including installations predating summary.
+                db.execute("ALTER TABLE project_jobs RENAME TO previous_jobs")
+                db.execute(JOB_TABLE)
+                fields = ",".join(columns)
+                db.execute(f"INSERT INTO project_jobs({fields}) SELECT {fields} FROM previous_jobs")
+                db.execute("DROP TABLE previous_jobs")
+                db.execute(JOB_INDEX)
+                db.execute(DIRECT_INDEX)
             columns = {r["name"] for r in db.execute("PRAGMA table_info(experiments)")}
             for column in ("executor_model", "reviewer_model"):
                 if column not in columns:
@@ -480,12 +502,7 @@ class TaskStore:
                 return None
             # The independently supervised command retains the original writer lock.
             reconcile_jobs(db)
-            held = list(
-                db.execute(
-                    "SELECT t.session,t.scope FROM project_jobs j JOIN tasks t ON j.task=t.id "
-                    "WHERE j.state IN ('queued','running')"
-                )
-            )
+            held = list(db.execute(HELD_JOBS))
             waiting = []
             for candidate in db.execute(
                 """SELECT q.id,q.session,q.scope,q.state,x.role,e.deadline AS experiment_deadline
@@ -622,7 +639,7 @@ class TaskStore:
 
 
 def conflicts(left, right):
-    if left["session"] == right["session"]:
+    if left["session"] is not None and left["session"] == right["session"]:
         return True
     a, b = (json.loads(t["scope"]) for t in (left, right))
     if a["permission_level"] == b["permission_level"] == "read_only":

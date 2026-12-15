@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .config import config_write_directory
+from .direct_commands import send_input, submit
 from .experiments import Experiments
 from .orca_artifacts import denied_paths, read_snapshot
 from .orca_task import OrcaWorker
@@ -17,6 +18,7 @@ from .project_jobs import ProjectJobs
 from .task_policy import authorize, native_scope, orca_scope
 from .task_runtime import TaskRuntime
 from .task_store import DEFAULT_OWNER, TERMINAL, TaskError, TaskStore, audit, now
+from .task_tools import BackgroundCommand, Command
 from .task_worker import AppWorker, native_uuid, process_identity
 
 REQUEST_ID = ContextVar("bridge_request_id", default=None)
@@ -506,6 +508,18 @@ class TaskService:
                     reason="Native Codex turn failed" if state == "failed" else None,
                 )
             return store.view(db, store.task(db, task_id))
+
+    async def command_run(self, **args):
+        return await submit(self, Command(**args))
+
+    async def command_start(self, **args):
+        return await submit(self, BackgroundCommand(**args))
+
+    async def command_stdin(self, *, job_id, text="", close=False):
+        return await send_input(self, job_id, text, close)
+
+    async def project_job_list(self, *, cwd=None, active_only=False, offset=0, limit=50):
+        return await asyncio.to_thread(self.project_jobs.list_jobs, cwd, active_only, offset, limit)
 
     async def project_job_status(self, *, job_id):
         return await asyncio.to_thread(self.project_jobs.query, job_id, "status")

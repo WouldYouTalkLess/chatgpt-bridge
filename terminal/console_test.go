@@ -159,3 +159,15 @@ func TestTerminalTextFiltersControls(t *testing.T) {
 		t.Fatalf("clean returned %q", got)
 	}
 }
+
+func TestDirectJobsAreStandalone(t *testing.T) {
+	s := overview{
+		ActiveJobs: []job{{ID: "direct", Title: "检查指标", Status: "running"}},
+		RecentJobs: []job{{ID: "done", Status: "succeeded"}},
+	}
+	rows := s.entries()
+	if len(rows) != 2 || rows[0].Key != "job:direct" || rows[0].ParentKey != "" ||
+		rows[0].Title != "检查指标" || rows[1].Key != "job:done" {
+		t.Fatalf("unexpected standalone jobs: %+v", rows)
+	}
+}
