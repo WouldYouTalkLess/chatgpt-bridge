@@ -2,16 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
 from collections.abc import Awaitable, Callable
-from typing import Any
+from contextlib import asynccontextmanager
+from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, Header
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, Field, ValidationError
 
+from . import __version__, task_card
 from .config import ToolProfile
 from .gateway import BridgeError, LocalGateway
+from .history_rpc import HistoryError
+from .history_tools import HISTORY_TOOLS, history_tool_definitions
+from .monitor import MAX_RESPONSE, MONITOR_PATH, monitor_overview
+from .task_http import RequestAudit
+from .task_service import REQUEST_ID
+from .task_store import TaskError, audit, digest
+from .task_tools import TOOLS, Inputs, PathArg, definitions, visible_tool_names
 
 JsonObject = dict[str, Any]
 
@@ -25,20 +36,67 @@ class JsonRpcRequest(BaseModel):
     params: JsonObject = Field(default_factory=dict)
 
 
+class PathGrantArgs(Inputs):
+    path: Annotated[str, Field(min_length=1, max_length=1000)]
+    name: str | None = None
+    update_mode: Literal["replace", "merge"] = Field(
+        "replace", description="Use merge to change only supplied fields of an exact grant."
+    )
+    read: bool = True
+    write: bool = False
+    execute: bool = False
+
+
+class DirectoryGrantArgs(Inputs):
+    path: PathArg
+    write: bool = False
+    execute: bool = False
+
+
 def create_app(gateway: LocalGateway) -> FastAPI:
     """Create the FastAPI app."""
 
-    app = FastAPI(title="Codex ChatGPT Bridge", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(app):
+        if gateway.config.enable_codex_tasks:
+            await gateway.runtime.start()
+        try:
+            yield
+        finally:
+            await gateway.runtime.close()
+
+    app = FastAPI(title="Codex ChatGPT Bridge", version=__version__, lifespan=lifespan)
+    app.add_middleware(RequestAudit)
 
     @app.get("/healthz")
     async def healthz() -> JsonObject:
         return {"status": "ok", "server": "codex-chatgpt-bridge"}
 
+    @app.get(MONITOR_PATH)
+    async def monitor_endpoint(
+        authorization: str | None = Header(default=None),
+    ) -> Response:
+        auth_error = _auth_error(gateway.config.auth_token, authorization)
+        if auth_error is not None:
+            return auth_error
+        headers = {"Cache-Control": "no-store"}
+        try:
+            cfg = gateway.task_config()
+            if not cfg.enable_codex_tasks:
+                return JSONResponse({"error": "Task monitoring is disabled"}, 404, headers=headers)
+            snapshot = await asyncio.to_thread(monitor_overview, gateway, cfg)
+            reply = JSONResponse(snapshot, headers=headers)
+            if len(reply.body) <= MAX_RESPONSE:
+                return reply
+        except (OSError, sqlite3.Error, ValueError, TaskError):
+            pass
+        return JSONResponse({"error": "Task overview unavailable"}, 503, headers=headers)
+
     @app.post("/mcp")
     async def mcp_endpoint(
         request: JsonRpcRequest,
         authorization: str | None = Header(default=None),
-    ) -> JSONResponse:
+    ) -> Response:
         auth_error = _auth_error(gateway.config.auth_token, authorization)
         if auth_error is not None:
             return auth_error
@@ -48,7 +106,7 @@ def create_app(gateway: LocalGateway) -> FastAPI:
     async def mcp_connector_secret_endpoint(
         connector_secret: str,
         request: JsonRpcRequest,
-    ) -> JSONResponse:
+    ) -> Response:
         if connector_secret != gateway.config.connector_secret:
             return _auth_error(gateway.config.connector_secret, None)
         return await _handle_mcp_request(gateway, request, auth_mode="connector_secret")
@@ -60,13 +118,22 @@ async def call_tool(gateway: LocalGateway, params: JsonObject) -> JsonObject:
     """Dispatch a tool call."""
 
     name = str(params.get("name", ""))
-    arguments = params.get("arguments") or {}
+    arguments = params.get("arguments")
+    if arguments is None:
+        arguments = {}
     if not isinstance(arguments, dict):
         raise ValueError("tools/call params.arguments must be an object")
+    cfg = gateway.task_config()
+    if name in task_card.TOOLS:
+        if not gateway.status_cards_enabled(cfg):
+            raise ValueError(f"unknown tool: {name}")
+        view = await asyncio.to_thread(task_card.call, gateway, name, arguments)
+        return {"structuredContent": view, "content": [{"type": "text", "text": "实验状态已更新"}]}
     handlers: dict[str, Callable[..., Awaitable[JsonObject]]] = {
         "bridge_status": gateway.bridge_status,
         "set_bridge_mode": gateway.set_bridge_mode,
         "grant_path": gateway.grant_path,
+        "grant_directory": gateway.grant_directory,
         "revoke_grant": gateway.revoke_grant,
         "list_grants": gateway.list_grants,
         "search_files": gateway.search_files,
@@ -74,27 +141,44 @@ async def call_tool(gateway: LocalGateway, params: JsonObject) -> JsonObject:
         "write_file": gateway.write_file,
     }
     if gateway.config.enable_codex_tasks:
-        handlers["codex_task_run"] = gateway.codex_task_run
-        handlers["codex_delegate"] = gateway.codex_delegate
-        handlers["codex_session_start"] = gateway.codex_session_start
-        handlers["codex_session_continue"] = gateway.codex_session_continue
-        handlers["codex_session_list"] = gateway.codex_session_list
-        handlers["codex_session_status"] = gateway.codex_session_status
-    visible_names = visible_tool_names(
-        gateway.config.enable_codex_tasks,
-        tool_profile=gateway.config.tool_profile,
-    )
-    handlers = {
-        tool_name: handler for tool_name, handler in handlers.items() if tool_name in visible_names
-    }
+        handlers.update({name: getattr(gateway, name) for name in TOOLS})
+    if gateway.history.projects:
+        handlers.update(
+            {
+                "codex_history_list": gateway.history.list_sessions,
+                "codex_history_read": gateway.history.read_session,
+                "codex_history_search": gateway.history.search,
+            }
+        )
     handler = handlers.get(name)
-    if handler is None:
+    if handler is None or name not in visible_tool_names(**gateway.tool_options(cfg)):
         raise ValueError(f"unknown tool: {name}")
+    schema = TOOLS.get(name) or HISTORY_TOOLS.get(name)
+    input_model = {
+        "grant_path": PathGrantArgs,
+        "grant_directory": DirectoryGrantArgs,
+    }.get(name)
+    if schema:
+        input_model = schema[0]
+    if input_model:
+        try:
+            arguments = input_model.model_validate(arguments).model_dump(
+                exclude_unset=name == "grant_path"
+            )
+        except ValidationError:
+            raise ValueError(f"Invalid arguments for {name}; see its input schema") from None
     structured = await handler(**arguments)
-    return {
+    result = {
         "structuredContent": structured,
         "content": [{"type": "text", "text": json.dumps(structured, ensure_ascii=False, indent=2)}],
     }
+    if name in task_card.ATTACHED_TO and gateway.status_cards_enabled(cfg):
+        bound = structured.get("task_id")
+        if structured.get("experiment_id"):
+            bound = "workflow/" + structured["experiment_id"]
+        if bound:
+            result["_meta"] = {"experimentCardKey": task_card.key(gateway, bound)}
+    return result
 
 
 async def _handle_mcp_request(
@@ -102,29 +186,62 @@ async def _handle_mcp_request(
     request: JsonRpcRequest,
     *,
     auth_mode: str,
-) -> JSONResponse:
+) -> Response:
     try:
         if request.method == "tools/list":
+            cfg = gateway.task_config()
             result = {
                 "tools": tool_definitions(
-                    gateway.config.enable_codex_tasks,
                     auth_mode=auth_mode,
-                    tool_profile=gateway.config.tool_profile,
+                    enable_status_cards=gateway.status_cards_enabled(cfg),
+                    **gateway.tool_options(cfg),
                 )
             }
         elif request.method == "tools/call":
+            tool_name = request.params.get("name")
+            audit(
+                "rpc_received",
+                request_id=REQUEST_ID.get(),
+                rpc_id_hash=digest(str(request.id)),
+                tool=tool_name
+                if isinstance(tool_name, str)
+                and (tool_name in TOOLS or tool_name == "grant_directory")
+                else "other",
+            )
             result = await call_tool(gateway, request.params)
+        elif request.method in {"resources/list", "resources/read"}:
+            enabled = gateway.status_cards_enabled(gateway.task_config())
+            if request.method == "resources/list":
+                result = {"resources": [task_card.RESOURCE] if enabled else []}
+            elif enabled and request.params.get("uri") in (
+                task_card.URI,
+                task_card.PREVIOUS_URI,
+                "ui://bridge/experiment-status-v1.html",
+                "ui://bridge/experiment-status-v2.html",
+                "ui://bridge/experiment-status-v3.html",
+                "ui://bridge/experiment-status-v4.html",
+                "ui://bridge/experiment-status-v5.html",
+            ):
+                result = {"contents": [task_card.resource(request.params["uri"])]}
+            else:
+                return _jsonrpc_error(request.id, -32002, "Resource unavailable")
         elif request.method == "initialize":
+            requested = request.params.get("protocolVersion", "2024-11-05")
+            versions = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "codex-chatgpt-bridge", "version": "0.1.0"},
+                "protocolVersion": requested if requested in versions else versions[-1],
+                "capabilities": {"tools": {}, "resources": {}}
+                if gateway.status_cards_enabled(gateway.task_config())
+                else {"tools": {}},
+                "serverInfo": {"name": "codex-chatgpt-bridge", "version": __version__},
             }
+        elif request.method == "notifications/initialized" and request.id is None:
+            return Response(status_code=202)
         elif request.method == "notifications/initialized" or request.method == "ping":
             result = {}
         else:
             return _jsonrpc_error(request.id, -32601, f"unknown method: {request.method}")
-    except BridgeError as exc:
+    except (BridgeError, HistoryError) as exc:
         return _jsonrpc_error(request.id, -32000, str(exc))
     except ValueError as exc:
         return _jsonrpc_error(request.id, -32602, str(exc))
@@ -135,7 +252,12 @@ def tool_definitions(
     enable_codex_tasks: bool,
     *,
     auth_mode: str = "bearer",
+    enable_status_cards: bool = True,
     tool_profile: ToolProfile = "full",
+    history_enabled: bool = False,
+    local_grant_admin: bool = False,
+    orca_enabled: bool = False,
+    directory_grants_enabled: bool = False,
 ) -> list[JsonObject]:
     """Return tool schemas visible to ChatGPT."""
 
@@ -173,20 +295,10 @@ def tool_definitions(
             "name": "grant_path",
             "title": "Grant local path",
             "description": (
-                "Add or replace a persisted local path grant for reading, writing, and execution."
+                "Authorize a file or directory. Use update_mode=merge when adding permissions "
+                "to an existing grant. The legacy default replaces its settings."
             ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "minLength": 1, "maxLength": 1000},
-                    "name": {"type": ["string", "null"], "default": None},
-                    "read": {"type": "boolean", "default": True},
-                    "write": {"type": "boolean", "default": False},
-                    "execute": {"type": "boolean", "default": False},
-                },
-                "required": ["path"],
-                "additionalProperties": False,
-            },
+            "inputSchema": PathGrantArgs.model_json_schema(),
             "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
         },
         {
@@ -204,11 +316,21 @@ def tool_definitions(
             "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
         },
         {
+            "name": "grant_directory",
+            "title": "Authorize a local directory",
+            "description": (
+                "Grant persistent read access to an existing absolute local directory within "
+                "approved grant roots. A Git repository is not required. Use only when the user "
+                "explicitly asks to authorize that directory. Select the needed direct access."
+            ),
+            "inputSchema": DirectoryGrantArgs.model_json_schema(),
+            "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
+        },
+        {
             "name": "list_grants",
             "title": "List local grants",
             "description": (
-                "List user-approved local directories and their read, write, "
-                "and execute permissions."
+                "List user-approved local directories and their read, write and execute settings."
             ),
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
@@ -216,7 +338,7 @@ def tool_definitions(
         {
             "name": "search_files",
             "title": "Search approved local files",
-            "description": "Search text in user-approved readable directories with ripgrep.",
+            "description": "Search a readable path. Defaults to the configured project grants.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -232,7 +354,7 @@ def tool_definitions(
         {
             "name": "read_file",
             "title": "Read approved local file",
-            "description": "Read a UTF-8 text file inside a user-approved readable directory.",
+            "description": "Read a text file allowed by the local read policy.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -266,9 +388,20 @@ def tool_definitions(
         },
     ]
     if enable_codex_tasks:
-        tools.extend(_codex_tool_definitions())
-    names = visible_tool_names(enable_codex_tasks, tool_profile=tool_profile)
+        tools.extend(definitions())
+    if history_enabled:
+        tools.extend(history_tool_definitions())
+    names = visible_tool_names(
+        enable_codex_tasks,
+        tool_profile=tool_profile,
+        history_enabled=history_enabled,
+        local_grant_admin=local_grant_admin,
+        orca_enabled=orca_enabled,
+        directory_grants_enabled=directory_grants_enabled,
+    )
     tools = [tool for tool in tools if tool["name"] in names]
+    if enable_codex_tasks and enable_status_cards:
+        tools.extend(task_card.definitions())
     for tool in tools:
         security_schemes = (
             [{"type": "noauth"}]
@@ -281,318 +414,16 @@ def tool_definitions(
             "openai/visibility": "public",
             "openai/toolInvocation/invoking": f"Running {tool['name']}",
             "openai/toolInvocation/invoked": f"{tool['name']} finished",
+            **tool.get("_meta", {}),
         }
+        if enable_status_cards and tool["name"] in task_card.ATTACHED_TO:
+            tool["_meta"].update(
+                {
+                    "ui": {"resourceUri": task_card.URI},
+                    "openai/outputTemplate": task_card.URI,
+                }
+            )
     return tools
-
-
-def visible_tool_names(enable_codex_tasks: bool, *, tool_profile: ToolProfile = "full") -> set[str]:
-    """Return the tool names visible to ChatGPT for the selected profile."""
-
-    if tool_profile == "delegate":
-        names = {"bridge_status"}
-        if enable_codex_tasks:
-            names.update({"codex_delegate", "codex_session_list", "codex_session_status"})
-        return names
-    names = {
-        "bridge_status",
-        "set_bridge_mode",
-        "grant_path",
-        "revoke_grant",
-        "list_grants",
-        "search_files",
-        "read_file",
-        "write_file",
-    }
-    if enable_codex_tasks:
-        names.update(
-            {
-                "codex_task_run",
-                "codex_delegate",
-                "codex_session_start",
-                "codex_session_continue",
-                "codex_session_list",
-                "codex_session_status",
-            }
-        )
-    return names
-
-
-def _codex_tool_definitions() -> list[JsonObject]:
-    codex_session_sandbox = {
-        "type": "string",
-        "enum": ["read_only", "workspace_write", "danger_full_access"],
-        "default": "danger_full_access",
-    }
-    codex_delegate_sandbox = {
-        "type": ["string", "null"],
-        "enum": ["read_only", "workspace_write", "danger_full_access", None],
-        "default": None,
-        "description": (
-            "Optional override for the local Codex sandbox. Leave unset to derive it from "
-            "permission_level: read_only -> read_only, local_file_write/repo_edit -> "
-            "workspace_write, shell_command/gui_control/full_local -> danger_full_access. "
-            "The bridge rejects a sandbox that exceeds permission_level."
-        ),
-    }
-    delegate_permission_level = {
-        "type": "string",
-        "enum": [
-            "read_only",
-            "local_file_write",
-            "repo_edit",
-            "shell_command",
-            "gui_control",
-            "full_local",
-        ],
-        "description": (
-            "The maximum local capability this delegated task may use. It also sets the "
-            "default sandbox unless sandbox_mode is explicitly provided. Use read_only for "
-            "inspection, local_file_write for specific file writes, repo_edit for project "
-            "changes, shell_command for terminal commands, gui_control for local app UI, "
-            "and full_local only when the user explicitly asked for broad local control."
-        ),
-    }
-    return [
-        {
-            "name": "codex_task_run",
-            "title": "Run local Codex task",
-            "description": (
-                "Hand one bounded task to local Codex in an approved executable directory."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "prompt": {"type": "string", "minLength": 1, "maxLength": 20000},
-                    "cwd": {"type": "string", "minLength": 1, "maxLength": 1000},
-                    "sandbox_mode": {
-                        "type": "string",
-                        "enum": ["read_only", "workspace_write"],
-                        "default": "read_only",
-                    },
-                    "wait_timeout_s": {
-                        "type": "number",
-                        "exclusiveMinimum": 0,
-                        "maximum": 600,
-                        "default": 120,
-                    },
-                },
-                "required": ["prompt", "cwd"],
-                "additionalProperties": False,
-            },
-            "annotations": {
-                "readOnlyHint": False,
-                "destructiveHint": True,
-                "openWorldHint": False,
-            },
-        },
-        {
-            "name": "codex_delegate",
-            "title": "Delegate to local Codex",
-            "description": (
-                "Use this only when the user explicitly asks ChatGPT to delegate one local "
-                "computer, file, shell, repo, GUI, or project task to local Codex. Provide "
-                "a concrete task, the requested permission level, affected local paths when "
-                "known, and the expected result so ChatGPT can review the scope in one call."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "task": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 20000,
-                        "description": (
-                            "The complete local task for Codex to perform. Include concrete "
-                            "steps, file/app names, success criteria, and any user constraints."
-                        ),
-                    },
-                    "prompt": {
-                        "type": ["string", "null"],
-                        "minLength": 1,
-                        "maxLength": 20000,
-                        "default": None,
-                        "deprecated": True,
-                        "description": (
-                            "Deprecated compatibility alias for task. Prefer task for all new "
-                            "calls."
-                        ),
-                    },
-                    "permission_level": delegate_permission_level,
-                    "target_paths": {
-                        "type": "array",
-                        "items": {
-                            "type": "string",
-                            "minLength": 1,
-                            "maxLength": 1000,
-                            "description": "Absolute or user-relative local path in scope.",
-                        },
-                        "maxItems": 32,
-                        "default": [],
-                        "description": (
-                            "Local files or directories that may be read, written, edited, or "
-                            "used as context. Leave empty for GUI-only or broad full_local tasks."
-                        ),
-                    },
-                    "expected_result": {
-                        "type": ["string", "null"],
-                        "minLength": 1,
-                        "maxLength": 4000,
-                        "default": None,
-                        "description": (
-                            "What should be true when Codex is done, for example a file exists, "
-                            "tests pass, or a local app contains specific text."
-                        ),
-                    },
-                    "cwd": {
-                        "type": ["string", "null"],
-                        "minLength": 1,
-                        "maxLength": 1000,
-                        "default": None,
-                        "description": (
-                            "Optional local working directory. Defaults to the user's "
-                            "home directory."
-                        ),
-                    },
-                    "bridge_session_id": {
-                        "type": ["string", "null"],
-                        "default": None,
-                        "description": (
-                            "Optional latest, bridge_session_id, or Codex session id to continue."
-                        ),
-                    },
-                    "sandbox_mode": codex_delegate_sandbox,
-                    "wait_timeout_s": {
-                        "type": "number",
-                        "exclusiveMinimum": 0,
-                        "maximum": 1200,
-                        "default": 600,
-                    },
-                },
-                "required": ["permission_level"],
-                "additionalProperties": False,
-            },
-            "outputSchema": {
-                "type": "object",
-                "properties": {
-                    "bridge_session_id": {"type": "string"},
-                    "codex_session_id": {"type": ["string", "null"]},
-                    "cwd": {"type": "string"},
-                    "sandbox_mode": {
-                        "type": "string",
-                        "enum": ["read_only", "workspace_write", "danger_full_access"],
-                    },
-                    "returncode": {"type": "integer"},
-                    "final_message": {"type": "string"},
-                    "stdout_tail": {"type": "string"},
-                    "stderr_tail": {"type": "string"},
-                    "delegation_mode": {"type": "string", "enum": ["start", "continue"]},
-                    "permission_level": delegate_permission_level,
-                    "target_paths": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                    },
-                },
-                "required": [
-                    "bridge_session_id",
-                    "cwd",
-                    "sandbox_mode",
-                    "returncode",
-                    "final_message",
-                    "delegation_mode",
-                    "permission_level",
-                    "target_paths",
-                ],
-                "additionalProperties": True,
-            },
-            "annotations": {
-                "readOnlyHint": False,
-                "destructiveHint": True,
-                "openWorldHint": True,
-            },
-        },
-        {
-            "name": "codex_session_start",
-            "title": "Start local Codex session",
-            "description": (
-                "Start a persistent local Codex session. Use this as the main execution path "
-                "when ChatGPT needs local project changes, command execution, tests, or repo work."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "prompt": {"type": "string", "minLength": 1, "maxLength": 20000},
-                    "cwd": {"type": "string", "minLength": 1, "maxLength": 1000},
-                    "sandbox_mode": codex_session_sandbox,
-                    "wait_timeout_s": {
-                        "type": "number",
-                        "exclusiveMinimum": 0,
-                        "maximum": 1200,
-                        "default": 600,
-                    },
-                },
-                "required": ["prompt", "cwd"],
-                "additionalProperties": False,
-            },
-            "annotations": {
-                "readOnlyHint": False,
-                "destructiveHint": True,
-                "openWorldHint": False,
-            },
-        },
-        {
-            "name": "codex_session_continue",
-            "title": "Continue local Codex session",
-            "description": "Send a follow-up prompt to a persisted local Codex session.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "prompt": {"type": "string", "minLength": 1, "maxLength": 20000},
-                    "bridge_session_id": {
-                        "type": "string",
-                        "default": "latest",
-                        "description": "Use latest, a bridge_session_id, or a Codex session id.",
-                    },
-                    "sandbox_mode": codex_session_sandbox,
-                    "wait_timeout_s": {
-                        "type": "number",
-                        "exclusiveMinimum": 0,
-                        "maximum": 1200,
-                        "default": 600,
-                    },
-                },
-                "required": ["prompt"],
-                "additionalProperties": False,
-            },
-            "annotations": {
-                "readOnlyHint": False,
-                "destructiveHint": True,
-                "openWorldHint": False,
-            },
-        },
-        {
-            "name": "codex_session_list",
-            "title": "List local Codex sessions",
-            "description": "List persistent local Codex sessions known to the bridge.",
-            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
-        },
-        {
-            "name": "codex_session_status",
-            "title": "Get local Codex session status",
-            "description": "Return metadata for a persisted local Codex session.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "bridge_session_id": {
-                        "type": "string",
-                        "default": "latest",
-                    },
-                },
-                "additionalProperties": False,
-            },
-            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
-        },
-    ]
 
 
 def _auth_error(expected_token: str, authorization: str | None) -> JSONResponse | None:

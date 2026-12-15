@@ -1,11 +1,42 @@
 from __future__ import annotations
 
+import asyncio
+import fcntl
 from pathlib import Path
 
 import pytest
 
 from codex_chatgpt_bridge.config import BridgeConfig, BridgeGrant, load_config
 from codex_chatgpt_bridge.gateway import BridgeError, LocalGateway
+
+
+@pytest.mark.parametrize("global_read", [False, True])
+async def test_file_read_and_write_wait_for_exclusive_lock(tmp_path, monkeypatch, global_read):
+    path = tmp_path / "notes.txt"
+    path.write_text("original")
+    gateway = LocalGateway(
+        BridgeConfig(global_read=global_read, grants=[BridgeGrant(path=tmp_path, write=True)]),
+        config_path=tmp_path / "bridge.toml",
+    )
+    flock = fcntl.flock
+    loop = asyncio.get_running_loop()
+    waiting = {flag: asyncio.Event() for flag in (fcntl.LOCK_EX, fcntl.LOCK_SH)}
+
+    def observed(fd, flag):
+        loop.call_soon_threadsafe(waiting[flag].set)
+        return flock(fd, flag)
+
+    with path.open() as holder:
+        flock(holder.fileno(), fcntl.LOCK_EX)
+        monkeypatch.setattr(fcntl, "flock", observed)
+        write = asyncio.create_task(gateway.write_file(path=str(path), content="finished"))
+        read = asyncio.create_task(gateway.read_file(path=str(path)))
+        await asyncio.wait_for(asyncio.gather(*(e.wait() for e in waiting.values())), 3)
+        assert not read.done() and not write.done()
+        assert path.read_text() == "original"
+    receipt, seen = await asyncio.wait_for(asyncio.gather(write, read), 3)
+    assert seen["text"] in {"original", "finished"}
+    assert receipt["bytes"] == len("finished") and path.read_text() == "finished"
 
 
 @pytest.mark.asyncio
@@ -93,10 +124,21 @@ async def test_runtime_mode_and_grant_tools_persist_to_config(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
+async def test_project_edit_files_respect_git_review_boundary(tmp_path):
+    root = tmp_path / "repo"
+    (root / ".git").mkdir(parents=True)
+    cfg = BridgeConfig(grants=[BridgeGrant(path=root, write=True)])
+    gateway = LocalGateway(cfg, config_path=tmp_path / "bridge.toml")
+    await gateway.write_file(path=str(root / "README.md"), content="project")
+    with pytest.raises(BridgeError, match="protected project metadata"):
+        await gateway.write_file(path=str(root / ".git" / "HEAD"), content="fixture")
+    assert not (root / ".git" / "HEAD").exists()
+
+
 async def test_grant_path_defaults_to_read_only(tmp_path: Path) -> None:
     grant_path = tmp_path / "project"
     grant_path.mkdir()
-    gateway = LocalGateway(BridgeConfig())
+    gateway = LocalGateway(BridgeConfig(), config_path=tmp_path / "config.toml")
 
     result = await gateway.grant_path(path=str(grant_path))
 
@@ -105,23 +147,44 @@ async def test_grant_path_defaults_to_read_only(tmp_path: Path) -> None:
     assert result["grant"]["execute"] is False
 
 
+async def test_merge_path_preserves_exact_grant_and_allows_explicit_downgrade(tmp_path):
+    root = tmp_path / "project"
+    root.mkdir()
+    config_path = tmp_path / "config.toml"
+    cfg = BridgeConfig(grants=[BridgeGrant(path=root, name="project", write=True)])
+    gateway = LocalGateway(cfg, config_path=config_path)
+    await gateway.grant_path(path=str(root), execute=True, update_mode="merge")
+    grant = load_config(config_path).grant_for(root)
+    assert grant.name == "project" and grant.write and grant.execute
+    await gateway.grant_path(path=str(root), write=False, update_mode="merge")
+    grant = load_config(config_path).grant_for(root)
+    assert not grant.write and grant.execute
+    await gateway.grant_path(path=str(root))
+    assert load_config(config_path).grant_for(root) == BridgeGrant(path=root)
+
+
 @pytest.mark.asyncio
-async def test_codex_task_run_requires_execute_grant(tmp_path: Path) -> None:
+async def test_codex_task_run_independent_of_direct_grant(tmp_path: Path) -> None:
     gateway = LocalGateway(
         BridgeConfig(
             enable_codex_tasks=True,
             grants=[BridgeGrant(path=tmp_path, read=True, write=True, execute=False)],
-        )
+        ),
+        config_path=tmp_path / "config.toml",
     )
 
-    with pytest.raises(BridgeError, match="execute is not allowed"):
-        await gateway.codex_task_run(prompt="say hi", cwd=str(tmp_path))
+    receipt = await gateway.codex_task_run(prompt="say hi", cwd=str(tmp_path))
+    assert receipt["permission_level"] == "native"
 
 
 @pytest.mark.asyncio
-async def test_codex_task_run_disabled_by_default(tmp_path: Path) -> None:
+async def test_codex_tasks_can_be_disabled(tmp_path: Path) -> None:
     gateway = LocalGateway(
-        BridgeConfig(grants=[BridgeGrant(path=tmp_path, read=True, write=True, execute=True)])
+        BridgeConfig(
+            enable_codex_tasks=False,
+            grants=[BridgeGrant(path=tmp_path, read=True, write=True, execute=True)],
+        ),
+        config_path=tmp_path / "config.toml",
     )
 
     with pytest.raises(BridgeError, match="disabled"):
@@ -129,399 +192,14 @@ async def test_codex_task_run_disabled_by_default(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_codex_session_start_records_persistent_session(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_session_registration_is_immediate(tmp_path: Path) -> None:
     gateway = LocalGateway(
         BridgeConfig(trust_mode="full_delegate", enable_codex_tasks=True),
-        session_store_path=tmp_path / "sessions.json",
+        config_path=tmp_path / "config.toml",
     )
-    commands: list[list[str]] = []
-
-    async def fake_run_codex_command(
-        command: list[str],
-        output_path: Path,
-        wait_timeout_s: float,
-        cwd: Path,
-    ) -> tuple[int, str, str]:
-        commands.append(command)
-        output_path.write_text("done", encoding="utf-8")
-        return (
-            0,
-            '{"type":"session_configured","session_id":"019ee9e9-ecb8-72e3-a495-43674e1d7576"}\n',
-            "",
-        )
-
-    monkeypatch.setattr(gateway, "_run_codex_command", fake_run_codex_command)
-    monkeypatch.setattr(gateway, "_codex_path", lambda: "/usr/local/bin/codex")
-
-    result = await gateway.codex_session_start(prompt="inspect repo", cwd=str(tmp_path))
-
-    assert result["codex_session_id"] == "019ee9e9-ecb8-72e3-a495-43674e1d7576"
-    assert result["final_message"] == "done"
-    assert commands[0][1] == "exec"
-    assert "--dangerously-bypass-approvals-and-sandbox" in commands[0]
+    receipt = await gateway.codex_session_start(prompt="inspect repo", cwd=str(tmp_path))
+    assert receipt["status"] == "queued" and receipt["codex_session_id"] is None
     sessions = await gateway.codex_session_list()
-    assert sessions["sessions"][0]["codex_session_id"] == result["codex_session_id"]
-
-
-@pytest.mark.asyncio
-async def test_codex_session_continue_resumes_latest_session(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    gateway = LocalGateway(
-        BridgeConfig(trust_mode="full_delegate", enable_codex_tasks=True),
-        session_store_path=tmp_path / "sessions.json",
-    )
-    commands: list[list[str]] = []
-
-    async def fake_run_codex_command(
-        command: list[str],
-        output_path: Path,
-        wait_timeout_s: float,
-        cwd: Path,
-    ) -> tuple[int, str, str]:
-        commands.append(command)
-        output_path.write_text(f"message {len(commands)}", encoding="utf-8")
-        return (
-            0,
-            '{"type":"session_configured","session_id":"019ee9e9-ecb8-72e3-a495-43674e1d7576"}\n',
-            "",
-        )
-
-    monkeypatch.setattr(gateway, "_run_codex_command", fake_run_codex_command)
-    monkeypatch.setattr(gateway, "_codex_path", lambda: "/usr/local/bin/codex")
-    await gateway.codex_session_start(prompt="start", cwd=str(tmp_path))
-
-    result = await gateway.codex_session_continue(
-        prompt="continue",
-        bridge_session_id="latest",
-    )
-
-    assert result["final_message"] == "message 2"
-    assert commands[1][1:3] == ["exec", "resume"]
-    assert "019ee9e9-ecb8-72e3-a495-43674e1d7576" in commands[1]
-
-
-@pytest.mark.asyncio
-async def test_codex_session_continue_omits_sandbox_for_resume_read_only(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    gateway = LocalGateway(
-        BridgeConfig(trust_mode="full_delegate", enable_codex_tasks=True),
-        session_store_path=tmp_path / "sessions.json",
-    )
-    commands: list[list[str]] = []
-
-    async def fake_run_codex_command(
-        command: list[str],
-        output_path: Path,
-        wait_timeout_s: float,
-        cwd: Path,
-    ) -> tuple[int, str, str]:
-        commands.append(command)
-        output_path.write_text("ok", encoding="utf-8")
-        return (
-            0,
-            '{"type":"session_configured","session_id":"019ee9e9-ecb8-72e3-a495-43674e1d7576"}\n',
-            "",
-        )
-
-    monkeypatch.setattr(gateway, "_run_codex_command", fake_run_codex_command)
-    monkeypatch.setattr(gateway, "_codex_path", lambda: "/usr/local/bin/codex")
-    await gateway.codex_session_start(prompt="start", cwd=str(tmp_path), sandbox_mode="read_only")
-
-    await gateway.codex_session_continue(
-        prompt="continue",
-        bridge_session_id="latest",
-        sandbox_mode="read_only",
-    )
-
-    assert commands[1][1:3] == ["exec", "resume"]
-    assert "--sandbox" not in commands[1]
-
-
-@pytest.mark.asyncio
-async def test_codex_session_continue_runs_resume_in_recorded_cwd(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    gateway = LocalGateway(
-        BridgeConfig(trust_mode="full_delegate", enable_codex_tasks=True),
-        session_store_path=tmp_path / "sessions.json",
-    )
-    cwd_values: list[Path] = []
-
-    async def fake_run_codex_command(
-        command: list[str],
-        output_path: Path,
-        wait_timeout_s: float,
-        cwd: Path,
-    ) -> tuple[int, str, str]:
-        cwd_values.append(cwd)
-        output_path.write_text("ok", encoding="utf-8")
-        return (
-            0,
-            '{"type":"session_configured","session_id":"019ee9e9-ecb8-72e3-a495-43674e1d7576"}\n',
-            "",
-        )
-
-    monkeypatch.setattr(gateway, "_run_codex_command", fake_run_codex_command)
-    monkeypatch.setattr(gateway, "_codex_path", lambda: "/usr/local/bin/codex")
-    await gateway.codex_session_start(prompt="start", cwd=str(project), sandbox_mode="read_only")
-
-    await gateway.codex_session_continue(
-        prompt="continue",
-        bridge_session_id="latest",
-        sandbox_mode="read_only",
-    )
-
-    assert cwd_values == [project.resolve(strict=False), project.resolve(strict=False)]
-
-
-@pytest.mark.asyncio
-async def test_codex_session_continue_rechecks_current_permissions(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    gateway = LocalGateway(
-        BridgeConfig(trust_mode="full_delegate", enable_codex_tasks=True),
-        session_store_path=tmp_path / "sessions.json",
-    )
-
-    async def fake_run_codex_command(
-        command: list[str],
-        output_path: Path,
-        wait_timeout_s: float,
-        cwd: Path,
-    ) -> tuple[int, str, str]:
-        output_path.write_text("ok", encoding="utf-8")
-        return (
-            0,
-            '{"type":"session_configured","session_id":"019ee9e9-ecb8-72e3-a495-43674e1d7576"}\n',
-            "",
-        )
-
-    monkeypatch.setattr(gateway, "_run_codex_command", fake_run_codex_command)
-    monkeypatch.setattr(gateway, "_codex_path", lambda: "/usr/local/bin/codex")
-    await gateway.codex_session_start(prompt="start", cwd=str(project))
-    await gateway.set_bridge_mode(mode="restricted")
-
-    with pytest.raises(BridgeError, match="not inside an approved grant"):
-        await gateway.codex_session_continue(prompt="continue", bridge_session_id="latest")
-
-
-@pytest.mark.asyncio
-async def test_codex_delegate_starts_one_local_codex_session(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    gateway = LocalGateway(
-        BridgeConfig(trust_mode="full_delegate", enable_codex_tasks=True),
-        session_store_path=tmp_path / "sessions.json",
-    )
-    commands: list[list[str]] = []
-
-    async def fake_run_codex_command(
-        command: list[str],
-        output_path: Path,
-        wait_timeout_s: float,
-        cwd: Path,
-    ) -> tuple[int, str, str]:
-        commands.append(command)
-        output_path.write_text("delegated", encoding="utf-8")
-        return (
-            0,
-            '{"type":"session_configured","session_id":"019ee9e9-ecb8-72e3-a495-43674e1d7576"}\n',
-            "",
-        )
-
-    monkeypatch.setattr(gateway, "_run_codex_command", fake_run_codex_command)
-    monkeypatch.setattr(gateway, "_codex_path", lambda: "/usr/local/bin/codex")
-
-    result = await gateway.codex_delegate(
-        task="open TextEdit and type hello",
-        permission_level="gui_control",
-        target_paths=[],
-        expected_result="TextEdit contains hello.",
-        cwd=str(tmp_path),
-    )
-
-    assert result["final_message"] == "delegated"
-    assert result["delegation_mode"] == "start"
-    assert result["permission_level"] == "gui_control"
-    assert result["target_paths"] == []
-    assert result["sandbox_mode"] == "danger_full_access"
-    assert commands[0][1] == "exec"
-    assert "--skip-git-repo-check" in commands[0]
-    assert "--dangerously-bypass-approvals-and-sandbox" in commands[0]
-    delegated_prompt = commands[0][-1]
-    assert "Permission level: gui_control" in delegated_prompt
-    assert "Task:\nopen TextEdit and type hello" in delegated_prompt
-    assert "Expected result:\nTextEdit contains hello." in delegated_prompt
-
-
-@pytest.mark.asyncio
-async def test_codex_delegate_accepts_legacy_prompt(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    gateway = LocalGateway(
-        BridgeConfig(trust_mode="full_delegate", enable_codex_tasks=True),
-        session_store_path=tmp_path / "sessions.json",
-    )
-    commands: list[list[str]] = []
-
-    async def fake_run_codex_command(
-        command: list[str],
-        output_path: Path,
-        wait_timeout_s: float,
-        cwd: Path,
-    ) -> tuple[int, str, str]:
-        commands.append(command)
-        output_path.write_text("delegated", encoding="utf-8")
-        return (
-            0,
-            '{"type":"session_configured","session_id":"019ee9e9-ecb8-72e3-a495-43674e1d7576"}\n',
-            "",
-        )
-
-    monkeypatch.setattr(gateway, "_run_codex_command", fake_run_codex_command)
-    monkeypatch.setattr(gateway, "_codex_path", lambda: "/usr/local/bin/codex")
-
-    result = await gateway.codex_delegate(prompt="legacy prompt", cwd=str(tmp_path))
-
-    assert result["final_message"] == "delegated"
-    assert result["permission_level"] == "full_local"
-    assert result["sandbox_mode"] == "danger_full_access"
-    assert "Task:\nlegacy prompt" in commands[0][-1]
-
-
-@pytest.mark.asyncio
-async def test_codex_delegate_defaults_sandbox_from_permission_level(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    gateway = LocalGateway(
-        BridgeConfig(trust_mode="full_delegate", enable_codex_tasks=True),
-        session_store_path=tmp_path / "sessions.json",
-    )
-    commands: list[list[str]] = []
-
-    async def fake_run_codex_command(
-        command: list[str],
-        output_path: Path,
-        wait_timeout_s: float,
-        cwd: Path,
-    ) -> tuple[int, str, str]:
-        commands.append(command)
-        output_path.write_text("delegated", encoding="utf-8")
-        return (
-            0,
-            '{"type":"session_configured","session_id":"019ee9e9-ecb8-72e3-a495-43674e1d7576"}\n',
-            "",
-        )
-
-    monkeypatch.setattr(gateway, "_run_codex_command", fake_run_codex_command)
-    monkeypatch.setattr(gateway, "_codex_path", lambda: "/usr/local/bin/codex")
-
-    read_result = await gateway.codex_delegate(
-        task="inspect files",
-        permission_level="read_only",
-        cwd=str(tmp_path),
-    )
-    write_result = await gateway.codex_delegate(
-        task="write local file",
-        permission_level="local_file_write",
-        cwd=str(tmp_path),
-    )
-
-    assert read_result["sandbox_mode"] == "read_only"
-    assert write_result["sandbox_mode"] == "workspace_write"
-    assert commands[0][-3:-1] == ["--sandbox", "read-only"]
-    assert commands[1][-3:-1] == ["--sandbox", "workspace-write"]
-
-
-@pytest.mark.asyncio
-async def test_codex_delegate_rejects_sandbox_above_permission_level(tmp_path: Path) -> None:
-    gateway = LocalGateway(
-        BridgeConfig(trust_mode="full_delegate", enable_codex_tasks=True),
-        session_store_path=tmp_path / "sessions.json",
-    )
-
-    with pytest.raises(BridgeError, match="exceeds permission_level"):
-        await gateway.codex_delegate(
-            task="inspect files",
-            permission_level="read_only",
-            sandbox_mode="danger_full_access",
-            cwd=str(tmp_path),
-        )
-
-
-@pytest.mark.asyncio
-async def test_codex_delegate_rejects_empty_structured_task(tmp_path: Path) -> None:
-    gateway = LocalGateway(
-        BridgeConfig(trust_mode="full_delegate", enable_codex_tasks=True),
-        session_store_path=tmp_path / "sessions.json",
-    )
-
-    with pytest.raises(BridgeError, match="task must not be empty"):
-        await gateway.codex_delegate(task="   ", cwd=str(tmp_path))
-
-
-@pytest.mark.asyncio
-async def test_codex_delegate_continues_existing_session(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    gateway = LocalGateway(
-        BridgeConfig(trust_mode="full_delegate", enable_codex_tasks=True),
-        session_store_path=tmp_path / "sessions.json",
-    )
-    commands: list[list[str]] = []
-
-    async def fake_run_codex_command(
-        command: list[str],
-        output_path: Path,
-        wait_timeout_s: float,
-        cwd: Path,
-    ) -> tuple[int, str, str]:
-        commands.append(command)
-        output_path.write_text(f"delegated {len(commands)}", encoding="utf-8")
-        return (
-            0,
-            '{"type":"session_configured","session_id":"019ee9e9-ecb8-72e3-a495-43674e1d7576"}\n',
-            "",
-        )
-
-    monkeypatch.setattr(gateway, "_run_codex_command", fake_run_codex_command)
-    monkeypatch.setattr(gateway, "_codex_path", lambda: "/usr/local/bin/codex")
-    await gateway.codex_delegate(task="start", cwd=str(tmp_path))
-
-    result = await gateway.codex_delegate(task="continue", bridge_session_id="latest")
-
-    assert result["final_message"] == "delegated 2"
-    assert result["delegation_mode"] == "continue"
-    assert result["permission_level"] == "full_local"
-    assert commands[1][1:3] == ["exec", "resume"]
-    assert "--skip-git-repo-check" in commands[1]
-
-
-def test_codex_exec_permission_args_match_exec_cli(tmp_path: Path) -> None:
-    gateway = LocalGateway(
-        BridgeConfig(trust_mode="full_delegate", enable_codex_tasks=True),
-        session_store_path=tmp_path / "sessions.json",
-    )
-
-    assert gateway._codex_permission_args("read_only") == ["--sandbox", "read-only"]
-    assert gateway._codex_permission_args("workspace_write") == ["--sandbox", "workspace-write"]
-    assert gateway._codex_permission_args("danger_full_access") == [
-        "--dangerously-bypass-approvals-and-sandbox"
-    ]
+    assert sessions["sessions"][0]["last_task_id"] == receipt["task_id"]
+    editing = await gateway.codex_session_start(cwd=str(tmp_path))
+    assert editing["permission_level"] == "native"

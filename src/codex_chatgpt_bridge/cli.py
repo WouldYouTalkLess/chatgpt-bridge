@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+import logging
 import platform
 import plistlib
 import shutil
@@ -21,6 +23,7 @@ from .config import (
     default_config_path,
     load_config,
     save_config,
+    update_config,
 )
 from .gateway import LocalGateway
 from .mcp import create_app
@@ -37,12 +40,54 @@ def main() -> None:
         _cmd_grant(args)
     elif args.command == "run":
         _cmd_run(args)
+    elif args.command == "chrome-skill-path":
+        package = Path(__file__).resolve().parent
+        skill = Path("skills/bridge-chrome-relay/SKILL.md")
+        installed = package / skill
+        print(installed if installed.is_file() else package.parents[1] / ".agents" / skill)
+    elif args.command in {"chrome-relay", "chrome-exchange", "chrome-events"}:
+        from . import chrome_relay
+        from .task_store import TaskError
+
+        try:
+            if args.command == "chrome-relay":
+                chrome_relay.relay(args)
+            elif args.command == "chrome-events":
+                chrome_relay.serve_events(args.config)
+            else:
+                chrome_relay.serve(args.config)
+        except (OSError, ValueError, TaskError, subprocess.SubprocessError) as exc:
+            raise SystemExit(f"Chrome relay: {exc}") from None
+    elif args.command == "monitor-stdio":
+        from .monitor import serve_monitor_stdio
+
+        serve_monitor_stdio(args.config, sys.stdin.buffer, sys.stdout)
     elif args.command == "doctor":
         _cmd_doctor(args)
     elif args.command == "set-mode":
         _cmd_set_mode(args)
     elif args.command == "set-tool-profile":
         _cmd_set_tool_profile(args)
+    elif args.command == "review":
+        _cmd_review(args)
+    elif args.command == "resolve-interrupted":
+        from .task_service import resolve_interrupted
+        from .task_store import TaskError, TaskStore
+
+        try:
+            resolve_interrupted(
+                TaskStore(
+                    args.config.parent / "codex_sessions.sqlite3",
+                    args.config.parent / "codex_sessions.json",
+                ),
+                args.task_id,
+                args.confirm_stopped,
+            )
+        except TaskError as exc:
+            raise SystemExit(str(exc)) from None
+        print("Interrupted attempt reviewed and lock released.")
+    elif args.command == "set-history-projects":
+        _cmd_set_history_projects(args)
     elif args.command == "enable-codex-tasks":
         _cmd_set_codex_tasks(args, enabled=True)
     elif args.command == "disable-codex-tasks":
@@ -65,6 +110,21 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", type=Path, default=default_config_path())
     subparsers = parser.add_subparsers(dest="command")
 
+    review = subparsers.add_parser(
+        "review", help="Inspect and answer a pending native Codex approval"
+    )
+    review.add_argument("approval_id")
+
+    recovery = subparsers.add_parser(
+        "resolve-interrupted", help="Release a reviewed attempt without retrying it"
+    )
+    recovery.add_argument("task_id")
+    recovery.add_argument(
+        "--confirm-stopped",
+        action="store_true",
+        help="I verified the old worker is stopped and checked its effects",
+    )
+
     subparsers.add_parser("init", help="Create a secure empty config file")
 
     grant = subparsers.add_parser("grant", help="Add or replace a user-approved local path grant")
@@ -79,6 +139,40 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--port", type=int, default=None)
     run.add_argument("--log-level", default="info", choices=["debug", "info", "warning", "error"])
 
+    subparsers.add_parser("chrome-skill-path", help="Locate the desktop Chrome relay skill")
+    relay = subparsers.add_parser("chrome-relay", help="Relay staged experiments via Chrome")
+    relay.add_argument("--conversation", required=True, help="Exact ChatGPT conversation URL")
+    relay.add_argument("--ssh", metavar="HOST", help="Use the Bridge on this SSH host")
+    relay.add_argument("--codex", default="codex", help="Codex executable on the Chrome host")
+    relay.add_argument("--experiment", help="Watch only this experiment, until completion or pause")
+    actions = relay.add_mutually_exclusive_group()
+    actions.add_argument(
+        "--desktop-thread",
+        metavar="UUID",
+        help="Queue each event into this existing Codex Desktop thread",
+    )
+    actions.add_argument(
+        "--take-notice",
+        nargs=2,
+        metavar=("TASK", "TOKEN"),
+        help="Claim only the handoff named in this desktop event",
+    )
+    actions.add_argument("--take", action="store_true", help="Claim a desktop Chrome turn")
+    actions.add_argument(
+        "--report",
+        nargs=2,
+        metavar=("TASK", "LEASE"),
+        help="Read the desktop Chrome observation as JSON from stdin",
+    )
+    actions.add_argument("--once", action="store_true", help="Process at most one handoff and exit")
+    actions.add_argument(
+        "--retry-unsent",
+        metavar="HANDOFF_ID",
+        help="I checked this conversation and confirmed this message was never sent",
+    )
+    subparsers.add_parser("chrome-exchange", help="Process one local Chrome relay request on stdin")
+    subparsers.add_parser("chrome-events", help="Stream durable Chrome notifications over stdio")
+    subparsers.add_parser("monitor-stdio", help="Read the local service's task overview over stdio")
     subparsers.add_parser("doctor", help="Check config and local dependencies")
 
     mode = subparsers.add_parser("set-mode", help="Set restricted or full_delegate trust mode")
@@ -90,11 +184,19 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     profile.add_argument("profile", choices=["full", "delegate"])
 
+    history = subparsers.add_parser(
+        "set-history-projects",
+        help="Replace the exact project directories approved for history",
+    )
+    history.add_argument("paths", type=Path, nargs="*", help="Omit all paths to disable history")
+
     subparsers.add_parser(
         "enable-codex-tasks",
-        help="Expose codex_task_run after the user understands the local execution risk",
+        help="Enable project-scoped Codex session and task tools",
     )
-    subparsers.add_parser("disable-codex-tasks", help="Hide and disable codex_task_run")
+    subparsers.add_parser(
+        "disable-codex-tasks", help="Hide and disable Codex session and task tools"
+    )
 
     launch = subparsers.add_parser("install-launch-agent", help="Install a macOS launchd service")
     launch.add_argument("--label", default="com.codex-chatgpt-bridge")
@@ -131,24 +233,50 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _cmd_review(args):
+    from . import task_approvals
+    from .task_store import TaskError
+
+    cfg = load_config(args.config, required=True)
+    gateway = LocalGateway(cfg, config_path=args.config)
+    store = gateway.task_store
+    store.setup()
+    try:
+        row = task_approvals.pending(store, args.approval_id)
+        print(f"Task {row['task']} | {row['method']}")
+        # Escape terminal controls from untrusted native tool text.
+        print("".join(c if c == "\n" or c.isprintable() else repr(c)[1:-1] for c in row["details"]))
+        answer = input("Allow this one request? [y/N] ").strip().lower()
+        decision = "allow" if answer == "y" else "deny"
+        content = None
+        if decision == "allow" and row["method"] == "mcpServer/elicitation/request":
+            content = json.loads(
+                input("Requested form values as JSON (blank for none): ") or "null"
+            )
+        task_approvals.decide(store, args.approval_id, decision, content=content)
+    except (TaskError, ValueError, EOFError) as exc:
+        raise SystemExit(str(exc)) from None
+
+
 def _cmd_init(args: argparse.Namespace) -> None:
     path = save_config(BridgeConfig(), args.config)
     print(f"Created secure empty config: {path}")
-    print("Next: codex-chatgpt-bridge grant ~/Projects --write --execute")
+    print("Local Codex delegation is enabled. Direct file tools use separate path grants.")
 
 
 def _cmd_grant(args: argparse.Namespace) -> None:
-    config = load_config(args.config)
-    updated = add_grant(
-        config,
-        path=args.path,
-        name=args.name,
-        read=not args.no_read,
-        write=bool(args.write),
-        execute=bool(args.execute),
-    )
-    path = save_config(updated, args.config)
-    print(f"Updated config: {path}")
+    def change(config: BridgeConfig) -> BridgeConfig:
+        return add_grant(
+            config,
+            path=args.path,
+            name=args.name,
+            read=not args.no_read,
+            write=bool(args.write),
+            execute=bool(args.execute),
+        )
+
+    update_config(args.config, change)
+    print(f"Updated config: {args.config}")
     print(f"Granted: {args.path.expanduser().resolve(strict=False)}")
 
 
@@ -160,7 +288,12 @@ def _cmd_run(args: argparse.Namespace) -> None:
         config.port = args.port
     gateway = LocalGateway(config, config_path=args.config)
     app = create_app(gateway)
-    uvicorn.run(app, host=config.host, port=config.port, log_level=args.log_level)
+    logger = logging.getLogger("codex_bridge.tasks")
+    if not logger.handlers:
+        logger.addHandler(logging.StreamHandler())
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    uvicorn.run(app, host=config.host, port=config.port, log_level=args.log_level, access_log=False)
 
 
 def _cmd_doctor(args: argparse.Namespace) -> None:
@@ -185,26 +318,36 @@ def _cmd_doctor(args: argparse.Namespace) -> None:
 
 
 def _cmd_set_mode(args: argparse.Namespace) -> None:
-    config = load_config(args.config)
     mode: TrustMode = args.mode
-    save_config(config.model_copy(update={"trust_mode": mode}), args.config)
+    update_config(args.config, lambda config: config.model_copy(update={"trust_mode": mode}))
     print(f"Set bridge trust mode: {mode}")
     if mode == "full_delegate":
         print("full_delegate allows broad local read, write, and execute access via the bridge.")
 
 
 def _cmd_set_tool_profile(args: argparse.Namespace) -> None:
-    config = load_config(args.config)
     profile: ToolProfile = args.profile
-    save_config(config.model_copy(update={"tool_profile": profile}), args.config)
+    update_config(args.config, lambda config: config.model_copy(update={"tool_profile": profile}))
     print(f"Set ChatGPT tool profile: {profile}")
     if profile == "delegate":
-        print("delegate exposes one primary Codex delegation tool plus read-only status tools.")
+        print("delegate exposes managed session, task and recovery tools.")
+
+
+def _cmd_set_history_projects(args: argparse.Namespace) -> None:
+    projects = list(dict.fromkeys(p.expanduser().resolve() for p in args.paths))
+    for project in projects:
+        if not project.is_dir() or any(ord(c) < 32 for c in str(project)):
+            raise SystemExit("Select an existing project directory with a printable path")
+    update_config(
+        args.config, lambda config: config.model_copy(update={"history_projects": projects})
+    )
+    print(f"Approved {len(projects)} history project(s). Restart the bridge to apply.")
 
 
 def _cmd_set_codex_tasks(args: argparse.Namespace, *, enabled: bool) -> None:
-    config = load_config(args.config)
-    save_config(config.model_copy(update={"enable_codex_tasks": enabled}), args.config)
+    update_config(
+        args.config, lambda config: config.model_copy(update={"enable_codex_tasks": enabled})
+    )
     if enabled:
         print("Enabled Codex delegation tools. Only executable grants may run local Codex.")
     else:

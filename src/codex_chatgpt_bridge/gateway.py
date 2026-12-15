@@ -3,68 +3,43 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
+import os
 import shutil
-import tempfile
-from datetime import UTC, datetime
+import stat
+from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal
-from uuid import uuid4
 
-from .codex_sessions import (
-    CodexSessionRecord,
-    CodexSessionStore,
-    default_session_store_path,
-    extract_codex_session_id,
-)
+from .codex_sessions import default_session_store_path
 from .config import (
     BridgeConfig,
     BridgeGrant,
     TrustMode,
-    add_grant,
+    config_write_directory,
     default_config_path,
-    save_config,
+    load_config,
+    update_config,
 )
-from .security import is_relative_to, is_sensitive_path, resolve_user_path
+from .history import CodexHistory
+from .security import (
+    PRIVATE_GLOBS,
+    conda_runtime_paths,
+    is_sensitive_path,
+    private_global_path,
+    read_exclusions,
+    resolve_user_path,
+)
+from .task_service import TaskService
+from .task_store import TaskError
+from .task_tools import visible_tool_names
 
-SandboxMode = Literal["read_only", "workspace_write"]
-CodexSessionSandboxMode = Literal["read_only", "workspace_write", "danger_full_access"]
-DelegatePermissionLevel = Literal[
-    "read_only",
-    "local_file_write",
-    "repo_edit",
-    "shell_command",
-    "gui_control",
-    "full_local",
-]
 JsonObject = dict[str, Any]
-DELEGATE_PERMISSION_LEVELS: set[str] = {
-    "read_only",
-    "local_file_write",
-    "repo_edit",
-    "shell_command",
-    "gui_control",
-    "full_local",
-}
-DELEGATE_DEFAULT_SANDBOX: dict[str, CodexSessionSandboxMode] = {
-    "read_only": "read_only",
-    "local_file_write": "workspace_write",
-    "repo_edit": "workspace_write",
-    "shell_command": "danger_full_access",
-    "gui_control": "danger_full_access",
-    "full_local": "danger_full_access",
-}
-SANDBOX_RANK: dict[str, int] = {
-    "read_only": 0,
-    "workspace_write": 1,
-    "danger_full_access": 2,
-}
+BridgeError = TaskError
 
 
-class BridgeError(RuntimeError):
-    """User-facing bridge error."""
-
-
-class LocalGateway:
+class LocalGateway(TaskService):
     """Authorize local actions and execute them for the MCP layer."""
 
     def __init__(
@@ -76,9 +51,38 @@ class LocalGateway:
     ) -> None:
         self._config = config
         self._config_path = config_path or default_config_path()
-        self._session_store = CodexSessionStore(
-            session_store_path or default_session_store_path(self._config_path)
+        self._read_config_from_disk = config_path is not None
+        self.history = CodexHistory(
+            config.history_projects,
+            (config.auth_token, config.connector_secret),
         )
+        legacy = session_store_path or default_session_store_path(self._config_path)
+        self._has_config_file = self._read_config_from_disk and self._config_path.is_file()
+        self.init_tasks(legacy.with_suffix(".sqlite3"), legacy, self._effective_task_config)
+
+    def _effective_task_config(self) -> BridgeConfig:
+        if not self._read_config_from_disk:
+            return self._config
+        try:
+            config = load_config(self._config_path, required=True)
+        except FileNotFoundError:
+            if not self._has_config_file:
+                return self._config
+            raise BridgeError("Bridge configuration is no longer available") from None
+        except (OSError, ValueError):
+            raise BridgeError("Bridge configuration could not be loaded") from None
+        self._has_config_file = True
+        return config
+
+    def _file_config(self) -> BridgeConfig:
+        """Use current grants with the active settings for file tools."""
+
+        grants = self.task_config().grants
+        config = self._config.model_copy(update={"grants": grants})
+        try:
+            return config.validate_global_access()
+        except ValueError:
+            raise BridgeError("Project grants are incompatible with the active mode") from None
 
     @property
     def config(self) -> BridgeConfig:
@@ -89,61 +93,59 @@ class LocalGateway:
     async def bridge_status(self) -> JsonObject:
         """Return basic bridge status without leaking file contents."""
 
+        cfg = self.task_config()
+        options = self.tool_options(cfg)
         return {
             "status": "ok",
             "host": self._config.host,
             "port": self._config.port,
             "trust_mode": self._config.trust_mode,
             "tool_profile": self._config.tool_profile,
-            "grant_count": len(self._config.grants),
+            "grant_count": len(cfg.grants),
+            "global_read": self._config.global_read,
+            "conda_read_prefixes": [str(p) for p in self._config.conda_read_prefixes],
             "auth_required": True,
-            "codex_tasks_enabled": self._config.enable_codex_tasks,
-            "tools": self._visible_tool_names(),
+            "codex_tasks_enabled": options["enable_codex_tasks"],
+            "orca_tasks_enabled": options["enable_codex_tasks"] and cfg.orca_configured,
+            "codex_permissions": "local_project_settings",
+            "history_projects": self.history.projects,
+            "tools": sorted(visible_tool_names(**options)),
         }
 
-    def _visible_tool_names(self) -> list[str]:
-        if self._config.tool_profile == "delegate":
-            return [
-                "bridge_status",
-                *(
-                    [
-                        "codex_delegate",
-                        "codex_session_list",
-                        "codex_session_status",
-                    ]
-                    if self._config.enable_codex_tasks
-                    else []
-                ),
-            ]
-        return [
-            "bridge_status",
-            "set_bridge_mode",
-            "grant_path",
-            "revoke_grant",
-            "list_grants",
-            "search_files",
-            "read_file",
-            "write_file",
-            *(["codex_task_run"] if self._config.enable_codex_tasks else []),
-            *(
-                [
-                    "codex_delegate",
-                    "codex_session_start",
-                    "codex_session_continue",
-                    "codex_session_list",
-                    "codex_session_status",
-                ]
-                if self._config.enable_codex_tasks
-                else []
-            ),
-        ]
+    def directory_grants_enabled(self, config: BridgeConfig) -> bool:
+        return (
+            self._config.trust_mode == config.trust_mode == "restricted"
+            and self._config.tool_profile == config.tool_profile == "full"
+            and bool(config.directory_grant_roots)
+        )
+
+    def status_cards_enabled(self, config: BridgeConfig) -> bool:
+        return (
+            self.config.enable_codex_tasks
+            and config.enable_codex_tasks
+            and self.config.enable_status_cards
+            and config.enable_status_cards
+        )
+
+    def tool_options(self, config: BridgeConfig) -> dict:
+        return {
+            "enable_codex_tasks": self.config.enable_codex_tasks and config.enable_codex_tasks,
+            "tool_profile": self.config.tool_profile,
+            "history_enabled": bool(self.history.projects),
+            "local_grant_admin": self.config.global_read or config.global_read,
+            "orca_enabled": config.orca_configured,
+            "directory_grants_enabled": self.directory_grants_enabled(config),
+        }
 
     async def list_grants(self) -> JsonObject:
         """List configured grants."""
 
+        config = self._file_config()
         return {
-            "trust_mode": self._config.trust_mode,
-            "full_delegate": self._config.trust_mode == "full_delegate",
+            "trust_mode": config.trust_mode,
+            "full_delegate": config.trust_mode == "full_delegate",
+            "global_read": config.global_read,
+            "conda_read_prefixes": [str(p) for p in config.conda_read_prefixes],
             "grants": [
                 {
                     "name": grant.name,
@@ -152,17 +154,23 @@ class LocalGateway:
                     "write": grant.write,
                     "execute": grant.execute,
                 }
-                for grant in self._config.grants
+                for grant in config.grants
             ],
         }
+
+    def _require_local_grant_admin(self, config: BridgeConfig) -> None:
+        if self._config.global_read or config.global_read:
+            raise BridgeError(
+                "Project grants and trust mode are managed locally when global_read is enabled"
+            )
 
     async def set_bridge_mode(self, *, mode: TrustMode) -> JsonObject:
         """Set and persist the bridge trust mode."""
 
         if mode not in {"restricted", "full_delegate"}:
             raise BridgeError("mode must be restricted or full_delegate")
+        self._update_runtime_config(lambda config: config.model_copy(update={"trust_mode": mode}))
         self._config = self._config.model_copy(update={"trust_mode": mode})
-        self._save_runtime_config()
         return {
             "trust_mode": self._config.trust_mode,
             "full_delegate": self._config.trust_mode == "full_delegate",
@@ -173,54 +181,130 @@ class LocalGateway:
         *,
         path: str,
         name: str | None = None,
-        read: bool = True,
-        write: bool = False,
-        execute: bool = False,
+        read: bool | None = None,
+        write: bool | None = None,
+        execute: bool | None = None,
+        update_mode: Literal["replace", "merge"] = "replace",
     ) -> JsonObject:
-        """Grant a local path at runtime and persist the config."""
+        """Replace a grant, or update only the supplied permissions on its exact path."""
+        root = Path(path).expanduser().resolve()
 
-        self._config = add_grant(
-            self._config,
-            path=Path(path),
-            name=name,
-            read=read,
-            write=write,
-            execute=execute,
-        )
-        self._save_runtime_config()
-        grant = self._matching_grant(resolve_user_path(path))
-        if grant is None:
-            raise BridgeError(f"failed to persist grant: {path}")
+        def change(config: BridgeConfig) -> BridgeConfig:
+            grant = BridgeGrant(path=root)
+            if update_mode == "merge":
+                existing = config.grant_for(root)
+                if existing and existing.resolved_path == root:
+                    grant = existing.model_copy(update={"path": root})
+            fields = {"name": name, "read": read, "write": write, "execute": execute}
+            return config.with_grant(
+                grant.model_copy(update={k: v for k, v in fields.items() if v is not None})
+            )
+
+        _, config = self._update_runtime_config(change)
+        grant = config.grant_for(root)
         return {
-            "grant": {
-                "name": grant.name,
-                "path": str(grant.resolved_path),
-                "read": grant.read,
-                "write": grant.write,
-                "execute": grant.execute,
-            }
+            "grant": grant.model_dump(
+                mode="json", include={"path", "name", "read", "write", "execute"}
+            )
         }
 
     async def revoke_grant(self, *, path: str) -> JsonObject:
         """Remove a local path grant at runtime and persist the config."""
 
         resolved = resolve_user_path(path)
-        before = len(self._config.grants)
-        grants = [grant for grant in self._config.grants if grant.resolved_path != resolved]
-        self._config = self._config.model_copy(update={"grants": grants})
-        self._save_runtime_config()
-        return {"path": str(resolved), "removed": len(grants) < before}
+
+        def change(config: BridgeConfig) -> BridgeConfig:
+            grants = [grant for grant in config.grants if grant.resolved_path != resolved]
+            return config.model_copy(update={"grants": grants})
+
+        before, after = self._update_runtime_config(change)
+        return {"path": str(resolved), "removed": len(after.grants) < len(before.grants)}
+
+    async def grant_directory(
+        self,
+        *,
+        path: str,
+        write: bool = False,
+        execute: bool = False,
+    ) -> JsonObject:
+        """Apply an additive grant to an existing directory within the approved roots."""
+        return await asyncio.to_thread(self._grant_directory, path, write, execute)
+
+    def _grant_directory(self, path: str, write: bool, execute: bool) -> JsonObject:
+        try:
+            raw = Path(path).expanduser()
+        except RuntimeError:
+            raise BridgeError("Directory path is unavailable") from None
+        if not raw.is_absolute():
+            raise BridgeError("Supply an absolute directory path")
+        granted = None
+
+        def change(config: BridgeConfig) -> BridgeConfig:
+            nonlocal granted
+            if not self.directory_grants_enabled(config):
+                raise BridgeError("Directory grants are managed locally")
+            try:
+                root = raw.resolve(strict=True)
+            except (OSError, RuntimeError, ValueError):
+                raise BridgeError("Directory path is unavailable") from None
+            if not any(root.is_relative_to(base) for base in config.directory_grant_roots):
+                raise BridgeError("Directory is outside the approved grant roots")
+            state_paths = set(self.private_state_paths())
+            excluded = read_exclusions(config) | state_paths
+            if (
+                not root.is_dir()
+                or is_sensitive_path(root)
+                or any(part in {".git", ".codex", ".agents"} for part in root.parts)
+                or private_global_path(root, excluded)
+                or any(p.is_relative_to(root) for p in state_paths)
+            ):
+                raise BridgeError("This path cannot receive a directory grant")
+
+            existing = config.grant_for(root)
+            if existing and not existing.read:
+                raise BridgeError("The local policy denies access to this directory")
+            effective_write = write or bool(existing and existing.write)
+            effective_execute = execute or bool(existing and existing.execute)
+            if existing and existing.resolved_path == root:
+                grant = existing
+            else:
+                grant = BridgeGrant(path=root, name=root.name)
+            granted = grant.model_copy(
+                update={
+                    "path": root,
+                    "write": effective_write,
+                    "execute": effective_execute,
+                }
+            )
+            return config.with_grant(granted)
+
+        before, after = self._persist_runtime_config(change)
+        assert granted is not None
+        return {"grant": granted.model_dump(mode="json"), "changed": before.grants != after.grants}
 
     async def read_file(self, *, path: str, max_chars: int | None = None) -> JsonObject:
         """Read an approved UTF-8 file."""
 
-        resolved = self._authorize(path, read=True)
+        resolved = self._authorize(path, self._file_config(), read=True)
         limit = max_chars or self._config.max_file_chars
         if limit <= 0 or limit > self._config.max_file_chars:
             raise BridgeError(f"max_chars must be between 1 and {self._config.max_file_chars}")
         if not resolved.exists() or not resolved.is_file():
             raise BridgeError(f"file does not exist: {resolved}")
-        text = await asyncio.to_thread(resolved.read_text, encoding="utf-8", errors="replace")
+
+        def read_limited():
+            fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, encoding="utf-8", errors="replace") as stream:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise BridgeError("read_file requires a regular file")
+                fcntl.flock(fd, fcntl.LOCK_SH)
+                if Path("/proc/self/fd").is_dir():
+                    actual = Path(os.readlink(f"/proc/self/fd/{fd}"))
+                    if actual != resolved:
+                        raise BridgeError("File path changed during read")
+                return stream.read(limit + 1)
+
+        text = await asyncio.to_thread(read_limited)
         truncated = len(text) > limit
         return {
             "path": str(resolved),
@@ -240,13 +324,70 @@ class LocalGateway:
 
         if len(content) > self._config.max_write_chars:
             raise BridgeError(f"content exceeds max_write_chars={self._config.max_write_chars}")
-        resolved = self._authorize(path, write=True)
-        if create_parents:
-            await asyncio.to_thread(resolved.parent.mkdir, parents=True, exist_ok=True)
-        if not resolved.parent.exists():
-            raise BridgeError(f"parent directory does not exist: {resolved.parent}")
-        await asyncio.to_thread(resolved.write_text, content, encoding="utf-8")
+        config = self._file_config()
+        resolved = self._authorize(path, config, write=True)
+        if config.global_read:
+            grant = config.grant_for(resolved)
+            if grant is None or not grant.write or grant.path.expanduser() != grant.resolved_path:
+                raise BridgeError("A canonical project write grant is required")
+            await asyncio.to_thread(
+                self._write_in_grant,
+                grant.resolved_path,
+                resolved,
+                content,
+                create_parents,
+                single_link=True,
+            )
+        else:
+            if create_parents:
+                await asyncio.to_thread(resolved.parent.mkdir, parents=True, exist_ok=True)
+            if not resolved.parent.exists():
+                raise BridgeError(f"parent directory does not exist: {resolved.parent}")
+            await asyncio.to_thread(self._write_in_grant, resolved.parent, resolved, content, False)
         return {"path": str(resolved), "bytes": len(content.encode("utf-8"))}
+
+    @staticmethod
+    def _write_in_grant(root, path, content, create_parents, *, single_link=False):
+        """Pin directories before creating entries and verify the opened file before truncation."""
+        if not path.is_relative_to(root):
+            raise BridgeError("A file beneath the project write grant is required")
+        if path == root:
+            # An exact file grant authorizes this one entry in the existing parent.
+            root = path.parent
+        flags = os.O_DIRECTORY | os.O_NOFOLLOW
+        parent = os.open(root, flags)
+        try:
+            for component in path.parent.relative_to(root).parts:
+                if create_parents:
+                    with suppress(FileExistsError):
+                        os.mkdir(component, dir_fd=parent)
+                child = os.open(component, flags, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            if not os.path.samestat(os.fstat(parent), path.parent.stat()):
+                raise BridgeError("Project directory changed during write")
+            fd = os.open(
+                path.name,
+                os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                0o666,
+                dir_fd=parent,
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                # Open without O_TRUNC so competing readers and writers finish first.
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise BridgeError("Write requires a regular file")
+                if single_link and info.st_nlink != 1:
+                    raise BridgeError("Write requires a regular project file with a single link")
+                if not os.path.samestat(info, path.stat(follow_symlinks=False)):
+                    raise BridgeError("Project file changed during write")
+                os.ftruncate(fd, 0)
+                stream.write(content)
+        except OSError as exc:
+            raise BridgeError(f"Project file write failed: {exc.strerror}") from exc
+        finally:
+            os.close(parent)
 
     async def search_files(
         self,
@@ -263,13 +404,27 @@ class LocalGateway:
             raise BridgeError("max_results must be between 1 and 200")
         if shutil.which("rg") is None:
             raise BridgeError("ripgrep is required for search_files")
-        roots = [self._authorize(root, read=True)] if root else self._readable_roots()
+        config = self._file_config()
+        if (
+            not config.global_read
+            and root
+            and resolve_user_path(root) in config.conda_read_prefixes
+        ):
+            roots = [
+                self._authorize(str(p), config, read=True)
+                for p in conda_runtime_paths([resolve_user_path(root)])
+            ]
+        elif root:
+            roots = [self._authorize(root, config, read=True)]
+        else:
+            roots = [grant.resolved_path for grant in config.grants if grant.read]
         matches: list[JsonObject] = []
         for search_root in roots:
             if not search_root.exists():
                 continue
             matches.extend(
                 await self._run_rg(
+                    config=config,
                     query=query,
                     root=search_root,
                     remaining=max_results - len(matches),
@@ -279,436 +434,44 @@ class LocalGateway:
                 break
         return {"query": query, "matches": matches, "truncated": len(matches) >= max_results}
 
-    async def codex_session_start(
-        self,
-        *,
-        prompt: str,
-        cwd: str,
-        sandbox_mode: CodexSessionSandboxMode = "danger_full_access",
-        wait_timeout_s: float = 600.0,
-    ) -> JsonObject:
-        """Start a persisted local Codex session and return its bridge handle."""
-
-        if not self._config.enable_codex_tasks:
-            raise BridgeError(
-                "codex session tools are disabled; enable codex tasks in the bridge config"
-            )
-        if not prompt.strip():
-            raise BridgeError("prompt must not be empty")
-        resolved_cwd = self._authorize_codex_cwd(cwd, sandbox_mode)
-        output_path = self._new_output_path()
-        command = [
-            self._codex_path(),
-            "exec",
-            "--cd",
-            str(resolved_cwd),
-            "--skip-git-repo-check",
-            "--json",
-            "--output-last-message",
-            str(output_path),
-            *self._codex_permission_args(sandbox_mode),
-            prompt,
-        ]
-        return await self._finish_codex_session_run(
-            command=command,
-            output_path=output_path,
-            wait_timeout_s=wait_timeout_s,
-            prompt=prompt,
-            cwd=resolved_cwd,
-            existing_record=None,
-            sandbox_mode=sandbox_mode,
-        )
-
-    async def codex_delegate(
-        self,
-        *,
-        task: str | None = None,
-        prompt: str | None = None,
-        permission_level: DelegatePermissionLevel = "full_local",
-        target_paths: list[str] | None = None,
-        expected_result: str | None = None,
-        cwd: str | None = None,
-        bridge_session_id: str | None = None,
-        sandbox_mode: CodexSessionSandboxMode | None = None,
-        wait_timeout_s: float = 600.0,
-    ) -> JsonObject:
-        """Delegate one whole local task to Codex through a single MCP call."""
-
-        task_text = self._delegate_task_text(task=task, prompt=prompt)
-        if permission_level not in DELEGATE_PERMISSION_LEVELS:
-            raise BridgeError("permission_level must be a supported delegate permission level")
-        resolved_sandbox_mode = self._resolve_delegate_sandbox_mode(
-            permission_level=permission_level,
-            sandbox_mode=sandbox_mode,
-        )
-        normalized_paths = self._normalize_delegate_target_paths(target_paths)
-        effective_prompt = self._build_delegate_prompt(
-            task=task_text,
-            permission_level=permission_level,
-            target_paths=normalized_paths,
-            expected_result=expected_result,
-        )
-        if bridge_session_id:
-            result = await self.codex_session_continue(
-                prompt=effective_prompt,
-                bridge_session_id=bridge_session_id,
-                sandbox_mode=resolved_sandbox_mode,
-                wait_timeout_s=wait_timeout_s,
-            )
-            result["delegation_mode"] = "continue"
-        else:
-            result = await self.codex_session_start(
-                prompt=effective_prompt,
-                cwd=cwd or str(Path.home()),
-                sandbox_mode=resolved_sandbox_mode,
-                wait_timeout_s=wait_timeout_s,
-            )
-            result["delegation_mode"] = "start"
-        result["permission_level"] = permission_level
-        result["target_paths"] = normalized_paths
-        return result
-
-    def _delegate_task_text(self, *, task: str | None, prompt: str | None) -> str:
-        raw_task = task if task is not None else prompt
-        if raw_task is None or not raw_task.strip():
-            raise BridgeError("task must not be empty")
-        return raw_task.strip()
-
-    def _normalize_delegate_target_paths(self, target_paths: list[str] | None) -> list[str]:
-        if target_paths is None:
-            return []
-        normalized: list[str] = []
-        for raw_path in target_paths:
-            if not raw_path.strip():
-                raise BridgeError("target_paths must not contain empty paths")
-            normalized.append(str(resolve_user_path(raw_path)))
-        return normalized
-
-    def _resolve_delegate_sandbox_mode(
-        self,
-        *,
-        permission_level: DelegatePermissionLevel,
-        sandbox_mode: CodexSessionSandboxMode | None,
-    ) -> CodexSessionSandboxMode:
-        default_sandbox = DELEGATE_DEFAULT_SANDBOX[permission_level]
-        if sandbox_mode is None:
-            return default_sandbox
-        if sandbox_mode not in SANDBOX_RANK:
-            raise BridgeError(
-                "sandbox_mode must be read_only, workspace_write, or danger_full_access"
-            )
-        if SANDBOX_RANK[sandbox_mode] > SANDBOX_RANK[default_sandbox]:
-            raise BridgeError(
-                f"sandbox_mode={sandbox_mode} exceeds permission_level={permission_level}"
-            )
-        return sandbox_mode
-
-    def _build_delegate_prompt(
-        self,
-        *,
-        task: str,
-        permission_level: DelegatePermissionLevel,
-        target_paths: list[str],
-        expected_result: str | None,
-    ) -> str:
-        path_block = (
-            "\n".join(f"- {path}" for path in target_paths)
-            if target_paths
-            else "Not specified by ChatGPT."
-        )
-        result_block = (
-            expected_result.strip()
-            if expected_result and expected_result.strip()
-            else ("Complete the delegated task and report the outcome.")
-        )
-        return "\n\n".join(
-            [
-                "You are local Codex executing a task delegated from ChatGPT web.",
-                "Act as the local device agent for this machine.",
-                f"Permission level: {permission_level}",
-                f"Target paths:\n{path_block}",
-                f"Expected result:\n{result_block}",
-                f"Task:\n{task}",
-                (
-                    "When finished, summarize the actual local actions taken, changed files "
-                    "or apps touched, commands or checks run, and any exact blocker if the task "
-                    "could not be completed."
-                ),
-            ]
-        )
-
-    async def codex_session_continue(
-        self,
-        *,
-        prompt: str,
-        bridge_session_id: str = "latest",
-        sandbox_mode: CodexSessionSandboxMode = "danger_full_access",
-        wait_timeout_s: float = 600.0,
-    ) -> JsonObject:
-        """Continue a persisted local Codex session."""
-
-        if not self._config.enable_codex_tasks:
-            raise BridgeError(
-                "codex session tools are disabled; enable codex tasks in the bridge config"
-            )
-        if not prompt.strip():
-            raise BridgeError("prompt must not be empty")
-        try:
-            record = self._session_store.resolve(bridge_session_id)
-        except KeyError as exc:
-            raise BridgeError(str(exc)) from exc
-        if not record.codex_session_id:
-            raise BridgeError(f"record has no Codex session id: {record.bridge_session_id}")
-        resolved_cwd = self._authorize_codex_cwd(record.cwd, sandbox_mode)
-        output_path = self._new_output_path()
-        command = [
-            self._codex_path(),
-            "exec",
-            "resume",
-            "--skip-git-repo-check",
-            "--json",
-            "--output-last-message",
-            str(output_path),
-            *self._codex_resume_permission_args(sandbox_mode),
-            record.codex_session_id,
-            prompt,
-        ]
-        return await self._finish_codex_session_run(
-            command=command,
-            output_path=output_path,
-            wait_timeout_s=wait_timeout_s,
-            prompt=prompt,
-            cwd=resolved_cwd,
-            existing_record=record,
-            sandbox_mode=sandbox_mode,
-        )
-
-    async def codex_session_list(self) -> JsonObject:
-        """List Codex sessions known to the bridge."""
-
-        return {
-            "sessions": [record.model_dump(mode="json") for record in self._session_store.list()]
-        }
-
-    async def codex_session_status(self, *, bridge_session_id: str = "latest") -> JsonObject:
-        """Return one Codex session record."""
-
-        try:
-            record = self._session_store.resolve(bridge_session_id)
-        except KeyError as exc:
-            raise BridgeError(str(exc)) from exc
-        return {"session": record.model_dump(mode="json")}
-
-    async def codex_task_run(
-        self,
-        *,
-        prompt: str,
-        cwd: str,
-        sandbox_mode: SandboxMode = "read_only",
-        wait_timeout_s: float = 120.0,
-    ) -> JsonObject:
-        """Run a bounded local Codex task in an approved executable directory."""
-
-        if not self._config.enable_codex_tasks:
-            raise BridgeError(
-                "codex_task_run is disabled; enable it explicitly in the bridge config"
-            )
-        if not prompt.strip():
-            raise BridgeError("prompt must not be empty")
-        if sandbox_mode not in {"read_only", "workspace_write"}:
-            raise BridgeError("sandbox_mode must be read_only or workspace_write")
-        resolved_cwd = self._authorize(cwd, read=True, execute=True)
-        if sandbox_mode == "workspace_write":
-            self._authorize(str(resolved_cwd), write=True)
-        codex_path = shutil.which("codex")
-        if codex_path is None:
-            raise BridgeError("codex CLI was not found on PATH")
-        with tempfile.NamedTemporaryFile(
-            prefix="codex-chatgpt-bridge-",
-            suffix=".txt",
-            delete=False,
-        ) as handle:
-            output_path = Path(handle.name)
-        sandbox = "workspace-write" if sandbox_mode == "workspace_write" else "read-only"
-        command = [
-            codex_path,
-            "exec",
-            "--cd",
-            str(resolved_cwd),
-            "--sandbox",
-            sandbox,
-            "--output-last-message",
-            str(output_path),
-            prompt,
-        ]
-        process = await asyncio.create_subprocess_exec(
-            *command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                process.communicate(),
-                timeout=wait_timeout_s,
-            )
-        except TimeoutError as exc:
-            process.kill()
-            await process.communicate()
-            await asyncio.to_thread(output_path.unlink, missing_ok=True)
-            raise BridgeError(f"codex task timed out after {wait_timeout_s} seconds") from exc
-        final_message = ""
-        if output_path.exists():
-            final_message = await asyncio.to_thread(
-                output_path.read_text,
-                encoding="utf-8",
-                errors="replace",
-            )
-            await asyncio.to_thread(output_path.unlink, missing_ok=True)
-        return {
-            "cwd": str(resolved_cwd),
-            "sandbox_mode": sandbox_mode,
-            "returncode": process.returncode,
-            "final_message": final_message,
-            "stdout_tail": stdout_bytes.decode("utf-8", errors="replace")[-8000:],
-            "stderr_tail": stderr_bytes.decode("utf-8", errors="replace")[-8000:],
-        }
-
-    def _authorize_codex_cwd(self, cwd: str, sandbox_mode: CodexSessionSandboxMode) -> Path:
-        if sandbox_mode not in {"read_only", "workspace_write", "danger_full_access"}:
-            raise BridgeError(
-                "sandbox_mode must be read_only, workspace_write, or danger_full_access"
-            )
-        resolved_cwd = self._authorize(cwd, read=True, execute=True)
-        if sandbox_mode in {"workspace_write", "danger_full_access"}:
-            self._authorize(str(resolved_cwd), write=True)
-        return resolved_cwd
-
-    def _codex_path(self) -> str:
-        codex_path = shutil.which("codex")
-        if codex_path is None:
-            raise BridgeError("codex CLI was not found on PATH")
-        return codex_path
-
-    def _codex_permission_args(self, sandbox_mode: CodexSessionSandboxMode) -> list[str]:
-        if sandbox_mode == "danger_full_access":
-            return ["--dangerously-bypass-approvals-and-sandbox"]
-        sandbox = "workspace-write" if sandbox_mode == "workspace_write" else "read-only"
-        return ["--sandbox", sandbox]
-
-    def _codex_resume_permission_args(self, sandbox_mode: CodexSessionSandboxMode) -> list[str]:
-        if sandbox_mode == "danger_full_access":
-            return ["--dangerously-bypass-approvals-and-sandbox"]
-        return []
-
-    def _new_output_path(self) -> Path:
-        with tempfile.NamedTemporaryFile(
-            prefix="codex-chatgpt-bridge-",
-            suffix=".txt",
-            delete=False,
-        ) as handle:
-            return Path(handle.name)
-
-    async def _finish_codex_session_run(
-        self,
-        *,
-        command: list[str],
-        output_path: Path,
-        wait_timeout_s: float,
-        prompt: str,
-        cwd: Path,
-        existing_record: CodexSessionRecord | None,
-        sandbox_mode: CodexSessionSandboxMode,
-    ) -> JsonObject:
-        returncode, stdout, stderr = await self._run_codex_command(
-            command,
-            output_path,
-            wait_timeout_s,
-            cwd,
-        )
-        final_message = ""
-        if output_path.exists():
-            final_message = await asyncio.to_thread(
-                output_path.read_text,
-                encoding="utf-8",
-                errors="replace",
-            )
-            await asyncio.to_thread(output_path.unlink, missing_ok=True)
-        now = datetime.now(UTC).isoformat()
-        codex_session_id = extract_codex_session_id(stdout)
-        if codex_session_id is None and existing_record is not None:
-            codex_session_id = existing_record.codex_session_id
-        bridge_session_id = (
-            existing_record.bridge_session_id if existing_record is not None else str(uuid4())
-        )
-        record = CodexSessionRecord(
-            bridge_session_id=bridge_session_id,
-            codex_session_id=codex_session_id,
-            cwd=str(cwd),
-            created_at=existing_record.created_at if existing_record is not None else now,
-            updated_at=now,
-            last_prompt=prompt,
-            last_final_message=final_message,
-            last_returncode=returncode,
-        )
-        self._session_store.upsert(record)
-        return {
-            "bridge_session_id": record.bridge_session_id,
-            "codex_session_id": record.codex_session_id,
-            "cwd": record.cwd,
-            "sandbox_mode": sandbox_mode,
-            "returncode": returncode,
-            "final_message": final_message,
-            "stdout_tail": stdout[-8000:],
-            "stderr_tail": stderr[-8000:],
-        }
-
-    async def _run_codex_command(
-        self,
-        command: list[str],
-        output_path: Path,
-        wait_timeout_s: float,
-        cwd: Path,
-    ) -> tuple[int, str, str]:
-        process = await asyncio.create_subprocess_exec(
-            *command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=str(cwd),
-        )
-        try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                process.communicate(),
-                timeout=wait_timeout_s,
-            )
-        except TimeoutError as exc:
-            process.kill()
-            await process.communicate()
-            await asyncio.to_thread(output_path.unlink, missing_ok=True)
-            raise BridgeError(f"codex session timed out after {wait_timeout_s} seconds") from exc
-        return (
-            process.returncode or 0,
-            stdout_bytes.decode("utf-8", errors="replace"),
-            stderr_bytes.decode("utf-8", errors="replace"),
-        )
-
-    def _readable_roots(self) -> list[Path]:
-        return [grant.resolved_path for grant in self._config.grants if grant.read]
-
     def _authorize(
         self,
         raw_path: str,
+        config: BridgeConfig,
         *,
         read: bool = False,
         write: bool = False,
         execute: bool = False,
     ) -> Path:
         resolved = resolve_user_path(raw_path)
-        if self._config.trust_mode == "full_delegate":
+        if config.trust_mode == "full_delegate":
             return resolved
+        if resolved.is_relative_to(
+            config_write_directory(self._config_path)
+        ) or resolved.is_relative_to(self.git_workflow_root):
+            raise BridgeError("Access to a protected Bridge path is denied")
+        if config.global_read:
+            excluded = read_exclusions(config) | set(self.private_state_paths())
+            if private_global_path(resolved, excluded):
+                raise BridgeError("Access to a protected host or Bridge path is denied")
+        if write and {".git", ".codex", ".agents"}.intersection(resolved.parts):
+            raise BridgeError("Direct writes to protected project metadata are denied")
         if is_sensitive_path(resolved):
             raise BridgeError(f"refusing sensitive-looking path: {resolved}")
-        grant = self._matching_grant(resolved)
+        grant = config.grant_for(resolved)
         if grant is None:
+            if (
+                read
+                and not (write or execute)
+                and (
+                    config.global_read
+                    or any(
+                        resolved.is_relative_to(p)
+                        for p in conda_runtime_paths(config.conda_read_prefixes)
+                    )
+                )
+            ):
+                return resolved
             raise BridgeError(f"path is not inside an approved grant: {resolved}")
         if read and not grant.read:
             raise BridgeError(f"read is not allowed for grant: {grant.resolved_path}")
@@ -718,59 +481,92 @@ class LocalGateway:
             raise BridgeError(f"execute is not allowed for grant: {grant.resolved_path}")
         return resolved
 
-    def _matching_grant(self, path: Path) -> BridgeGrant | None:
-        matches = [
-            grant for grant in self._config.grants if is_relative_to(path, grant.resolved_path)
-        ]
-        if not matches:
-            return None
-        return max(matches, key=lambda grant: len(grant.resolved_path.parts))
+    def _update_runtime_config(
+        self, change: Callable[[BridgeConfig], BridgeConfig]
+    ) -> tuple[BridgeConfig, BridgeConfig]:
+        def checked_change(config: BridgeConfig) -> BridgeConfig:
+            self._require_local_grant_admin(config)
+            return change(config)
 
-    def _save_runtime_config(self) -> None:
-        save_config(self._config, self._config_path)
+        return self._persist_runtime_config(checked_change)
 
-    async def _run_rg(self, *, query: str, root: Path, remaining: int) -> list[JsonObject]:
+    def _persist_runtime_config(
+        self, change: Callable[[BridgeConfig], BridgeConfig]
+    ) -> tuple[BridgeConfig, BridgeConfig]:
+        try:
+            before, after = update_config(
+                self._config_path, change, read=self._effective_task_config
+            )
+        except (OSError, ValueError):
+            raise BridgeError("Bridge configuration could not be updated") from None
+        self._has_config_file = True
+        self._config = self._config.model_copy(update={"grants": after.grants})
+        return before, after
+
+    async def _run_rg(
+        self, *, config: BridgeConfig, query: str, root: Path, remaining: int
+    ) -> list[JsonObject]:
         command = [
             "rg",
+            "--no-config",
+            "--no-follow",
+            "--with-filename",
+            "--null",
             "--line-number",
             "--column",
             "--no-heading",
             "--color",
             "never",
-            "--glob",
-            "!.git/**",
-            "--glob",
-            "!.venv/**",
-            "--glob",
-            "!node_modules/**",
-            query,
-            str(root),
+            "--max-columns",
+            "600",
+            "--max-columns-preview",
         ]
+        for name in (".git", ".venv", "node_modules"):
+            command.extend(["--glob", f"!{name}/**"])
+        if config.global_read:
+            private = read_exclusions(config) | set(self.private_state_paths())
+            private.update(g.resolved_path for g in config.grants if not g.read)
+            private.update(Path(pattern).expanduser() for pattern in PRIVATE_GLOBS)
+            for path in private:
+                if path.is_relative_to(root) and path != root:
+                    rel = path.relative_to(root)
+                    command.extend(["--glob", f"!/{rel}", "--glob", f"!/{rel}/**"])
+        command.extend(["-e", query, "--", str(root)])
         process = await asyncio.create_subprocess_exec(
             *command,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
         )
-        stdout_bytes, stderr_bytes = await process.communicate()
-        if process.returncode not in {0, 1}:
-            raise BridgeError(stderr_bytes.decode("utf-8", errors="replace")[-2000:])
-        matches: list[JsonObject] = []
-        for line in stdout_bytes.decode("utf-8", errors="replace").splitlines():
-            if len(matches) >= remaining:
-                break
-            parts = line.split(":", 3)
-            if len(parts) != 4:
-                continue
-            path, line_no, column, text = parts
-            candidate = Path(path).resolve(strict=False)
-            if is_sensitive_path(candidate):
-                continue
-            matches.append(
-                {
-                    "path": str(candidate),
-                    "line": int(line_no),
-                    "column": int(column),
-                    "text": text[:500],
-                }
-            )
-        return matches
+        matches = []
+        try:
+            while len(matches) < remaining:
+                try:
+                    filename = await process.stdout.readuntil(b"\0")
+                except asyncio.IncompleteReadError:
+                    break
+                line = await process.stdout.readline()
+                parts = line.rstrip(b"\n").split(b":", 2)
+                if len(parts) != 3 or not parts[0].isdigit() or not parts[1].isdigit():
+                    continue
+                try:
+                    path = self._authorize(os.fsdecode(filename[:-1]), config, read=True)
+                except (BridgeError, OSError):
+                    continue
+                if is_sensitive_path(path):
+                    continue
+                matches.append(
+                    {
+                        "path": str(path),
+                        "line": int(parts[0]),
+                        "column": int(parts[1]),
+                        "text": parts[2].decode(errors="replace")[:500],
+                    }
+                )
+            if len(matches) < remaining and await process.wait() not in {0, 1} and not matches:
+                raise BridgeError("ripgrep could not complete the search")
+            return matches
+        finally:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                await process.communicate()
