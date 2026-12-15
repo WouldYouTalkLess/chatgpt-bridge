@@ -31,10 +31,7 @@ PRIVATE_LINE = re.compile(
     r"\b[A-Z_][A-Z_0-9]+[ \t]*=|-----BEGIN .*?KEY-----)",
 )
 TASK_FIELDS = """
-    t.id, t.scope, s.scope AS session_scope, s.legacy, t.prompt,
-    (SELECT json_extract(e.data, '$.title') FROM events e
-     WHERE e.task=t.id AND e.kind='task.metadata' AND json_valid(e.data)
-     ORDER BY e.seq DESC LIMIT 1) AS title
+    t.id, t.scope, s.scope AS session_scope, s.legacy, t.prompt, NULL AS summary
 """
 TASK_FINISHED = f"""coalesce(a.finished,
     CASE WHEN t.state IN ({",".join("?" for _ in TERMINAL)}) THEN t.updated END)"""
@@ -44,15 +41,22 @@ TASKS = f"""
     LEFT JOIN attempts a ON a.id=t.attempt
     WHERE s.owner=? ORDER BY t.updated DESC, t.seq DESC
 """
+JOB_ACTIVITY = """max(j.created, coalesce(j.started,j.created), coalesce(j.finished,j.created),
+                      coalesce(j.log_updated,j.created))"""
 JOBS = f"""
     SELECT {TASK_FIELDS}, j.id AS job_id, j.state, j.finished,
            t.state AS task_state, t.updated AS task_activity, {TASK_FINISHED} AS task_finished,
-           max(j.created, coalesce(j.started,j.created), coalesce(j.finished,j.created),
-               coalesce(j.log_updated,j.created)) AS activity
+           {JOB_ACTIVITY} AS activity
     FROM project_jobs j JOIN tasks t ON t.id=j.task AND t.session=j.session
     JOIN sessions s ON s.id=j.session
     LEFT JOIN attempts a ON a.id=t.attempt
-    WHERE s.owner=? ORDER BY activity DESC, j.id DESC
+    WHERE s.owner=?
+"""
+DIRECT_JOBS = f"""
+    UNION ALL
+    SELECT NULL AS id, direct_scope, direct_scope AS session_scope, 0, NULL, summary,
+           j.id AS job_id, j.state, j.finished, NULL, NULL, NULL, {JOB_ACTIVITY} AS activity
+    FROM project_jobs j WHERE j.task IS NULL
 """
 
 
@@ -158,40 +162,57 @@ def monitor_overview(gateway, cfg):
             eligibility[raw] = scope
         return eligibility[raw]
 
-    def labels(row, scope):
-        if row["id"] not in task_labels:
+    def labels(db, row, scope):
+        key = row["id"] or row["job_id"]
+        if key not in task_labels:
             root = Path(scope["cwd"])
             grant = cfg.grant_for(root)
             project = short_title(grant.name if grant and grant.name else root.name, redact)
-            title = short_title(row["title"], redact) or short_title(row["prompt"], redact)
-            task_labels[row["id"]] = (title or f"Task {row['id'][:8]}", project)
-        return task_labels[row["id"]]
+            # Look up metadata once per visible task, even when it has many jobs.
+            title = row["summary"]
+            if row["id"]:
+                metadata = db.execute(
+                    "SELECT json_extract(data, '$.title') FROM events "
+                    "WHERE task=? AND kind='task.metadata' AND json_valid(data) "
+                    "ORDER BY seq DESC LIMIT 1",
+                    (row["id"],),
+                ).fetchone()
+                title = metadata[0] if metadata else None
+            title = short_title(title, redact) or short_title(row["prompt"], redact)
+            kind = "Task" if row["id"] else "Job"
+            task_labels[key] = (title or f"{kind} {key[:8]}", project)
+        return task_labels[key]
 
     def select(db, sql, params, states, *, jobs=False):
         active, recent, count, omitted = [], [], 0, False
         for row in db.execute(sql, params):
+            running = row["state"] in states
+            # Once truncation is confirmed, older finished rows cannot change the
+            # snapshot. Still authorize every active row for the exact count.
+            if not running and omitted and len(recent) >= VISIBLE_PER_STATE:
+                continue
             scope, session = allowed(row["scope"]), allowed(row["session_scope"])
             if scope is None or session is None:
                 continue
             if row["legacy"] == 2 and scope["cwd"] not in allowed_history:
                 continue
-            running = row["state"] in states
             dest = active if running else recent
             count += running
             if len(dest) >= VISIBLE_PER_STATE:
                 omitted = True
                 continue
-            title, project = labels(row, scope)
+            title, project = labels(db, row, scope)
             common = {"task_title": title, "project_name": project, "status": row["state"]}
             if jobs:
-                job_parents[row["id"]] = {
-                    **common,
-                    "task_id": row["id"],
-                    "status": row["task_state"],
-                    "last_activity_at": row["task_activity"],
-                    "finished_at": row["task_finished"],
-                    "jobs": [],
-                }
+                if row["id"] is not None:
+                    job_parents[row["id"]] = {
+                        **common,
+                        "task_id": row["id"],
+                        "status": row["task_state"],
+                        "last_activity_at": row["task_activity"],
+                        "finished_at": row["task_finished"],
+                        "jobs": [],
+                    }
                 dest.append(
                     {
                         **common,
@@ -225,8 +246,18 @@ def monitor_overview(gateway, cfg):
         active, recent, task_count, tasks_omitted = select(
             db, TASKS, (*TERMINAL, DEFAULT_OWNER), TASK_ACTIVE
         )
+        job_sql = JOBS
+        # The SSH fallback can read a ledger from before direct jobs existed.
+        if gateway.tool_options(cfg)["tool_profile"] == "full" and any(
+            r["name"] == "direct_scope" for r in db.execute("PRAGMA table_info(project_jobs)")
+        ):
+            job_sql += DIRECT_JOBS
         jobs, finished, job_count, jobs_omitted = select(
-            db, JOBS, (*TERMINAL, DEFAULT_OWNER), JOB_ACTIVE, jobs=True
+            db,
+            job_sql + " ORDER BY activity DESC, job_id DESC",
+            (*TERMINAL, DEFAULT_OWNER),
+            JOB_ACTIVE,
+            jobs=True,
         )
         known = {row["task_id"] for row in active + recent}
         parents = [row for key, row in job_parents.items() if key not in known]

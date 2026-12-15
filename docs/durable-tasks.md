@@ -146,7 +146,9 @@ codex-chatgpt-bridge --config /path/to/config.toml review APPROVAL_ID
 
 ## 长时间实验作业
 
-Linux 上，Codex 回合可使用项目作业工具提交长时间实验。独立的 systemd 用户服务调用本机 Codex App Server 的 `command/exec`，使用原项目目录和提交回合确认的权限配置。后台命令为非交互式，单次前台审批只对该回合有效。需要人工放行的步骤应在前台 Codex 回合执行。作业监督进程负责日志、截止时间和退出码。主机需要提供 systemd 用户管理器。监督进程继承 Bridge 的 Codex 配置目录、程序搜索路径和临时目录。实验需要的其他自定义环境变量应在用户服务环境或实验启动命令中配置。
+Linux 上，ChatGPT 可[直接提交命令](direct-tools.md)，通过 `project_job_list` 查询直接作业与委托作业。
+
+Codex 回合也可使用项目作业工具提交长时间实验。独立的 systemd 用户服务调用本机 Codex App Server 的 `command/exec`，使用原项目目录和提交回合确认的权限配置。由 Codex 回合提交的后台命令为非交互式，单次前台审批只对该回合有效。需要人工放行的步骤应在前台 Codex 回合执行。作业监督进程负责日志、截止时间和退出码。主机需要提供 systemd 用户管理器。监督进程继承 Bridge 的 Codex 配置目录、程序搜索路径和临时目录。实验需要的其他自定义环境变量应在用户服务环境或实验启动命令中配置。
 
 Worker 可以使用 `project_job_status`、`project_job_result`、`project_job_logs` 查询本会话的作业。保留 `job_id`，使用 `next_cursor` 增量读取日志，待 `ready=true` 后核对终态和退出码。
 

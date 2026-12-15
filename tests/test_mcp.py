@@ -497,6 +497,29 @@ def test_grant_path_merge_over_mcp_preserves_omitted_permissions(tmp_path):
     assert load_config(config_path).grants[0].write
 
 
+def test_chat_only_keeps_chrome_dispatch_and_direct_commands(tmp_path):
+    from codex_chatgpt_bridge import task_card
+
+    cfg = BridgeConfig(enable_status_cards=False, auth_token="fixture")
+    client = TestClient(create_app(LocalGateway(cfg, config_path=tmp_path / "config.toml")))
+
+    def rpc(method):
+        return client.post(
+            "/mcp",
+            headers={"Authorization": "Bearer fixture"},
+            json={"id": 1, "method": method},
+        ).json()["result"]
+
+    assert "resources" not in rpc("initialize")["capabilities"]
+    assert rpc("resources/list")["resources"] == []
+    tools = {tool["name"]: tool for tool in rpc("tools/list")["tools"]}
+    assert not task_card.TOOLS.keys() & tools.keys()
+    assert {"experiment_dispatch", "project_job_list", "command_run"} <= tools.keys()
+    assert "ui" not in tools["experiment_start"]["_meta"]
+    backend = tools["experiment_start"]["inputSchema"]["properties"]["review_backend"]
+    assert "chatgpt_chrome" in backend["enum"]
+
+
 @pytest.mark.parametrize("profile", ["full", "delegate"])
 def test_disabled_cards_return_text_status_and_reject_stale_clients(tmp_path, profile):
     from codex_chatgpt_bridge import task_card

@@ -5,7 +5,7 @@ This project is designed to be installed by Codex or another local coding agent.
 ## One-Line Prompt
 
 ```text
-Install https://github.com/dalomeve/codex-chatgpt-bridge on this computer.
+Install https://github.com/WouldYouTalkLess/chatgpt-bridge on this computer.
 ```
 
 If the user only says this one sentence, treat it as enough instruction to install the bridge safely. Do not require them to paste a longer setup prompt.
@@ -27,7 +27,7 @@ When acting as the installing agent, do not stop after the package and service a
 
 ## What The Agent Should Do
 
-1. Prefer direct install with `uv tool install git+https://github.com/dalomeve/codex-chatgpt-bridge.git` or `pipx install git+https://github.com/dalomeve/codex-chatgpt-bridge.git`.
+1. Prefer direct install with `uv tool install git+https://github.com/WouldYouTalkLess/chatgpt-bridge.git` or `pipx install git+https://github.com/WouldYouTalkLess/chatgpt-bridge.git`.
 2. Clone the repository only when the user wants local development, source edits, or the direct tool install fails.
 3. Use Python 3.11 or newer.
 4. Run `codex-chatgpt-bridge init`.

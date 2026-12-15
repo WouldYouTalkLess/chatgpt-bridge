@@ -213,7 +213,113 @@ class JobLogs(JobId):
     limit: int = Field(4000, ge=1, le=16000)
 
 
+class JobList(Inputs):
+    cwd: PathArg | None = None
+    active_only: bool = False
+    offset: int = Field(0, ge=0, le=2**53 - 1)
+    limit: int = Field(50, ge=1, le=100)
+
+
+class Command(Inputs):
+    cwd: PathArg
+    argv: list[str] = Field(min_length=1, max_length=128)
+    timeout_s: int = Field(15, ge=1, le=60)
+    idempotency_key: Key | None = None
+    summary: str | None = Field(None, min_length=1, max_length=200)
+
+
+class BackgroundCommand(Command):
+    idempotency_key: Key
+    timeout_s: int = Field(3600, ge=1, le=86400)
+    interactive: bool = False
+
+
+class Stdin(JobId):
+    text: str = Field("", max_length=8192)
+    close: bool = False
+
+
+class FilePath(Inputs):
+    path: PathArg
+
+
+class Directory(FilePath):
+    offset: int = Field(0, ge=0, le=2**53 - 1)
+    limit: int = Field(100, ge=1, le=200)
+
+
+class Artifacts(Directory):
+    pattern: str = Field("*", min_length=1, max_length=200)
+
+
+class Patch(FilePath):
+    old_text: str = Field(min_length=1, max_length=400000)
+    new_text: str = Field(max_length=400000)
+
+
+class Checkout(Inputs):
+    cwd: PathArg
+
+
+class Diff(Checkout):
+    path: PathArg | None = None
+    staged: bool = False
+    cursor: int = Field(0, ge=0, le=2**53 - 1)
+    limit: int = Field(8000, ge=1, le=16000)
+
+
+LOCAL_TOOLS = {
+    "list_directory": (Directory, "List directory", "Page readable entries in one directory."),
+    "file_stat": (FilePath, "Inspect a path", "Get type, size and modification time."),
+    "apply_patch": (
+        Patch,
+        "Edit one file",
+        "Replace one unique exact old_text in a readable, "
+        "writable UTF-8 file. Include context to disambiguate.",
+    ),
+    "artifact_list": (
+        Artifacts,
+        "List project artifacts",
+        "Recursively page readable files under path, filtered by filename glob, e.g. *.csv.",
+    ),
+    "git_status": (Checkout, "Git status", "List changes at an authorized checkout root."),
+    "git_diff": (
+        Diff,
+        "Git diff",
+        "Page tracked changes at a checkout root. Set staged for "
+        "index vs HEAD. Optional path is one relative file.",
+    ),
+    "system_status": (Inputs, "System status", "Inspect CPU, memory and disk usage."),
+    "gpu_status": (Inputs, "GPU status", "Inspect NVIDIA GPU load and memory if available."),
+}
+COMMAND_TOOLS = {
+    "command_run": (
+        Command,
+        "Run a short command",
+        "Run user-authorized argv in an absolute project cwd with local Codex permissions. "
+        "Wait for exit and redacted output. Reuse the key on retry.",
+    ),
+    "command_start": (
+        BackgroundCommand,
+        "Start a command",
+        "Run user-authorized argv in the background with local Codex permissions. "
+        "Reuse the key on retry. Poll project_job_status/logs/result. "
+        "Enable interactive for command_stdin.",
+    ),
+    "command_stdin": (
+        Stdin,
+        "Send command input",
+        "Wait for project_job_status.stdin_ready. Send exact text to an interactive direct job. "
+        "Include any newline. Set close to signal EOF. Do not send secrets.",
+    ),
+}
 TOOLS = {
+    "project_job_list": (
+        JobList,
+        "List jobs",
+        "Page recent authorized jobs, newest first. "
+        "Optionally filter by project cwd or active_only.",
+    ),
     "experiment_dispatch": (
         ExperimentDispatch,
         "Dispatch the next experiment task or close the run",
@@ -373,6 +479,8 @@ TOOLS = {
     ),
 }
 READ_ONLY = {
+    *(LOCAL_TOOLS.keys() - {"apply_patch"}),
+    "project_job_list",
     "experiment_status",
     "orca_task_output",
     "codex_task_diff",
@@ -400,7 +508,7 @@ def task_names(profile, orca_enabled=False):
     ]
 
 
-def definitions():
+def definitions(registry=TOOLS):
     result = [
         {
             "name": name,
@@ -412,6 +520,7 @@ def definitions():
                 "destructiveHint": name not in READ_ONLY,
                 "openWorldHint": name
                 in {
+                    *COMMAND_TOOLS,
                     "experiment_start",
                     "experiment_resume",
                     "experiment_dispatch",
@@ -424,7 +533,7 @@ def definitions():
                 },
             },
         }
-        for name, (model, title, description) in TOOLS.items()
+        for name, (model, title, description) in registry.items()
     ]
     for tool in result:
         if tool["name"] == "experiment_dispatch":
@@ -473,6 +582,9 @@ def visible_tool_names(
                 "write_file",
             }
         )
+        names.update(LOCAL_TOOLS)
+        if enable_codex_tasks:
+            names.update(COMMAND_TOOLS)
         if directory_grants_enabled:
             names.add("grant_directory")
     if enable_codex_tasks:

@@ -6,12 +6,12 @@ It is for people who want the ChatGPT web experience to act as the researcher, p
 
 This is an unofficial local-first bridge. It is not an OpenAI API wrapper, and it does not move your project into a remote sandbox.
 
-> New installations enable authenticated Codex delegation with local project settings. Direct MCP file tools start with an empty grant list.
+> The default full profile enables authenticated Codex delegation and direct commands on Linux. Both use local Codex permissions. The empty initial file grant list applies to file tools only.
 
 ## What It Can Do
 
 - Let ChatGPT web read and search approved local project folders through MCP tools.
-- Let ChatGPT web write files only inside explicitly writable grants.
+- Use `write_file` and `apply_patch` inside writable grants in restricted mode.
 - Let ChatGPT web ask local Codex to run project-scoped edits, shell commands, and tests.
 - Let users choose between a safer restricted mode and a powerful full delegate mode.
 - Help installers detect broken tunnels, stale ChatGPT app URLs, and unstable quick tunnels without printing secrets.
@@ -36,7 +36,7 @@ ChatGPT web model
 Ask Codex:
 
 ```text
-Install https://github.com/dalomeve/codex-chatgpt-bridge on this computer.
+Install https://github.com/WouldYouTalkLess/chatgpt-bridge on this computer.
 ```
 
 That should be enough. Codex should read this README and `docs/agent-install.md`, install the bridge, create a local config, start the service, ask which folders ChatGPT may access, and help create the ChatGPT MCP app/connector.
@@ -48,14 +48,14 @@ After installation, Codex should not stop at "installed." It should verify that 
 Use an isolated tool install:
 
 ```bash
-uv tool install git+https://github.com/dalomeve/codex-chatgpt-bridge.git
+uv tool install git+https://github.com/WouldYouTalkLess/chatgpt-bridge.git
 ```
 
 Or clone for local development:
 
 ```bash
-git clone https://github.com/dalomeve/codex-chatgpt-bridge.git
-cd codex-chatgpt-bridge
+git clone https://github.com/WouldYouTalkLess/chatgpt-bridge.git
+cd chatgpt-bridge
 python3.11 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
@@ -195,9 +195,17 @@ codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write
 
 `grant_path` manages a file or directory entry. Set `directory_grant_roots = ["/srv/projects"]` to expose `grant_directory` for existing directories within those roots. Directory grants add read access and may add write or execute. Orca uses execute grants. `global_read`, `global_read_exclude` and `conda_read_prefixes` control direct reads. Grant changes apply to subsequent calls. Setting `trust_mode = "full_delegate"` gives direct file tools broad access under the service account. Setting `tool_profile = "delegate"` presents the task-oriented tools to ChatGPT. History and Orca each have their own optional configuration. [Architecture and locking](docs/bridge-simplification.md)
 
-Set `enable_status_cards = false` in the server configuration for chat-only status updates. ChatGPT can still query tasks and experiments. When Codex requests a human approval, use `codex-chatgpt-bridge review APPROVAL_ID` on the execution host.
+### Direct project tools
+
+The full profile includes `list_directory`, `file_stat`, `artifact_list`, `apply_patch`, `git_status`, `git_diff`, `system_status` and `gpu_status`. Use `project_job_list` to find direct and delegated jobs.
+
+On Linux, authenticated clients with the default full profile and Codex tasks enabled can run commands in any existing absolute working directory accepted by local Codex. No project registration or Bridge file grant is required. Local Codex and the service account determine filesystem and network access. Switching to `tool_profile = "delegate"` hides the direct command and file tools. Setting `enable_codex_tasks = false` disables both direct commands and delegation. Arguments are stored locally. Keep credentials out of commands and input.
+
+Use `command_run` for a short argv invocation or `command_start` with a stable retry key for a systemd background job. For interactive jobs, set `interactive=true`, wait for `project_job_status.stdin_ready`, then send text or EOF via `command_stdin`. [Configuration and examples in Chinese](docs/direct-tools.md)
 
 ## Tools
+
+Set `enable_status_cards = false` to receive status updates in chat. For human approvals, run `codex-chatgpt-bridge review APPROVAL_ID` on the execution host.
 
 - `bridge_status`: check bridge health and available capabilities.
 - `set_bridge_mode`: switch between restricted grants and full delegate mode.
@@ -211,7 +219,7 @@ Set `enable_status_cards = false` in the server configuration for chat-only stat
 - `codex_task_run`: submit a prompt in the specified local project with the project’s native Codex settings.
 - `codex_delegate`: submit a project task and return its durable receipt.
 - `experiment_start`: explicitly opt into a local executor/reviewer workflow. Supply an absolute `cwd`, ordered `stages` with a `task` and `acceptance` for each, and a stable `idempotency_key`. The default permits one automatic rework per stage. Optionally set `max_reworks` and a timezone-qualified `deadline_at`. Set `executor_model` or `reviewer_model` to select a Codex model for that role throughout the experiment. Each omitted role uses the effective project default for its turn.
-- To let ChatGPT choose each task after reading the previous result, call `experiment_start` with `review_backend="chatgpt_chrome"`, `conversation_url` and `first_task`. The Mac relay posts a completion notification. ChatGPT calls `experiment_dispatch` to queue its next instruction, pause or finish. [Chrome relay setup](docs/chrome-relay.md)
+- For ChatGPT-directed experiments, call `experiment_start` with `review_backend="chatgpt_chrome"`, `conversation_url` and `first_task`. After the Mac relay reports completion, ChatGPT can use `experiment_dispatch` to continue, pause or finish. [Relay setup](docs/chrome-relay.md)
 - `experiment_status` and `experiment_stop`: use the returned `experiment_id` to inspect the workflow or stop future rounds. A running turn or job can finish. After a decision pause, `experiment_resume` accepts the displayed `current_task_id` as `after_task_id` and the user's instruction for one additional execution round.
 - `codex_session_start`: start a persistent local Codex session for project work.
 - `codex_session_continue`: continue a recorded local Codex session.
@@ -273,12 +281,12 @@ pytest
 
 这是一个非官方的 local-first 桥。它不是 OpenAI API 包装器，也不会把你的项目搬到远程沙盒里。
 
-> 新安装默认启用已认证的 Codex 委托，沿用本机项目设置。ChatGPT 直接调用文件工具时，初始授权列表为空。
+> 在 Linux 上，默认的 `full` 模式允许已认证客户端委托 Codex 和直接执行命令。两者沿用本机 Codex 权限。文件工具初始授权列表为空，命令不受该列表限制。
 
 ## 它能做什么
 
 - 让 ChatGPT 网页端通过 MCP 工具读取和搜索你授权的本地项目目录。
-- 只在你明确给了写权限的目录里写文件。
+- 在 restricted 模式下，用 `write_file` 和 `apply_patch` 修改已授权写入的文件。
 - 让 ChatGPT 网页端把项目修改、命令或测试任务交给本地 Codex。
 - 让用户在安全的 restricted 模式和强力的 full delegate 模式之间选择。
 - 帮安装者诊断坏掉的 tunnel、ChatGPT app 旧 URL、以及不稳定 quick tunnel，同时不打印 secret。
@@ -303,7 +311,7 @@ ChatGPT 网页端模型
 你可以直接对 Codex 说：
 
 ```text
-安装 https://github.com/dalomeve/codex-chatgpt-bridge 到这台电脑。
+安装 https://github.com/WouldYouTalkLess/chatgpt-bridge 到这台电脑。
 ```
 
 这一句话就应该够了。Codex 应该自己读取本 README 和 `docs/agent-install.md`，安装 bridge，创建本地配置，启动服务，询问哪些文件夹可以开放给 ChatGPT，并帮你创建 ChatGPT MCP app/connector。
@@ -315,14 +323,14 @@ ChatGPT 网页端模型
 用独立工具安装：
 
 ```bash
-uv tool install git+https://github.com/dalomeve/codex-chatgpt-bridge.git
+uv tool install git+https://github.com/WouldYouTalkLess/chatgpt-bridge.git
 ```
 
 或者克隆下来做本地开发：
 
 ```bash
-git clone https://github.com/dalomeve/codex-chatgpt-bridge.git
-cd codex-chatgpt-bridge
+git clone https://github.com/WouldYouTalkLess/chatgpt-bridge.git
+cd chatgpt-bridge
 python3.11 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
@@ -417,8 +425,6 @@ codex-chatgpt-bridge tunnel-doctor --url <connector-url> --log <tunnel-log>
 
 新建和续接委托默认使用 Codex 自动审核。本机显式指定的审核方和管理员要求优先。任务回执附带「实验状态」卡片，打开时会刷新委托、待审请求和后台作业。Codex 要求本人确认时，可在卡片查看操作，点击「允许一次」或「拒绝」。之后在原对话按任务号调用 `codex_task_status` 即可重新打开卡片。客户端不支持卡片时，也可在主机运行 `codex-chatgpt-bridge review APPROVAL_ID`。任务在原执行期限内等待。旧 Bridge 权限会话保留记录，切换到原生设置需新建委托。
 
-如需仅在对话中查看进度，在服务端配置中设置 `enable_status_cards = false`。ChatGPT 仍可查询任务、实验和作业。遇到需要本人审批的 Codex 操作，在执行主机使用 `codex-chatgpt-bridge review APPROVAL_ID`。
-
 ### ChatGPT 直接使用文件工具
 
 默认 `restricted` 模式下，ChatGPT 直接使用 `read_file`、`search_files` 或 `write_file` 时按文件授权访问。例如：
@@ -429,7 +435,15 @@ codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write
 
 `grant_path` 管理单个文件或目录条目。`directory_grant_roots = ["/srv/projects"]` 允许对话通过 `grant_directory` 给指定范围内已存在的目录追加授权，默认可读，可追加写入或执行。Orca 使用执行授权。`global_read`、`global_read_exclude` 与 `conda_read_prefixes` 调整直接读取范围。修改授权后，后续文件调用读取最新配置。`trust_mode = "full_delegate"` 可让文件工具使用服务账号的广泛访问权限。`tool_profile = "delegate"` 让 ChatGPT 使用面向任务的工具列表。历史查询与 Orca 各自按需启用。[架构与并发机制](docs/bridge-simplification.md)
 
+### 直接调用本机工具
+
+在 `full` 模式下可使用 `list_directory`、`file_stat`、`artifact_list`、`apply_patch`、`git_status`、`git_diff`、`system_status` 和 `gpu_status`。用 `project_job_list` 查找直接作业和委托作业。
+
+`command_run` 同步执行短命令，`command_start` 启动后台作业，`command_stdin` 向交互式作业发送输入。在 Linux 上，默认配置下只需提供已有目录的绝对路径和命令参数，无需登记项目或授予文件读写、执行权限。文件访问和网络范围由服务账号及本机 Codex 配置决定。需要隐藏直接命令工具时可切换到 `delegate` 模式。[调用示例、权限和使用限制](docs/direct-tools.md)
+
 ## 可用工具
+
+设置 `enable_status_cards = false` 后仍可在对话中查看任务和实验进度。需要本人审批时，在执行主机使用 `codex-chatgpt-bridge review APPROVAL_ID`。
 
 - `bridge_status`：查看 bridge 健康状态和可用能力。
 - `set_bridge_mode`：在 restricted 和 full delegate 之间切换。
@@ -442,8 +456,8 @@ codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write
 - `write_file`：写入可写授权目录内的文本文件。
 - `codex_task_run`：让本机 Codex 按项目的原生设置处理提示词。
 - `codex_delegate`：提交项目工作并返回可查询的持久回执。
-- `experiment_start` 用于明确要求按计划自动推进的实验。默认由执行与审查两个 Codex 协作。提供项目绝对路径、依次执行的阶段、每阶段的任务和验收标准，以及用于提交重试的稳定键。默认每阶段可自动返工一次，可指定次数和带时区的截止时间。用 `executor_model` 指定执行模型，用 `reviewer_model` 指定审查模型。只提供其中一个时，另一个角色在每一轮读取项目默认配置。例如，只传 `reviewer_model="gpt-6.2-astra"` 就能让 Astra 审查，执行模型仍由项目配置决定。
-- 若要由网页 ChatGPT 根据结果逐条派单，调用 `experiment_start`，传入 `review_backend="chatgpt_chrome"`、`conversation_url` 和 `first_task`。Mac 投递任务结束通知，ChatGPT 读取结果后用 `experiment_dispatch` 派发下一条、暂停或结束。[网页接续使用说明](docs/chrome-relay.md)
+- `experiment_start` 用于明确要求按阶段推进的实验。默认由两个 Codex 分别执行和审查。提供项目绝对路径、依次执行的阶段、每阶段的任务和验收标准，以及用于提交重试的稳定键。默认每阶段可自动返工一次，可指定次数和带时区的截止时间。用 `executor_model` 指定执行模型，用 `reviewer_model` 指定审查模型。只提供其中一个时，另一个角色在每一轮读取项目默认配置。例如，只传 `reviewer_model="gpt-6.2-astra"` 就能让 Astra 审查，执行模型仍由项目配置决定。
+- 若要由网页 ChatGPT 根据结果逐条派单，调用 `experiment_start` 时传入 `review_backend="chatgpt_chrome"`、`conversation_url` 和 `first_task`。Mac 投递任务结束通知后，ChatGPT 读取结果并用 `experiment_dispatch` 派发下一条任务、暂停或结束实验。[网页接续使用说明](docs/chrome-relay.md)
 - `experiment_status` 和 `experiment_stop` 接受实验编号，可查看进度或停止后续轮次。已经开始的回合和作业可以跑完。需要你决定时，在对话中给出指示，ChatGPT 可用 `experiment_resume` 和当前暂停的任务编号授权再执行一轮。
 - `codex_session_start`：启动一个可持续的本地 Codex session。
 - `codex_session_continue`：继续一个已记录的本地 Codex session。

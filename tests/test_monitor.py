@@ -132,6 +132,10 @@ def test_monitor_returns_only_currently_authorized_read_only_metadata(tmp_path, 
 
     with gateway.task_store.transaction() as db:
         db.execute(
+            "INSERT INTO events(task,at,kind,data) VALUES('task-1',?,'task.metadata',?)",
+            (stamp, canonical({"title": "实验指标"})),
+        )
+        db.execute(
             "INSERT INTO tasks(id,session,scope,prompt,state,created,updated,deadline,"
             "request,key_hash) SELECT 'newer-task',session,scope,'Newer task',state,"
             "created,?,deadline,request,'newer' "
@@ -143,6 +147,8 @@ def test_monitor_returns_only_currently_authorized_read_only_metadata(tmp_path, 
     assert [task["task_id"] for task in snapshot["tasks"]] == ["newer-task", "task-1"]
     assert snapshot["tasks"][1]["status"] == "succeeded"
     assert snapshot["active_jobs"][0]["parent_task_id"] == "task-1"
+    assert snapshot["tasks"][1]["task_title"] == "实验指标"
+    assert snapshot["active_jobs"][0]["task_title"] == "实验指标"
 
     # Revocation affects both tasks and their jobs on the next read.
     config.grants = []
@@ -155,6 +161,37 @@ def test_monitor_returns_only_currently_authorized_read_only_metadata(tmp_path, 
         assert json.loads(
             db.execute("SELECT argv FROM project_jobs WHERE id='job-1'").fetchone()[0]
         ) == ["private argv"]
+
+
+def test_monitor_skips_older_finished_jobs_but_counts_all_active_jobs(tmp_path, monkeypatch):
+    from codex_chatgpt_bridge.monitor import monitor_overview
+
+    cfg = BridgeConfig()
+    gateway = LocalGateway(cfg, config_path=tmp_path / "config.toml")
+    gateway.task_store.setup()
+    with gateway.task_store.transaction() as db:
+        for i, state in enumerate(["running", "queued", "failed", "succeeded", "succeeded"]):
+            scope = canonical({"cwd": str(tmp_path / str(i)), "permission_level": "native"})
+            db.execute(
+                "INSERT INTO project_jobs(id,key_hash,signature,argv,permissions,state,"
+                "created,deadline,direct_scope) VALUES(?,?,'test','[]','{}',?,?,60,?)",
+                (str(i), str(i), state, i, scope),
+            )
+
+    checked = []
+    check = gateway.check_scope
+
+    def track(scope, **kwargs):
+        checked.append(scope["cwd"])
+        return check(scope, **kwargs)
+
+    monkeypatch.setattr(gateway, "check_scope", track)
+    monkeypatch.setattr("codex_chatgpt_bridge.monitor.VISIBLE_PER_STATE", 1)
+    snapshot = monitor_overview(gateway, cfg)
+    assert snapshot["truncated"] and snapshot["active_jobs_count"] == 2
+    assert [row["job_id"] for row in snapshot["active_jobs"]] == ["1"]
+    assert [row["job_id"] for row in snapshot["recent_jobs"]] == ["4"]
+    assert str(tmp_path / "2") not in checked
 
 
 def test_stdio_uses_ledger_only_during_old_service_rollout(tmp_path, monkeypatch):

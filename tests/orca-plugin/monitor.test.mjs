@@ -30,6 +30,21 @@ test('legacy lists, missing parents, terminal parents with active jobs and stabl
   assert.equal(missing.children[0].id,'other');
   assert.match(snapshotText(s),/作业  运行中  A B · job-001  job:job-001/);
 });
+test('direct jobs stay independent of tasks and notify once on completion',()=>{
+  const job = {job_id:'direct-1',parent_task_id:null,task_title:'检查指标',project_name:'demo',
+    status:'running',updated_at:time(1)};
+  const tracker = new Completions();
+  const first = overview({snapshot_at:time(1),tasks:[],active_jobs:[job]});
+  assert.equal(first.tasks,0);
+  assert.equal(first.jobs,1);
+  assert.equal(first.rows[0].key,'job:direct-1');
+  assert.equal(first.rows[0].title,job.task_title);
+  assert.deepEqual(tracker.update(first),[]);
+  const done = {...job,status:'succeeded',finished_at:time(2)};
+  const last = overview({snapshot_at:time(3),tasks:[],recent_jobs:[done]});
+  assert.deepEqual(tracker.update(last).map(row=>row.key),['job:direct-1']);
+  assert.deepEqual(tracker.update({...last,at:time(4)}),[]);
+});
 test('quiet baseline, independent task/job transitions, unseen short jobs, clock and old Console fallback',()=>{
   const track = new Completions();
   assert.deepEqual(track.update(overview(raw(1))),[]);

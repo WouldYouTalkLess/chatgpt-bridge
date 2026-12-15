@@ -1,4 +1,4 @@
-"""Durable receipts for ordinary scoped project commands. Only a live Codex turn can submit."""
+"""Durable receipts for ordinary scoped project commands. Includes turn-owned and direct jobs."""
 
 import json
 import math
@@ -15,19 +15,70 @@ from pydantic import ValidationError
 
 from .job_mcp import SUMMARY_LIMIT
 from .task_policy import can_start_project_job
-from .task_store import TaskError, canonical, conflicts, digest, reconcile_jobs
+from .task_store import HELD_JOBS, TaskError, canonical, conflicts, digest, reconcile_jobs
 from .task_tools import JobId, JobLogs
 
 ACTIVE = ("queued", "running")
 LOG_LIMIT = 64 * 1024
 
 
+def input_directory(job_id):
+    return Path("/tmp") / ("bridge-job-tools-" + job_id)
+
+
 def iso(seconds):
     return datetime.fromtimestamp(seconds, UTC).isoformat() if seconds is not None else None
 
 
+def codex_settings(cfg, profile=None):
+    executable = shutil.which(cfg.codex_executable)
+    if not executable:
+        raise TaskError("Codex executable is unavailable")
+    return {"executable": str(Path(executable).resolve()), "permission_profile": profile}
+
+
+def validate_command(store, argv, key, timeout, summary):
+    if (
+        not isinstance(argv, list)
+        or not 1 <= len(argv) <= 128
+        or any(not isinstance(arg, str) or "\x00" in arg for arg in argv)
+        or not argv[0]
+        or len(canonical(argv).encode()) > 48000
+    ):
+        raise TaskError("Invalid command arguments")
+    if not isinstance(key, str) or not key.strip() or len(key) > 160:
+        raise TaskError("Provide a stable idempotency key of 1 to 160 characters")
+    if type(timeout) is not int or not 1 <= timeout <= 86400:
+        raise TaskError("timeout_s must be an integer between 1 and 86400")
+    if summary is None:
+        return None
+    if not isinstance(summary, str) or not summary.strip() or len(summary) > SUMMARY_LIMIT:
+        raise TaskError(f"Provide a job summary of 1 to {SUMMARY_LIMIT} characters")
+    return " ".join(store.redact(summary).split())[:SUMMARY_LIMIT]
+
+
+def check_capacity(db, owner, *, direct=False):
+    held = list(db.execute(HELD_JOBS))
+    if len(held) >= 2:
+        raise TaskError("Two local project jobs are already active")
+    if direct:
+        held.extend(
+            db.execute(
+                "SELECT session,scope FROM tasks WHERE state IN "
+                "('queued','starting','running','cancelling','interrupted')"
+            )
+        )
+    if any(conflicts(owner, other) for other in held):
+        raise TaskError("A local job or task already owns this project scope")
+
+
 def receipt(row):
+    extra = {}
+    if row["task"] is None:
+        scope = json.loads(row["direct_scope"])
+        extra = {"cwd": scope["cwd"], "interactive": scope["interactive"]}
     return {
+        **extra,
         "job_id": row["id"],
         "task_id": row["task"],
         "bridge_session_id": row["session"],
@@ -56,11 +107,18 @@ class ProjectJobs:
         self.gateway = gateway
         self.store = gateway.task_store
 
+    def direct_permissions(self, scope, *, inspect=False):
+        cfg = self.gateway.task_config()
+        options = self.gateway.tool_options(cfg)
+        if options["tool_profile"] != "full" or not options["enable_codex_tasks"]:
+            raise TaskError("Direct commands are unavailable")
+        if inspect:
+            return
+        self.gateway.check_scope(scope, config=cfg)
+        return codex_settings(cfg)
+
     def permissions(self, task):
         cfg = self.gateway.task_config()
-        executable = shutil.which(cfg.codex_executable)
-        if not executable:
-            raise TaskError("Codex executable is unavailable")
         self.gateway.check_execution(task)
         with self.store.transaction(False) as db:
             row = db.execute(
@@ -71,7 +129,7 @@ class ProjectJobs:
         profile = json.loads(row["data"]).get("permission_profile") if row else None
         if not row or (profile is not None and not isinstance(profile, str)):
             raise TaskError("Codex did not confirm settings for this experiment")
-        return {"executable": str(Path(executable).resolve()), "permission_profile": profile}
+        return codex_settings(cfg, profile)
 
     def launch(self, job_id, budget):
         unit = "codex-bridge-job-" + job_id
@@ -125,23 +183,7 @@ class ProjectJobs:
         }:
             raise TaskError("Unexpected project job arguments")
         argv, key, timeout = (args.get(k) for k in ("argv", "idempotency_key", "timeout_s"))
-        if (
-            not isinstance(argv, list)
-            or not 1 <= len(argv) <= 128
-            or any(not isinstance(s, str) or "\x00" in s for s in argv)
-            or not argv[0]
-            or len(canonical(argv).encode()) > 48000
-        ):
-            raise TaskError("Invalid background command arguments")
-        if not isinstance(key, str) or not key.strip() or len(key) > 160:
-            raise TaskError("Provide a stable idempotency key of 1 to 160 characters")
-        summary = args.get("summary")
-        if "summary" in args:
-            if not isinstance(summary, str) or not summary.strip() or len(summary) > SUMMARY_LIMIT:
-                raise TaskError(f"Provide a job summary of 1 to {SUMMARY_LIMIT} characters")
-            summary = " ".join(self.store.redact(summary).split())[:SUMMARY_LIMIT]
-        if type(timeout) is not int or not 1 <= timeout <= 86400:
-            raise TaskError("timeout_s must be an integer between 1 and 86400")
+        summary = validate_command(self.store, argv, key, timeout, args.get("summary"))
         cap = None
         if "deadline_at" in args:
             try:
@@ -195,19 +237,7 @@ class ProjectJobs:
                 deadline = min(deadline, experiment["deadline"])
             if deadline <= stamp:
                 raise TaskError("Original execution deadline has expired")
-            if (
-                db.execute(
-                    "SELECT count(*) FROM project_jobs WHERE state IN ('queued','running')"
-                ).fetchone()[0]
-                >= 2
-            ):
-                raise TaskError("Two local project jobs are already active")
-            running = db.execute(
-                "SELECT t.session,t.scope FROM project_jobs j JOIN tasks t ON j.task=t.id "
-                "WHERE j.state IN ('queued','running')"
-            )
-            if any(conflicts(task, other) for other in running):
-                raise TaskError("A local job already owns this project scope")
+            check_capacity(db, task)
             job_id = str(uuid4())
             db.execute(
                 """INSERT INTO project_jobs(id,task,session,key_hash,signature,argv,
@@ -229,8 +259,11 @@ class ProjectJobs:
             self.store.event(
                 db, task, "project_job_registered", {"job_id": job_id, "deadline_at": iso(deadline)}
             )
+        return self.dispatch(job_id, deadline - stamp)
+
+    def dispatch(self, job_id, budget):
         try:
-            self.launch(job_id, deadline - stamp)
+            self.launch(job_id, budget)
         except TaskError as exc:
             with self.store.transaction() as db:
                 db.execute(
@@ -240,6 +273,45 @@ class ProjectJobs:
                 )
         with self.store.transaction(False) as db:
             return receipt(lookup(db, job_id))
+
+    def inspect(self, db, row):
+        if row["task"] is None:
+            scope = json.loads(row["direct_scope"])
+            self.direct_permissions(scope, inspect=True)
+        else:
+            task = self.store.task(db, row["task"])
+            self.gateway.check_execution(task, inspect=True)
+            scope = json.loads(task["scope"])
+        return scope["cwd"]
+
+    def list_jobs(self, cwd, active_only, offset, limit):
+        self.store.setup()
+        root = str(Path(cwd).expanduser().resolve()) if cwd else None
+        jobs = []
+        with self.store.transaction() as db:
+            reconcile_jobs(db)
+        with self.store.transaction(False) as db:
+            rows = db.execute(
+                "SELECT id,task,session,state,summary,cancel,created,started,deadline,"
+                "finished,log_updated,exit_code,reason,direct_scope FROM project_jobs "
+                "WHERE (?=0 OR state IN ('queued','running')) ORDER BY created DESC,id DESC",
+                (active_only,),
+            )
+            seen = 0
+            for row in rows:
+                try:
+                    project = self.inspect(db, row)
+                except TaskError:
+                    continue
+                if root and project != root:
+                    continue
+                if seen < offset:
+                    seen += 1
+                elif len(jobs) == limit:
+                    return {"jobs": jobs, "next_offset": offset + limit}
+                else:
+                    jobs.append({**receipt(row), "cwd": project})
+        return {"jobs": jobs, "next_offset": None}
 
     def query_for_turn(self, bound_task, operation, args, expected_policy):
         """Read a job through the running worker's own server-side session binding."""
@@ -293,14 +365,26 @@ class ProjectJobs:
                     raise TaskError("Project job unavailable")
             else:
                 row = lookup(db, job_id)
-            task = self.store.task(db, row["task"])
-            self.gateway.check_execution(task, inspect=True)
+            self.inspect(db, row)
             reconcile_jobs(db, job_id if bound_task is not None else None)
             row = lookup(db, job_id)
             if operation == "cancel" and row["state"] in ACTIVE:
                 db.execute("UPDATE project_jobs SET cancel=1 WHERE id=?", (job_id,))
                 row = lookup(db, job_id)
             view = receipt(row)
+            if view.get("interactive"):
+                view["stdin_ready"] = (
+                    row["state"] == "running"
+                    and not row["cancel"]
+                    and (input_directory(job_id) / "input").is_socket()
+                )
+            if operation == "output":
+                return {
+                    **view,
+                    "ready": row["state"] not in ACTIVE,
+                    "output": row["log"],
+                    "truncated": bool(row["log_offset"]),
+                }
             if operation == "result":
                 return {
                     **view,
