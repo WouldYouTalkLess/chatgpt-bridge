@@ -203,6 +203,8 @@ On Linux, authenticated clients with the default full profile and Codex tasks en
 
 Use `command_run` for a short argv invocation or `command_start` with a stable retry key for a systemd background job. For interactive jobs, set `interactive=true`, wait for `project_job_status.stdin_ready`, then send text or EOF via `command_stdin`. [Configuration and examples in Chinese](docs/direct-tools.md)
 
+For explicitly enabled Linux projects, pass `execution_mode="gpu"` and `gpu_ids=[2]` to run an offline job on a selected NVIDIA GPU. This optional runner uses bubblewrap and a local project grant. Existing jobs default to Codex. [GPU setup](docs/gpu-jobs.md)
+
 ## Tools
 
 Set `enable_status_cards = false` to receive status updates in chat. For human approvals, run `codex-chatgpt-bridge review APPROVAL_ID` on the execution host.
@@ -440,6 +442,8 @@ codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write
 在 `full` 模式下可使用 `list_directory`、`file_stat`、`artifact_list`、`apply_patch`、`git_status`、`git_diff`、`system_status` 和 `gpu_status`。用 `project_job_list` 查找直接作业和委托作业。
 
 `command_run` 同步执行短命令，`command_start` 启动后台作业，`command_stdin` 向交互式作业发送输入。在 Linux 上，默认配置下只需提供已有目录的绝对路径和命令参数，无需登记项目或授予文件读写、执行权限。文件访问和网络范围由服务账号及本机 Codex 配置决定。需要隐藏直接命令工具时可切换到 `delegate` 模式。[调用示例、权限和使用限制](docs/direct-tools.md)
+
+Linux 可按项目启用 [GPU 作业](docs/gpu-jobs.md)。传入 `execution_mode="gpu"` 和 `gpu_ids=[2]`，即可在隔离环境中使用指定的 NVIDIA 显卡。省略这两个参数时继续使用原有 Codex 执行环境。
 
 ## 可用工具
 

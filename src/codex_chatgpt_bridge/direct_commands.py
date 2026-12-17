@@ -17,6 +17,7 @@ def register(gateway, command: Command):
     background = isinstance(command, BackgroundCommand)
     scope = {**native_scope(command.cwd), "interactive": background and command.interactive}
     permissions = gateway.project_jobs.direct_permissions(scope)
+    permissions = gateway.project_jobs.with_gpu(permissions, scope, command.gpu_ids)
     if background and not gateway._config_path.is_file():
         raise TaskError("Background execution requires a saved Bridge configuration")
     store = gateway.task_store
@@ -35,7 +36,9 @@ def register(gateway, command: Command):
             if prev["signature"] != signature:
                 raise TaskError("Job key already used for a different command, budget or scope")
             return receipt(prev), False
-        check_capacity(db, {"session": None, "scope": canonical(scope)}, direct=True)
+        check_capacity(
+            db, {"session": None, "scope": canonical(scope)}, direct=True, gpu_ids=command.gpu_ids
+        )
         job_id = str(uuid4())
         stamp = time.time()
         db.execute(

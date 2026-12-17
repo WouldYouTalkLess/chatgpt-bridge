@@ -2,6 +2,8 @@
 
 Linux 上使用默认配置即可调用 `command_run`、`command_start` 和 `command_stdin`。更新 Bridge 服务后刷新客户端的工具列表，用 `bridge_status` 确认三个接口都已出现。[12 个接口的源码审计和验证范围](direct-tools-audit.md)
 
+需要指定显卡时，请参阅 [GPU 作业](gpu-jobs.md)。下面的权限说明适用于默认的 `execution_mode="codex"`。
+
 ## 执行权限
 
 已认证的客户端传入已存在目录的绝对路径 `cwd` 和参数数组 `argv`。Bridge 在该目录启动本机 Codex App Server，通过 `command/exec` 执行命令。直接作业不创建会话或启动模型，也不传入额外的权限配置。文件系统和网络权限取决于服务账号、本机 Codex 配置及系统限制。后台作业沿用服务的 Codex 配置目录和 PATH，其他运行环境来自 systemd 用户服务，可能与登录终端不同。

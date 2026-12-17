@@ -130,7 +130,8 @@ def call(gateway, name, arguments):
         jobs = []
         for row in db.execute(
             "SELECT id,task,session,state,cancel,created,started,deadline,finished,"
-            "log_updated,exit_code,reason,summary,CASE WHEN summary IS NULL THEN substr(log,-600) "
+            "log_updated,exit_code,reason,summary,permissions,"
+            "CASE WHEN summary IS NULL THEN substr(log,-600) "
             "END AS output_tail FROM project_jobs WHERE task=? ORDER BY created",
             (task["id"],),
         ):

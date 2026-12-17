@@ -26,7 +26,8 @@ def latest_turn(db, eid, *, executor_only=False):
 def job_rows(db, task):
     return db.execute(
         "SELECT id,task,session,state,cancel,created,started,deadline,finished,"
-        "log_updated,exit_code,reason,summary FROM project_jobs WHERE task=? ORDER BY created,id",
+        "log_updated,exit_code,reason,summary,permissions "
+        "FROM project_jobs WHERE task=? ORDER BY created,id",
         (task,),
     ).fetchall()
 

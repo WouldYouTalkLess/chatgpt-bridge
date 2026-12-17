@@ -57,6 +57,9 @@ class BridgeConfig(BaseModel):
     )
     enable_codex_tasks: bool = True
     enable_status_cards: bool = True
+    gpu_projects: list[Path] = Field(default_factory=list)
+    gpu_runtime: Path | None = None
+    gpu_read_paths: list[Path] = Field(default_factory=list)
     conda_read_prefixes: list[Path] = Field(default_factory=list)
     history_projects: list[Path] = Field(default_factory=list)
     max_file_chars: int = 200_000

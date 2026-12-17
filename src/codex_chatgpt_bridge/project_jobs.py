@@ -13,10 +13,11 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from .gpu_jobs import gpu_policy
 from .job_mcp import SUMMARY_LIMIT
 from .task_policy import can_start_project_job
 from .task_store import HELD_JOBS, TaskError, canonical, conflicts, digest, reconcile_jobs
-from .task_tools import JobId, JobLogs
+from .task_tools import ExecutionMode, JobId, JobLogs
 
 ACTIVE = ("queued", "running")
 LOG_LIMIT = 64 * 1024
@@ -57,10 +58,17 @@ def validate_command(store, argv, key, timeout, summary):
     return " ".join(store.redact(summary).split())[:SUMMARY_LIMIT]
 
 
-def check_capacity(db, owner, *, direct=False):
+def check_capacity(db, owner, *, direct=False, gpu_ids=()):
     held = list(db.execute(HELD_JOBS))
     if len(held) >= 2:
         raise TaskError("Two local project jobs are already active")
+    if gpu_ids:
+        for row in db.execute(
+            "SELECT permissions FROM project_jobs WHERE state IN ('queued','running')"
+        ):
+            used = json.loads(row["permissions"]).get("gpu", {}).get("gpu_ids", [])
+            if set(gpu_ids).intersection(used):
+                raise TaskError("Another Bridge job already holds a requested GPU")
     if direct:
         held.extend(
             db.execute(
@@ -77,6 +85,8 @@ def receipt(row):
     if row["task"] is None:
         scope = json.loads(row["direct_scope"])
         extra = {"cwd": scope["cwd"], "interactive": scope["interactive"]}
+    if gpu := json.loads(row["permissions"]).get("gpu"):
+        extra.update(execution_mode="gpu", gpu_ids=gpu["gpu_ids"])
     return {
         **extra,
         "job_id": row["id"],
@@ -131,6 +141,19 @@ class ProjectJobs:
             raise TaskError("Codex did not confirm settings for this experiment")
         return codex_settings(cfg, profile)
 
+    def with_gpu(self, permissions, scope, ids):
+        if not ids:
+            return permissions
+        cfg = self.gateway.task_config()
+        profile = permissions.get("permission_profile")
+        if (
+            profile not in (None, ":workspace", ":read-only")
+            or self.gateway.tool_options(cfg)["tool_profile"] != "full"
+        ):
+            raise TaskError("GPU mode unavailable with this permission profile")
+        policy = gpu_policy(cfg, scope["cwd"], ids, read_only=profile == ":read-only")
+        return {**permissions, "gpu": policy}
+
     def launch(self, job_id, budget):
         unit = "codex-bridge-job-" + job_id
         # The user service manager can have a different PATH and Codex installation
@@ -180,9 +203,17 @@ class ProjectJobs:
             "idempotency_key",
             "timeout_s",
             "deadline_at",
+            "gpu_ids",
+            "execution_mode",
         }:
             raise TaskError("Unexpected project job arguments")
         argv, key, timeout = (args.get(k) for k in ("argv", "idempotency_key", "timeout_s"))
+        try:
+            mode = ExecutionMode.model_validate(
+                {k: args[k] for k in ("execution_mode", "gpu_ids") if k in args}
+            )
+        except ValidationError as exc:
+            raise TaskError("Invalid GPU execution mode or device IDs") from exc
         summary = validate_command(self.store, argv, key, timeout, args.get("summary"))
         cap = None
         if "deadline_at" in args:
@@ -204,6 +235,7 @@ class ProjectJobs:
             permissions = self.permissions(task)
             if permissions != expected_permissions:
                 raise TaskError("Project command permissions changed during the turn")
+            permissions = self.with_gpu(permissions, json.loads(task["scope"]), mode.gpu_ids)
             signature = digest(canonical([argv, timeout, cap, task["scope"], permissions]))
             hashed = digest(key)
             experiment = db.execute(
@@ -237,7 +269,7 @@ class ProjectJobs:
                 deadline = min(deadline, experiment["deadline"])
             if deadline <= stamp:
                 raise TaskError("Original execution deadline has expired")
-            check_capacity(db, task)
+            check_capacity(db, task, gpu_ids=mode.gpu_ids)
             job_id = str(uuid4())
             db.execute(
                 """INSERT INTO project_jobs(id,task,session,key_hash,signature,argv,
@@ -293,7 +325,7 @@ class ProjectJobs:
         with self.store.transaction(False) as db:
             rows = db.execute(
                 "SELECT id,task,session,state,summary,cancel,created,started,deadline,"
-                "finished,log_updated,exit_code,reason,direct_scope FROM project_jobs "
+                "finished,log_updated,exit_code,reason,direct_scope,permissions FROM project_jobs "
                 "WHERE (?=0 OR state IN ('queued','running')) ORDER BY created DESC,id DESC",
                 (active_only,),
             )

@@ -488,3 +488,30 @@ async def test_job_summary_survives_retries_and_card_refresh(site):
     )
     assert view["jobs"][0]["summary"] == first["summary"]
     assert "output_excerpt" not in view["jobs"][0]
+
+
+@pytest.mark.parametrize("profile", [":workspace", ":read-only"])
+async def test_gpu_turn_keeps_its_profile(tmp_path, monkeypatch, profile):
+    from codex_chatgpt_bridge import gpu_jobs
+
+    site = await ordinary_site(tmp_path, monkeypatch, profile=profile)
+    g, task, _ = site
+    monkeypatch.setattr(gpu_jobs, "BWRAP", "/bin/true")
+    monkeypatch.setattr(gpu_jobs.sys, "platform", "linux")
+    with pytest.raises(TaskError, match="enabled"):
+        start(site, execution_mode="gpu", gpu_ids=[2])
+    cfg = g.task_config()
+    cfg.gpu_projects = [tmp_path / "project"]
+    cfg.gpu_runtime = tmp_path / "runtime"
+    (cfg.gpu_runtime / "bin").mkdir(parents=True)
+    (cfg.gpu_runtime / "bin/python").touch()
+    save_config(cfg, g._config_path)
+    job = start(site, execution_mode="gpu", gpu_ids=[2])
+    assert job["task_id"] == task["id"] and job["gpu_ids"] == [2]
+    with g.task_store.transaction(False) as db:
+        record = db.execute(
+            "SELECT permissions FROM project_jobs WHERE id=?", (job["job_id"],)
+        ).fetchone()
+    assert json.loads(record["permissions"])["gpu"]["read_only"] == (profile == ":read-only")
+    with pytest.raises(TaskError, match="Invalid GPU"):
+        start(site, execution_mode="gpu", gpu_ids=[True])

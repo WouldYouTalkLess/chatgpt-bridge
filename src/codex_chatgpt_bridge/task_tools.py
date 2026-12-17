@@ -220,7 +220,26 @@ class JobList(Inputs):
     limit: int = Field(50, ge=1, le=100)
 
 
-class Command(Inputs):
+class ExecutionMode(Inputs):
+    execution_mode: Literal["codex", "gpu"] = Field(
+        "codex", description="Only use gpu for authorized GPU work in a GPU-enabled project."
+    )
+    gpu_ids: list[Annotated[int, Field(ge=0, le=65535)]] = Field(
+        default_factory=list,
+        max_length=32,
+        description="With gpu, specify distinct physical indices from gpu_status in CUDA order.",
+    )
+
+    @model_validator(mode="after")
+    def validate_devices(self):
+        if (self.execution_mode == "gpu") != bool(self.gpu_ids) or len(set(self.gpu_ids)) != len(
+            self.gpu_ids
+        ):
+            raise ValueError("GPU mode requires distinct gpu_ids; omit devices for codex mode")
+        return self
+
+
+class Command(ExecutionMode):
     cwd: PathArg
     argv: list[str] = Field(min_length=1, max_length=128)
     timeout_s: int = Field(15, ge=1, le=60)
@@ -296,13 +315,15 @@ COMMAND_TOOLS = {
     "command_run": (
         Command,
         "Run a short command",
-        "Run user-authorized argv in an absolute project cwd with local Codex permissions. "
+        "Run authorized argv in an absolute cwd. Defaults to Codex. Optional gpu uses an "
+        "offline GPU runner with explicit gpu_ids and a locally enabled project. "
         "Wait for exit and redacted output. Reuse the key on retry.",
     ),
     "command_start": (
         BackgroundCommand,
         "Start a command",
-        "Run user-authorized argv in the background with local Codex permissions. "
+        "Run authorized argv in the background. Defaults to Codex. Optional gpu uses the "
+        "offline GPU runner with explicit gpu_ids and a locally enabled project. "
         "Reuse the key on retry. Poll project_job_status/logs/result. "
         "Enable interactive for command_stdin.",
     ),

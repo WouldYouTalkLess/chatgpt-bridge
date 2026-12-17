@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .config import load_config
 from .gateway import LocalGateway
+from .gpu_jobs import spawn_gpu_command
 from .project_command import spawn_project_command
 from .project_jobs import LOG_LIMIT, input_directory, lookup
 from .task_mounts import MountTargets
@@ -112,6 +113,9 @@ async def supervise(gateway, job_id):
                 state, reason = "timed_out", "Original absolute job deadline reached"
                 break
             current = jobs.permissions(task) if task else jobs.direct_permissions(scope)
+            gpu = permissions.get("gpu")
+            if gpu:
+                current = jobs.with_gpu(current, scope, gpu["gpu_ids"])
             if current != permissions:
                 raise TaskError("Project permissions changed during the job")
             if proc is None:
@@ -124,8 +128,23 @@ async def supervise(gateway, job_id):
                     resources.callback(directory.rmdir)
                     resources.callback(socket.unlink, missing_ok=True)
                     options["input_socket"] = str(socket)
-                mounts.prepare({str(root): "write"})
-                proc = await spawn_project_command(root=root, argv=argv, **permissions, **options)
+                if gpu:
+                    if not gpu["read_only"]:
+                        mounts.prepare(
+                            {
+                                str(root): "write",
+                                **{
+                                    str(root / name): "deny"
+                                    for name in (".git", ".agents", ".codex", ".aws")
+                                },
+                            }
+                        )
+                    proc = await spawn_gpu_command(root, argv, gpu, resources, **options)
+                else:
+                    mounts.prepare({str(root): "write"})
+                    proc = await spawn_project_command(
+                        root=root, argv=argv, **permissions, **options
+                    )
                 drain = asyncio.create_task(JobOutput(store, job_id).drain(proc.stdout))
             if drain.done():
                 drain.result()

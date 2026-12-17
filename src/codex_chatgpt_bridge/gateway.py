@@ -109,6 +109,9 @@ class LocalGateway(LocalTools, TaskService):
             "codex_tasks_enabled": options["enable_codex_tasks"],
             "orca_tasks_enabled": options["enable_codex_tasks"] and cfg.orca_configured,
             "codex_permissions": "local_project_settings",
+            "gpu_execution_configured": bool(cfg.gpu_projects and cfg.gpu_runtime)
+            and options["enable_codex_tasks"]
+            and options["tool_profile"] == "full",
             "history_projects": self.history.projects,
             "tools": sorted(visible_tool_names(**options)),
         }
