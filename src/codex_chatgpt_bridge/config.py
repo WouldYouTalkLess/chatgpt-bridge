@@ -60,6 +60,7 @@ class BridgeConfig(BaseModel):
     gpu_projects: list[Path] = Field(default_factory=list)
     gpu_runtime: Path | None = None
     gpu_read_paths: list[Path] = Field(default_factory=list)
+    gpu_shared_reads: bool = False
     conda_read_prefixes: list[Path] = Field(default_factory=list)
     history_projects: list[Path] = Field(default_factory=list)
     max_file_chars: int = 200_000

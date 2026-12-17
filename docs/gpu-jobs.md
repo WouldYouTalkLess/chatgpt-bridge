@@ -18,7 +18,36 @@ write = true
 execute = true
 ```
 
-项目、环境和可选依赖均使用真实绝对路径。只启用可信项目。所有 GPU 项目共享同一运行环境和依赖清单。清单中的目录连同子目录都可读，避免包含凭据和服务套接字。根目录和依赖不能互相包含。清空 `gpu_projects` 可撤销授权，运行中的作业也会重新核验。部署后刷新客户端工具定义，确认两个命令的参数已更新。
+项目、环境和可选依赖均使用真实绝对路径。所有 GPU 项目共用默认解释器和依赖清单。当前项目与依赖目录不能互相包含。清空 `gpu_projects` 可撤销授权，运行中的作业也会重新核验。
+
+## 跨项目读取和多个环境
+
+0.12.0 增加了 `gpu_shared_reads`，默认关闭。启用时需要 `trust_mode = "restricted"` 和 `global_read = true`。后者还会扩大 Bridge 直接文件工具的读取范围。下面的配置让 vision 项目可以读取 simulation 项目和多个 Conda 环境。
+
+```toml
+global_read = true
+gpu_shared_reads = true
+gpu_projects = ["/srv/projects/vision"]
+gpu_runtime = "/opt/conda/envs/vision"
+gpu_read_paths = ["/opt/conda/envs", "/srv/models", "/srv/datasets"]
+global_read_exclude = ["/srv/datasets/private"]
+
+[[grants]]
+path = "/srv/projects/vision"
+read = true
+write = true
+execute = true
+
+[[grants]]
+path = "/srv/projects/simulation"
+read = true
+```
+
+- 只有显式列入 `gpu_projects` 且已有相应授权的项目能启动 GPU 作业。其他可读目录授权自动以只读方式挂载，即使原授权可写。
+- `gpu_read_paths` 挂载完整的可信目录或文件。新模型、数据集和环境自动可读，无需逐项登记。默认 `python` 使用 `gpu_runtime`。传 `argv=["/opt/conda/envs/other/bin/python", "train.py"]` 可运行另一个环境的解释器。这不会执行 Conda 激活脚本，依赖 `PATH` 或 `CONDA_PREFIX` 的程序应自行设置相应变量。
+- 保留 `global_read_exclude`、禁止读取的子授权、已登记 Conda 环境的令牌及状态排除项，并保护挂载根部的 Git 和凭据目录。共享树内的显式排除项应指向实际存在的路径。无法安全挂载时作业失败。
+- 程序可读到共享目录中的其他内容，包含嵌套文件和新增文件。服务不递归扫描或识别凭据。只共享可信目录，私密内容和服务套接字应放在共享范围之外。
+- 共享挂载或排除项变化时，受影响的运行中作业会停止。普通命令和显卡选择方式保持不变。
 
 ## 在 ChatGPT 中使用
 
@@ -42,6 +71,6 @@ execute = true
 
 ## 执行范围
 
-显式 GPU 模式是独立的本地执行策略。经授权的客户端可以执行指定项目中的任意程序。直接命令的项目目录可写，项目根部的 Git 和 Codex 等配置目录受保护。任务使用临时 HOME 和独立网络、进程、IPC 命名空间，仅读取所选运行环境、系统库、驱动信息和配置的依赖。不会继承宿主的令牌、代理或整个用户目录。将需要保留的输出写到项目内。程序如需其他权重或数据，请先在主机准备好，再单独配置只读路径。
+显式 GPU 模式是独立的本地执行策略。经授权的客户端可以执行指定项目中的任意程序。直接命令的项目目录可写，项目根部的 Git 和 Codex 等配置目录受保护。任务使用临时 HOME 和独立网络、进程、IPC 命名空间，可读取已授权的运行环境、只读目录、系统库和驱动信息。程序不继承宿主的环境变量和代理配置。将需要保留的输出写到项目内。
 
 策略控制设备节点和挂载范围，不提供 GPU 算力配额或对不可信多租户的硬件隔离。缺少授权、指定显卡或隔离支持时，作业会失败。Bridge 不会自动改用普通宿主命令。仅调用 `gpu_status` 可以查询主机状态，无法证明某个任务能访问显卡。

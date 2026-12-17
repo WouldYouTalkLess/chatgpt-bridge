@@ -502,6 +502,10 @@ async def test_gpu_turn_keeps_its_profile(tmp_path, monkeypatch, profile):
         start(site, execution_mode="gpu", gpu_ids=[2])
     cfg = g.task_config()
     cfg.gpu_projects = [tmp_path / "project"]
+    other = tmp_path / "other"
+    other.mkdir()
+    cfg.grants.append(BridgeGrant(path=other))
+    cfg.gpu_shared_reads = cfg.global_read = True
     cfg.gpu_runtime = tmp_path / "runtime"
     (cfg.gpu_runtime / "bin").mkdir(parents=True)
     (cfg.gpu_runtime / "bin/python").touch()
@@ -512,6 +516,8 @@ async def test_gpu_turn_keeps_its_profile(tmp_path, monkeypatch, profile):
         record = db.execute(
             "SELECT permissions FROM project_jobs WHERE id=?", (job["job_id"],)
         ).fetchone()
-    assert json.loads(record["permissions"])["gpu"]["read_only"] == (profile == ":read-only")
+    policy = json.loads(record["permissions"])["gpu"]
+    assert policy["read_only"] == (profile == ":read-only")
+    assert str(other) in policy["mounts"]
     with pytest.raises(TaskError, match="Invalid GPU"):
         start(site, execution_mode="gpu", gpu_ids=[True])
