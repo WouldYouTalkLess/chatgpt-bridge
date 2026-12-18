@@ -7,6 +7,26 @@ import sys
 from pathlib import Path
 
 
+def workspace_defaults(cwd, config, requirements):
+    """Keep explicit local and managed sandbox choices ahead of Bridge defaults."""
+    if any(
+        config.get(k) is not None
+        for k in ("default_permissions", "sandbox_mode", "sandbox_workspace_write")
+    ):
+        return None
+    if any(
+        (requirements or {}).get(k) is not None
+        for k in ("allowedPermissionProfiles", "allowedSandboxModes", "network")
+    ):
+        return None
+
+    # Only the current project's own directory. A worktree's .git file may
+    # name a private gitdir outside this workspace. Never grant that target.
+    git = Path(cwd) / ".git"
+    roots = [str(git)] if git.is_dir() and git.resolve() == git else []
+    return {"network_access": True, "writable_roots": roots}
+
+
 async def spawn_project_command(
     root,
     argv,
@@ -54,7 +74,7 @@ async def run(executable, profile, input_socket, argv):
         server.stdin.write(json.dumps(frame).encode() + b"\n")
 
     pending = {}
-    sequence = 2
+    sequence = 4
     lock = asyncio.Lock()
 
     async def write_input(reader, writer):
@@ -135,6 +155,27 @@ async def run(executable, profile, input_socket, argv):
         }
         if profile:
             params["permissionProfile"] = profile
+        else:
+            send(
+                {
+                    "id": 3,
+                    "method": "config/read",
+                    "params": {
+                        "cwd": params["cwd"],
+                        "includeLayers": False,
+                    },
+                }
+            )
+            config = (await reply(3))["config"]
+            send({"id": 4, "method": "configRequirements/read", "params": None})
+            requirements = (await reply(4)).get("requirements")
+            defaults = workspace_defaults(params["cwd"], config, requirements)
+            if defaults is not None:
+                params["sandboxPolicy"] = {
+                    "type": "workspaceWrite",
+                    "networkAccess": defaults["network_access"],
+                    "writableRoots": defaults["writable_roots"],
+                }
         if input_socket:
             params["streamStdin"] = True
         send({"id": 2, "method": "command/exec", "params": params})

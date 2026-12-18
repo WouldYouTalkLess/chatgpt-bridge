@@ -1,4 +1,5 @@
 import os
+import socket
 import subprocess
 import sys
 from contextlib import ExitStack
@@ -208,6 +209,8 @@ def test_shared_real_sandbox(enabled, tmp_path, monkeypatch, read_only):
     models.mkdir()
     cfg.gpu_runtime = cfg.gpu_runtime.rename(envs / "default")
     cfg.gpu_read_paths = [envs, models]
+    (a / ".git").mkdir()
+    (a / ".git/HEAD").write_text("fixture")
     (b / "results").write_text("ok")
     (b / ".git").mkdir()
     (b / ".git/config").write_text("private")
@@ -224,9 +227,11 @@ def test_shared_real_sandbox(enabled, tmp_path, monkeypatch, read_only):
     (envs / "alternate/assets/data").write_text("asset")
     assert gpu_jobs.gpu_policy(cfg, a, [0], read_only=read_only) == policy
     code = """
-import os, sys
+import os, socket, sys
 from pathlib import Path
 b, envs, models = map(Path, sys.argv[1:4])
+with socket.create_connection(('127.0.0.1', int(sys.argv[5])), timeout=3):
+    pass
 assert (b / 'results').read_text() == 'ok'
 assert (models / 'new.pt').read_text() == 'model'
 assert (envs / 'alternate/assets/data').read_text() == 'asset'
@@ -242,9 +247,19 @@ for path in [b, envs, models, Path('link')] + ([Path.cwd()] if sys.argv[4] == 'T
     raise AssertionError(path)
 if sys.argv[4] == 'False':
     Path('saved').touch()
+    Path('.git/ORIG_HEAD.lock').write_text('ref')
+else:
+    assert not os.access('.git', os.W_OK)
 """
     argv = ["/usr/bin/python3", "-IB", "-c", code, str(b), str(envs), str(models), str(read_only)]
     with ExitStack() as stack:
         cmd, env, fds = gpu_jobs.build_command(a, argv, policy, [], stack)
-        subprocess.run(cmd, env=env, pass_fds=fds, check=True, timeout=10)
+        assert "--unshare-net" not in cmd
+        assert "/etc/resolv.conf" in cmd and "/etc/ssl/certs" in cmd
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            cmd.append(str(listener.getsockname()[1]))
+            subprocess.run(cmd, env=env, pass_fds=fds, check=True, timeout=10)
     assert (a / "saved").exists() != read_only
+    assert (a / ".git/ORIG_HEAD.lock").exists() != read_only

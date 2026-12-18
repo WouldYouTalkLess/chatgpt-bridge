@@ -26,7 +26,7 @@ def definitions(*, query_only=False):
             "description": "Start a long foreground command in the ordinary scope. Returns "
             "job_id immediately. Reuse the same key within this session. Pass the authorized "
             "timeout_s and any shared absolute campaign deadline_at. Report job_id to the caller. "
-            "Use gpu only for authorized GPU work in a locally enabled project. It runs offline "
+            "Use gpu only for authorized GPU work in a locally enabled project. It runs "
             "with physical gpu_ids in CUDA order.",
             "inputSchema": {
                 "type": "object",

@@ -28,6 +28,10 @@ SYSTEM = (
     "/sys/module",
     "/sys/dev/char",
     "/sys/bus/cpu",
+    "/etc/hosts",
+    "/etc/resolv.conf",
+    "/etc/nsswitch.conf",
+    "/etc/ssl/certs",
     "/etc/ld.so.cache",
     "/etc/alternatives",
     "/etc/glvnd",
@@ -221,7 +225,6 @@ def build_command(root, argv, policy, devices, stack):
     args = [
         BWRAP,
         "--unshare-user",
-        "--unshare-net",
         "--unshare-pid",
         "--unshare-ipc",
         "--unshare-uts",
@@ -250,6 +253,8 @@ def build_command(root, argv, policy, devices, stack):
     for target in protected:
         if target.is_symlink() or (target.exists() and target.resolve() != target):
             raise TaskError("GPU protected mount must not follow a symlink")
+        if target == root / ".git" and target.is_dir() and not policy["read_only"]:
+            continue
         if target.is_dir():
             args += ["--tmpfs", str(target), "--remount-ro", str(target)]
         elif target.is_file():

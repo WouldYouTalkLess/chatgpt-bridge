@@ -333,3 +333,41 @@ async def test_durable_unfinished_review(project, state, reason, expected):
     assert [
         (e["status"], e["decision_source"]) for e in events if e["kind"] == "review_completed"
     ] == [(expected, "bridge")]
+
+
+@pytest.mark.skipif(not shutil.which("codex"), reason="requires native Codex")
+async def test_delegation_gets_network_and_current_git_by_default(project, monkeypatch):
+    root, cfg, path = project
+    home = root.parent / "codex-home"
+    home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    save_config(cfg, path)
+    gateway = LocalGateway(cfg, config_path=path)
+    worker = gateway.runtime.worker_factory()
+    rpc = worker.rpc
+    scope = native_scope(str(root))
+
+    class Verified(Exception):
+        pass
+
+    async def intercept(method, params, sink):
+        if method != "thread/start":
+            return await rpc(method, params, sink)
+        reply = await rpc(method, {**params, "ephemeral": True}, sink)
+        sandbox = reply["sandbox"]
+        assert sandbox["type"] == "workspaceWrite"
+        assert sandbox["networkAccess"] is True
+        assert sandbox["writableRoots"] == [str(root / ".git")]
+        raise Verified
+
+    monkeypatch.setattr(worker, "rpc", intercept)
+    sink = SimpleNamespace(
+        filesystem=lambda: gateway.check_scope(scope), process_started=lambda _: None
+    )
+    try:
+        async with asyncio.timeout(35):
+            with pytest.raises(Verified):
+                await worker.run({"scope": json.dumps(scope), "native": None}, sink)
+    finally:
+        await worker.stop()

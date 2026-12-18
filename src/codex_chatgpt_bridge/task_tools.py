@@ -315,15 +315,15 @@ COMMAND_TOOLS = {
     "command_run": (
         Command,
         "Run a short command",
-        "Run authorized argv in an absolute cwd. Defaults to Codex. Optional gpu uses an "
-        "offline GPU runner with explicit gpu_ids and a locally enabled project. "
+        "Run authorized argv in an absolute cwd. Defaults to Codex. Network and "
+        "project Git writes enabled by default. GPU needs explicit gpu_ids and local opt-in. "
         "Wait for exit and redacted output. Reuse the key on retry.",
     ),
     "command_start": (
         BackgroundCommand,
         "Start a command",
-        "Run authorized argv in the background. Defaults to Codex. Optional gpu uses the "
-        "offline GPU runner with explicit gpu_ids and a locally enabled project. "
+        "Run authorized argv in the background. Defaults to Codex. Network and "
+        "project Git writes enabled by default. GPU needs explicit gpu_ids and local opt-in. "
         "Reuse the key on retry. Poll project_job_status/logs/result. "
         "Enable interactive for command_stdin.",
     ),

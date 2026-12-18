@@ -1,7 +1,9 @@
 import asyncio
 import os
 import shutil
+import socket
 import sqlite3
+import subprocess
 
 import pytest
 
@@ -254,3 +256,53 @@ def test_http_default_direct_commands_require_auth_without_grants(direct):
     assert reply["exit_code"] == 0 and reply["output"] == str(project) + "\n"
     connector = client.post(f"/mcp/{g.config.connector_secret}", json=request).json()
     assert connector["result"]["structuredContent"] == reply
+
+
+def test_defaults_preserve_explicit_permissions_and_ignore_git_redirects(tmp_path):
+    from codex_chatgpt_bridge.project_command import workspace_defaults
+
+    git = tmp_path / ".git"
+    for selection in (
+        {"default_permissions": ":read-only"},
+        {"default_permissions": "custom"},
+        {"sandbox_mode": "read-only"},
+        {"sandbox_workspace_write": {"network_access": False}},
+    ):
+        assert workspace_defaults(tmp_path, selection, None) is None
+    for key in ("allowedSandboxModes", "allowedPermissionProfiles", "network"):
+        assert workspace_defaults(tmp_path, {}, {key: []}) is None
+    git.write_text("gitdir: /another/project")
+    assert workspace_defaults(tmp_path, {}, None)["writable_roots"] == []
+    git.unlink()
+    git.symlink_to(tmp_path.parent, target_is_directory=True)
+    assert workspace_defaults(tmp_path, {}, None)["writable_roots"] == []
+
+
+@pytest.mark.skipif(not shutil.which("codex"), reason="needs native Codex")
+async def test_direct_network_git_and_protected_directories(direct):
+    g, project = direct
+    (project.parent / "codex-home/config.toml").write_text("")
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    for name in (".codex", ".aws", ".agents"):
+        (project / name).mkdir()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        result = await g.command_run(
+            cwd=str(project),
+            argv=[
+                "/usr/bin/python3",
+                "-IB",
+                "-c",
+                """import os,socket,subprocess,sys
+with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=3):
+    pass
+assert not any(os.access(d,os.W_OK) for d in ['.aws','.agents','.codex'])
+subprocess.run(['git','-c','user.name=Test','-c','user.email=test@localhost',
+                'commit','--allow-empty','-qm','test'],check=True)
+subprocess.run(['git','update-ref','ORIG_HEAD','HEAD'],check=True)""",
+                str(listener.getsockname()[1]),
+            ],
+        )
+    assert result["exit_code"] == 0, result
+    assert (project / ".git/ORIG_HEAD").is_file()

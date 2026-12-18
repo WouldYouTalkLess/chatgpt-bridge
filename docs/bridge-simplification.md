@@ -19,7 +19,7 @@ ChatGPT 提交任务、给出验收条件、复核结果。Bridge 认证连接�
 | 用途 | 配置与行为 |
 | --- | --- |
 | 连接与 MCP | `host`、`port`、`auth_token`、`connector_secret` 管理监听与认证。`tool_profile` 选择 ChatGPT 可见的工具。 |
-| Codex 与任务 | 默认启动本机的 `codex`，可设置 `codex_executable`。需要关闭委托时使用 `enable_codex_tasks = false`。项目权限、网络和审批触发条件取自 Codex。委托默认选择 Codex 自动审核，尊重显式审核方与管理员要求。 |
+| Codex 与任务 | 默认启动本机的 `codex`，可设置 `codex_executable`。需要关闭委托时使用 `enable_codex_tasks = false`。默认允许联网和写入当前仓库的 `.git`。Codex 的显式沙箱设置和管理限制优先。委托默认选择 Codex 自动审核，尊重显式审核方与管理员要求。 |
 | 直接命令 | Linux 默认的 `full` 工具列表提供 [同步、后台和交互命令](direct-tools.md)。和原生委托共用 `enable_codex_tasks` 开关。直接作业由本机 Codex 加载默认权限，独立登记，无需文件授权或父任务。 |
 | 直接文件工具 | `trust_mode`、`grants` 和 `directory_grant_roots` 管理直接文件访问与目录授权。`global_read`、`global_read_exclude`、`conda_read_prefixes` 调整读取范围。`max_file_chars`、`max_write_chars` 控制单次传输量。 |
 | 历史查询 | `history_projects` 指定可查询、可显式导入的原生历史项目。新委托的进度与结果保存在 Bridge 自己的任务记录里。 |

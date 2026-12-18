@@ -135,7 +135,7 @@ async def supervise(gateway, job_id):
                                 str(root): "write",
                                 **{
                                     str(root / name): "deny"
-                                    for name in (".git", ".agents", ".codex", ".aws")
+                                    for name in (".agents", ".codex", ".aws")
                                 },
                             }
                         )

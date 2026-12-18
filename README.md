@@ -181,7 +181,7 @@ Keep the old transport available while legacy tasks are still running.
 
 ## Delegation and file access
 
-An authenticated `codex_delegate` call takes the existing project's absolute `cwd` and a `task`. Supply `expected_result` for review criteria and a stable `idempotency_key` for retries. The service starts the configured local Codex executable in that directory. Codex resolves filesystem access (including external data and `/tmp`), network, tools, and the approval policy using the service account's Codex configuration. Git uses the actual working tree and its native locks. A new Bridge installation enables delegation. An explicit `enable_codex_tasks = false` disables it.
+An authenticated `codex_delegate` call takes the existing project's absolute `cwd` and a `task`. Supply `expected_result` for review criteria and a stable `idempotency_key` for retries. The service starts the configured local Codex executable in that directory. Bridge defaults to workspace writes, network access and write access to the current project's `.git` directory. Explicit local sandbox settings and managed restrictions take precedence. Git uses the actual working tree and its native locks. A new Bridge installation enables delegation. An explicit `enable_codex_tasks = false` disables it.
 
 New and resumed delegations default to Codex Auto-review for eligible approval requests. Explicit local reviewer settings and administrator requirements take precedence. The experiment card on the task receipt refreshes while open. It shows the delegation and each background job separately. When Codex requests a human decision, inspect the operation in the card and click allow once or deny. Reopen it using `codex_task_status` and the task ID. On clients without card support, the host CLI accepts `codex-chatgpt-bridge review APPROVAL_ID`. The task waits for that decision within its execution deadline. Sessions created with a retired Bridge permission profile retain their recorded results. Start a fresh delegation to use the native settings.
 
@@ -199,11 +199,11 @@ codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write
 
 The full profile includes `list_directory`, `file_stat`, `artifact_list`, `apply_patch`, `git_status`, `git_diff`, `system_status` and `gpu_status`. Use `project_job_list` to find direct and delegated jobs.
 
-On Linux, authenticated clients with the default full profile and Codex tasks enabled can run commands in any existing absolute working directory accepted by local Codex. No project registration or Bridge file grant is required. Local Codex and the service account determine filesystem and network access. Switching to `tool_profile = "delegate"` hides the direct command and file tools. Setting `enable_codex_tasks = false` disables both direct commands and delegation. Arguments are stored locally. Keep credentials out of commands and input.
+On Linux, authenticated clients with the default full profile and Codex tasks enabled can run commands in any existing absolute working directory accepted by local Codex. No project registration or Bridge file grant is required. By default commands can use the network and write the current project's `.git` directory. Local sandbox overrides and managed restrictions still apply. Switching to `tool_profile = "delegate"` hides the direct command and file tools. Setting `enable_codex_tasks = false` disables both direct commands and delegation. Arguments are stored locally. Keep credentials out of commands and input.
 
 Use `command_run` for a short argv invocation or `command_start` with a stable retry key for a systemd background job. For interactive jobs, set `interactive=true`, wait for `project_job_status.stdin_ready`, then send text or EOF via `command_stdin`. [Configuration and examples in Chinese](docs/direct-tools.md)
 
-For explicitly enabled Linux projects, pass `execution_mode="gpu"` and `gpu_ids=[2]` to run an offline job on a selected NVIDIA GPU. This optional runner uses bubblewrap and a local project grant. Existing jobs default to Codex. With `gpu_shared_reads`, GPU jobs can read other granted projects and mount whole Conda, dataset and model directories read-only. [GPU setup](docs/gpu-jobs.md)
+For explicitly enabled Linux projects, pass `execution_mode="gpu"` and `gpu_ids=[2]` to run a job with network access on a selected NVIDIA GPU. This optional runner uses bubblewrap and a local project grant. Existing jobs default to Codex. With `gpu_shared_reads`, GPU jobs can read other granted projects and mount whole Conda, dataset and model directories read-only. [GPU setup](docs/gpu-jobs.md)
 
 ## Tools
 
@@ -441,7 +441,7 @@ codex-chatgpt-bridge grant ~/Projects/my-app --name my-app --write
 
 在 `full` 模式下可使用 `list_directory`、`file_stat`、`artifact_list`、`apply_patch`、`git_status`、`git_diff`、`system_status` 和 `gpu_status`。用 `project_job_list` 查找直接作业和委托作业。
 
-`command_run` 同步执行短命令，`command_start` 启动后台作业，`command_stdin` 向交互式作业发送输入。在 Linux 上，默认配置下只需提供已有目录的绝对路径和命令参数，无需登记项目或授予文件读写、执行权限。文件访问和网络范围由服务账号及本机 Codex 配置决定。需要隐藏直接命令工具时可切换到 `delegate` 模式。[调用示例、权限和使用限制](docs/direct-tools.md)
+`command_run` 同步执行短命令，`command_start` 启动后台作业，`command_stdin` 向交互式作业发送输入。在 Linux 上，默认配置下只需提供已有目录的绝对路径和命令参数，无需登记项目或授予文件读写、执行权限。普通任务和 GPU 作业默认可联网并能写入当前项目的 `.git` 目录。普通任务尊重显式的 Codex 沙箱配置与管理策略。需要隐藏直接命令工具时可切换到 `delegate` 模式。[调用示例、权限和使用限制](docs/direct-tools.md)
 
 Linux 可按项目启用 [GPU 作业](docs/gpu-jobs.md)。传入 `execution_mode="gpu"` 和 `gpu_ids=[2]`，即可在隔离环境中使用指定的 NVIDIA 显卡。省略这两个参数时继续使用原有 Codex 执行环境。启用 `gpu_shared_reads` 后，可只读访问其他已授权项目，整目录挂载 Conda 环境、数据集和模型。
 

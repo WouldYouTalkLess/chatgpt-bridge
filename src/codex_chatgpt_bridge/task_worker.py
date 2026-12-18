@@ -14,6 +14,7 @@ from uuid import UUID
 
 from . import task_approvals
 from .job_tools import ProjectTurn
+from .project_command import workspace_defaults
 from .task_mounts import PRIVATE_MOUNT_NAMES, MountTargets
 from .task_store import TaskError
 from .task_store import process_identity as process_identity
@@ -275,6 +276,11 @@ class AppWorker:
         # setting or managed restriction takes precedence over the Bridge default.
         reviewer = effective["config"].get("approvals_reviewer") or "auto_review"
         requirements = await self.rpc("configRequirements/read", None, sink)
+        defaults = workspace_defaults(
+            scope["cwd"], effective["config"], requirements.get("requirements")
+        )
+        if not reviewing and defaults is not None:
+            overrides.update(sandbox_mode="workspace-write", sandbox_workspace_write=defaults)
         allowed = (requirements.get("requirements") or {}).get("allowedApprovalsReviewers")
         if allowed is None or reviewer in allowed:
             opts["approvalsReviewer"] = reviewer
